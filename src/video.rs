@@ -1,0 +1,485 @@
+use axum::{
+    body::Body,
+    extract::Query,
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use futures_util::stream;
+use memmap2::MmapOptions;
+use serde::{Deserialize, Serialize};
+use std::{
+    convert::Infallible,
+    fs::File,
+    path::Path,
+    process::Command,
+    time::Duration,
+};
+
+const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PLAYBACK_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PROTO_DEPTH: usize = 4;
+
+#[derive(Deserialize)]
+pub struct VideoQuery {
+    file: String,
+    topic: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeResponse {
+    mode: String,
+    schema: String,
+    encoding: String,
+    codec: String,
+    ffmpeg_available: bool,
+}
+
+#[derive(Serialize)]
+struct ApiError {
+    error: String,
+}
+
+struct Frame {
+    timestamp: u64,
+    mime: &'static str,
+    codec: &'static str,
+    data: Vec<u8>,
+}
+
+enum Media {
+    Image(Frame),
+    Video { codec: &'static str },
+}
+
+fn open_messages(path: &str) -> anyhow::Result<(File, memmap2::Mmap)> {
+    let p = Path::new(path);
+    if !p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mcap")) {
+        anyhow::bail!("仅支持播放 .mcap 文件");
+    }
+    let file = File::open(p)?;
+    if !file.metadata()?.is_file() {
+        anyhow::bail!("MCAP 文件不存在或不可访问");
+    }
+    // The mapping is read-only; MessageStream validates and decompresses MCAP chunks.
+    let mmap = unsafe { MmapOptions::new().map(&file)? };
+    Ok((file, mmap))
+}
+
+fn detect_ffmpeg() -> bool {
+    Command::new(if cfg!(windows) { "where" } else { "which" })
+        .arg("ffmpeg")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn probe_file(path: &str, topic: &str) -> anyhow::Result<ProbeResponse> {
+    if topic.trim().is_empty() {
+        anyhow::bail!("缺少视频 Topic");
+    }
+    let (_file, mmap) = open_messages(path)?;
+    for item in mcap::MessageStream::new(&mmap[..])? {
+        let message = item?;
+        if message.channel.topic != topic {
+            continue;
+        }
+        let schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
+        if let Some(media) = decode_media(&message.data, schema, &message.channel.message_encoding)? {
+            let (mode, codec) = match media {
+                Media::Image(frame) => ("mjpeg", frame.codec),
+                Media::Video { codec } => ("mp4", codec),
+            };
+            return Ok(ProbeResponse {
+                mode: mode.into(),
+                schema: schema.into(),
+                encoding: message.channel.message_encoding.clone(),
+                codec: codec.into(),
+                ffmpeg_available: detect_ffmpeg(),
+            });
+        }
+    }
+    anyhow::bail!("Topic {topic} 中未找到可识别的图像或视频消息")
+}
+
+fn collect_frames(path: &str, topic: &str) -> anyhow::Result<Vec<Frame>> {
+    if topic.trim().is_empty() {
+        anyhow::bail!("缺少视频 Topic");
+    }
+    let (_file, mmap) = open_messages(path)?;
+    let mut frames = Vec::new();
+    let mut total = 0usize;
+    for item in mcap::MessageStream::new(&mmap[..])? {
+        let message = item?;
+        if message.channel.topic != topic {
+            continue;
+        }
+        let schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
+        if let Some(Media::Image(frame)) =
+            decode_media(&message.data, schema, &message.channel.message_encoding)?
+        {
+            total = total.saturating_add(frame.data.len());
+            if total > MAX_PLAYBACK_BYTES {
+                anyhow::bail!("视频图像总数据超过 128 MiB 播放缓存上限");
+            }
+            frames.push(frame_with_time(frame, message.log_time));
+        }
+    }
+    if frames.is_empty() {
+        anyhow::bail!("该 Topic 没有可播放的 JPEG、PNG 或 WebP 图像帧");
+    }
+    Ok(frames)
+}
+
+fn frame_with_time(mut frame: Frame, timestamp: u64) -> Frame {
+    frame.timestamp = timestamp;
+    frame
+}
+
+pub async fn probe(Query(query): Query<VideoQuery>) -> Response {
+    let result = tokio::task::spawn_blocking(move || probe_file(&query.file, &query.topic)).await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(ApiError { error: error.to_string() }),
+        ).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: error.to_string() }),
+        ).into_response(),
+    }
+}
+
+pub async fn play(Query(query): Query<VideoQuery>) -> Response {
+    let result = tokio::task::spawn_blocking(move || {
+        let (_file, mmap) = open_messages(&query.file)?;
+        let mut first_media: Option<&'static str> = None;
+        for item in mcap::MessageStream::new(&mmap[..])? {
+            let message = item?;
+            if message.channel.topic != query.topic {
+                continue;
+            }
+            let schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
+            if let Some(media) = decode_media(&message.data, schema, &message.channel.message_encoding)? {
+                match media {
+                    Media::Video { codec } => {
+                        anyhow::bail!("{codec} 视频已识别，但 Rust MP4 封装模块尚未移植；当前播放接口先支持图像/MJPEG Topic");
+                    }
+                    Media::Image(frame) => {
+                        first_media = Some(frame.mime);
+                        break;
+                    }
+                }
+            }
+        }
+        if first_media.is_none() {
+            anyhow::bail!("Topic 中没有可播放的图像帧");
+        }
+        collect_frames(&query.file, &query.topic)
+    }).await;
+
+    let frames = match result {
+        Ok(Ok(frames)) => frames,
+        Ok(Err(error)) => {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(ApiError { error: error.to_string() })).into_response();
+        }
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response();
+        }
+    };
+
+    let parts = stream::unfold((frames.into_iter(), None::<u64>), |(mut iter, previous)| async move {
+        let frame = iter.next()?;
+        if let Some(last) = previous {
+            if frame.timestamp > last {
+                let delay = (frame.timestamp - last).min(2_000_000_000);
+                tokio::time::sleep(Duration::from_nanos(delay)).await;
+            }
+        }
+        let header = format!(
+            "--mcapframe\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
+            frame.mime,
+            frame.data.len()
+        );
+        let mut bytes = Vec::with_capacity(header.len() + frame.data.len() + 2);
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(&frame.data);
+        bytes.extend_from_slice(b"\r\n");
+        Some((Ok::<_, Infallible>(bytes), (iter, Some(frame.timestamp))))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "multipart/x-mixed-replace; boundary=mcapframe")
+        .header(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(parts))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn decode_media(data: &[u8], schema: &str, encoding: &str) -> anyhow::Result<Option<Media>> {
+    if data.is_empty() {
+        return Ok(None);
+    }
+    if let Some(frame) = image_frame(data) {
+        return Ok(Some(Media::Image(frame)));
+    }
+    let enc = encoding.trim().to_ascii_lowercase();
+    let schema = schema.trim().to_ascii_lowercase();
+    if enc == "protobuf" {
+        if let Some(media) = decode_protobuf(data, &schema, 0)? {
+            return Ok(Some(media));
+        }
+    } else if enc == "cdr" || enc == "ros1msg" {
+        if let Some(media) = decode_ros_compressed(data, enc == "cdr", &schema)? {
+            return Ok(Some(media));
+        }
+    }
+    if has_annex_b(data) {
+        if let Some(codec) = infer_h26x(data) {
+            return Ok(Some(Media::Video { codec }));
+        }
+    }
+    Ok(None)
+}
+
+fn image_frame(data: &[u8]) -> Option<Frame> {
+    if data.len() > MAX_FRAME_BYTES {
+        return None;
+    }
+    let (mime, codec) = if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        ("image/jpeg", "jpeg")
+    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        ("image/png", "png")
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        ("image/webp", "webp")
+    } else {
+        return None;
+    };
+    Some(Frame { timestamp: 0, mime, codec, data: data.to_vec() })
+}
+
+fn decode_protobuf(data: &[u8], schema: &str, depth: usize) -> anyhow::Result<Option<Media>> {
+    if depth > MAX_PROTO_DEPTH {
+        anyhow::bail!("Protobuf 嵌套层级过深");
+    }
+    let mut pos = 0usize;
+    let mut payloads: Vec<&[u8]> = Vec::new();
+    while pos < data.len() {
+        let (tag, used) = read_varint(data, pos)?;
+        pos += used;
+        if tag == 0 {
+            anyhow::bail!("Protobuf tag 非法");
+        }
+        match tag & 7 {
+            0 => {
+                let (_, n) = read_varint(data, pos)?;
+                pos += n;
+            }
+            1 => pos = pos.checked_add(8).filter(|v| *v <= data.len()).ok_or_else(|| anyhow::anyhow!("Protobuf 64-bit 字段截断"))?,
+            2 => {
+                let (len, n) = read_varint(data, pos)?;
+                pos += n;
+                let len = usize::try_from(len)?;
+                let end = pos.checked_add(len).filter(|v| *v <= data.len()).ok_or_else(|| anyhow::anyhow!("Protobuf length 字段越界"))?;
+                let payload = &data[pos..end];
+                pos = end;
+                if let Some(frame) = image_frame(payload) {
+                    return Ok(Some(Media::Image(frame)));
+                }
+                if has_annex_b(payload) {
+                    if let Some(codec) = infer_h26x(payload) {
+                        return Ok(Some(Media::Video { codec }));
+                    }
+                }
+                payloads.push(payload);
+            }
+            5 => pos = pos.checked_add(4).filter(|v| *v <= data.len()).ok_or_else(|| anyhow::anyhow!("Protobuf 32-bit 字段截断"))?,
+            other => anyhow::bail!("不支持的 Protobuf wire type: {other}"),
+        }
+    }
+    for payload in &payloads {
+        if let Some(media) = decode_protobuf(payload, schema, depth + 1)? {
+            return Ok(Some(media));
+        }
+    }
+    Ok(None)
+}
+
+fn read_varint(data: &[u8], offset: usize) -> anyhow::Result<(u64, usize)> {
+    let mut value = 0u64;
+    for i in 0..10 {
+        let byte = *data.get(offset + i).ok_or_else(|| anyhow::anyhow!("Protobuf varint 截断"))?;
+        if i == 9 && byte > 1 {
+            anyhow::bail!("Protobuf varint 溢出");
+        }
+        value |= u64::from(byte & 0x7f) << (i * 7);
+        if byte & 0x80 == 0 {
+            return Ok((value, i + 1));
+        }
+    }
+    anyhow::bail!("Protobuf varint 非法")
+}
+
+fn decode_ros_compressed(data: &[u8], cdr: bool, schema: &str) -> anyhow::Result<Option<Media>> {
+    if data.len() < 16 {
+        return Ok(None);
+    }
+    let mut pos = 4usize; // CDR encapsulation or ROS1 Header.seq
+    pos = pos.checked_add(8).ok_or_else(|| anyhow::anyhow!("消息偏移溢出"))?;
+    let (_, next) = read_ros_string(data, pos, cdr)?;
+    pos = next;
+    let compressed_video = schema.contains("compressedvideo");
+    let first = if compressed_video {
+        read_ros_bytes(data, pos, cdr).and_then(|(bytes, next)| {
+            let format = read_ros_string(data, next, cdr).map(|(s, _)| s).unwrap_or_default();
+            Ok((format, bytes))
+        })
+    } else {
+        read_ros_string(data, pos, cdr).and_then(|(format, next)| {
+            read_ros_bytes(data, next, cdr).map(|(bytes, _)| (format, bytes))
+        })
+    };
+    let (format, payload) = match first {
+        Ok(value) => value,
+        Err(_) => {
+            if compressed_video {
+                let (format, next) = read_ros_string(data, pos, cdr)?;
+                let (bytes, _) = read_ros_bytes(data, next, cdr)?;
+                (format, bytes)
+            } else {
+                let (bytes, next) = read_ros_bytes(data, pos, cdr)?;
+                let (format, _) = read_ros_string(data, next, cdr)?;
+                (format, bytes)
+            }
+        }
+    };
+    if let Some(frame) = image_frame(&payload) {
+        return Ok(Some(Media::Image(frame)));
+    }
+    let hint = format.to_ascii_lowercase();
+    if has_annex_b(&payload) {
+        if let Some(codec) = infer_h26x(&payload).or_else(|| {
+            if hint.contains("h265") || hint.contains("hevc") { Some("h265") }
+            else if hint.contains("h264") || hint.contains("avc") { Some("h264") }
+            else { None }
+        }) {
+            return Ok(Some(Media::Video { codec }));
+        }
+    }
+    Ok(None)
+}
+
+fn read_ros_string(data: &[u8], mut pos: usize, cdr: bool) -> anyhow::Result<(String, usize)> {
+    let len = read_u32(data, pos)? as usize;
+    pos += 4;
+    let end = pos.checked_add(len).filter(|v| *v <= data.len()).ok_or_else(|| anyhow::anyhow!("ROS 字符串越界"))?;
+    let value = String::from_utf8_lossy(&data[pos..end]).trim_end_matches('\0').to_string();
+    pos = end;
+    if cdr { pos = (pos + 3) & !3; }
+    Ok((value, pos))
+}
+
+fn read_ros_bytes(data: &[u8], mut pos: usize, cdr: bool) -> anyhow::Result<(Vec<u8>, usize)> {
+    let len = read_u32(data, pos)? as usize;
+    pos += 4;
+    if len == 0 || len > MAX_FRAME_BYTES {
+        anyhow::bail!("ROS 图像负载长度非法");
+    }
+    let end = pos.checked_add(len).filter(|v| *v <= data.len()).ok_or_else(|| anyhow::anyhow!("ROS 图像负载越界"))?;
+    let bytes = data[pos..end].to_vec();
+    pos = end;
+    if cdr { pos = (pos + 3) & !3; }
+    Ok((bytes, pos))
+}
+
+fn read_u32(data: &[u8], pos: usize) -> anyhow::Result<u32> {
+    let bytes: [u8; 4] = data.get(pos..pos + 4).ok_or_else(|| anyhow::anyhow!("ROS 长度字段截断"))?.try_into()?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn has_annex_b(data: &[u8]) -> bool {
+    data.windows(3).any(|w| w == [0, 0, 1]) || data.windows(4).any(|w| w == [0, 0, 0, 1])
+}
+
+fn infer_h26x(data: &[u8]) -> Option<&'static str> {
+    let mut h264 = 0;
+    let mut h265 = 0;
+    for nal in split_annex_b(data) {
+        if nal.is_empty() { continue; }
+        let ty = nal[0] & 0x1f;
+        if ty == 7 || ty == 8 || ty == 5 { h264 += 3; }
+        else if ty == 1 || ty == 6 || ty == 9 { h264 += 1; }
+        if nal.len() >= 2 && nal[0] & 0x80 == 0 {
+            let ty = (nal[0] >> 1) & 0x3f;
+            if ty == 32 || ty == 33 || ty == 34 || (16..=21).contains(&ty) { h265 += 4; }
+            else if ty <= 9 || ty == 35 || ty == 39 { h265 += 1; }
+        }
+    }
+    if h265 > h264 { Some("h265") } else if h264 > 0 { Some("h264") } else { None }
+}
+
+fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
+    let mut nalus = Vec::new();
+    let mut i = 0usize;
+    let mut start = None;
+    while i + 3 <= data.len() {
+        let len = if data[i..].starts_with(&[0, 0, 0, 1]) { 4 }
+            else if data[i..].starts_with(&[0, 0, 1]) { 3 }
+            else { i += 1; continue };
+        if let Some(prev) = start {
+            if i > prev { nalus.push(&data[prev..i]); }
+        }
+        i += len;
+        start = Some(i);
+    }
+    if let Some(prev) = start {
+        if prev < data.len() { nalus.push(&data[prev..]); }
+    }
+    nalus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_jpeg_png_and_webp_magic() {
+        assert_eq!(image_frame(&[0xff, 0xd8, 0xff, 0]).unwrap().mime, "image/jpeg");
+        assert_eq!(image_frame(b"\x89PNG\r\n\x1a\nrest").unwrap().mime, "image/png");
+        assert_eq!(image_frame(b"RIFF0000WEBPdata").unwrap().mime, "image/webp");
+    }
+
+    #[test]
+    fn protobuf_extracts_nested_jpeg_payload() {
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+        let mut inner = vec![0x1a, jpeg.len() as u8];
+        inner.extend_from_slice(&jpeg);
+        let mut outer = vec![0x0a, inner.len() as u8];
+        outer.extend_from_slice(&inner);
+        let found = decode_protobuf(&outer, "compressedimage", 0).unwrap();
+        assert!(matches!(found, Some(Media::Image(_))));
+    }
+
+    #[test]
+    fn ros1_compressed_image_payload_is_extracted() {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&0u32.to_le_bytes()); // seq
+        msg.extend_from_slice(&0u32.to_le_bytes()); // stamp sec
+        msg.extend_from_slice(&0u32.to_le_bytes()); // stamp nsec
+        msg.extend_from_slice(&1u32.to_le_bytes()); // frame_id len
+        msg.push(0);
+        msg.extend_from_slice(&5u32.to_le_bytes()); // format len
+        msg.extend_from_slice(b"jpeg\0");
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0];
+        msg.extend_from_slice(&(jpeg.len() as u32).to_le_bytes());
+        msg.extend_from_slice(&jpeg);
+        let found = decode_ros_compressed(&msg, false, "sensor_msgs/compressedimage").unwrap();
+        assert!(matches!(found, Some(Media::Image(_))));
+    }
+
+    #[test]
+    fn rejects_truncated_protobuf() {
+        assert!(decode_protobuf(&[0x0a, 0x05, 1, 2], "image", 0).is_err());
+    }
+}
