@@ -1,11 +1,39 @@
 # MCAP Time Rust
 
-Go 版 mcap-time 的 Rust 跨平台实现。
+Go 版 [mcap-time](https://github.com/xuelangyun/mcap-time) 的 Rust 跨平台实现。
 
-当前基线包含 Linux / Windows Web 服务、目录层级识别、多目录合并、FIN.mcap 扫描、视频 Topic 消息时间统计、状态汇总和本机安全退出。使用 Foxglove 官方 mcap crate 流式读取 MCAP。
+## 已实现
 
-运行：
+- Linux / Windows x86_64 构建与本地 Web 服务。
+- 自动识别 root / batch / item 目录层级，支持多个扫描根目录。
+- 按名称排序识别 `FIN.mcap` 和 `*.FIN.mcap`。
+- 单文件扫描、多 FIN 文件按 Topic 合并、部分文件失败处理。
+- 读取 MCAP Header / Footer / Summary，筛选视频 Channel。
+- 根据 ChunkIndex 定位候选 MessageIndex，按偏移顺序合并近邻索引区间。
+- 统计 Topic 首尾时间戳、时长、帧数及全局消息时长。
+- 默认顺序扫描；启用多 worker 时使用统一线程池处理所有分组。
+- 本机 Web UI、扫描状态展示和安全退出。
 
-    cargo run --release -- -root /data/mcap -workers 1
+## MCAP 读取说明
 
-默认顺序扫描。该首版尚未完成 Go 版 Summary / MessageIndex 定向读取、视频转码与 Range 播放、播放器切换、文件夹浏览和删除确认等功能；在逐项移植并通过相同样本验证前，不视为完全等价。
+Rust 版本当前使用 Foxglove `mcap` crate 读取 Summary，并使用 mmap 访问选中的 MessageIndex 区间。文件头、Footer、Summary 范围和索引边界按 Go 版的主要限制校验。
+
+这与 Go 版的 `ReadAt + readBuf/msgIdxBuf` 复用缓冲区实现不同：Rust 版本依赖操作系统 mmap / page cache 管理文件页和预读。是否在特定 SSD、文件规模和访问模式下更快，需要用同一批真实 MCAP 文件实测，不能仅凭实现方式推断。
+
+## 尚未完成的 Go 版功能
+
+- MP4 转码、HTTP Range 播放及视频播放器切换。
+- MJPEG 流式播放。
+- MP4 LRU 缓存和转码任务去重。
+- 文件夹浏览、文件操作及对应确认流程。
+- Linux 独立终端启动与关闭行为的完整对齐。
+
+当前版本不应视为 Go 版全部功能的完整替代品。
+
+## 运行
+
+```bash
+cargo run --release -- -root /data/mcap -workers 1
+```
+
+默认单 worker 顺序扫描。增加 `-workers N` 可启用并行扫描。
