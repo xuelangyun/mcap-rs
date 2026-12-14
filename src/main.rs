@@ -131,9 +131,23 @@ async fn main() -> anyhow::Result<()> {
     let url = format!("http://{host}");
     println!("MCAP Time Rust 已启动: {url}");
     let _ = webbrowser::open(&url);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(stop))
-        .await?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = shutdown_rx.await;
+    });
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result?,
+        _ = shutdown_signal(stop) => {
+            let _ = shutdown_tx.send(());
+            if tokio::time::timeout(std::time::Duration::from_secs(5), &mut server)
+                .await
+                .is_err()
+            {
+                eprintln!("等待请求完成超时，HTTP 服务将在退出时强制关闭");
+            }
+        }
+    }
     Ok(())
 }
 
