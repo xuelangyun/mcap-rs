@@ -6,12 +6,13 @@ Go 版 [mcap-time](https://github.com/xuelangyun/mcap-time) 的 Rust 跨平台�
 
 - Linux / Windows x86_64 构建与本地 Web 服务。
 - 自动识别 root / batch / item 目录层级，支持多个扫描根目录。
-- 按名称排序识别 `FIN.mcap` 和 `*.FIN.mcap`。
-- 单文件扫描、多 FIN 文件按 Topic 合并、部分文件失败处理。
+- 每个任务目录只识别一个 `*.FIN.mcap`，规划阶段记录文件路径，扫描阶段不再重复遍历目录。
+- 单文件直接解析并生成统计结果；不执行多 FIN 聚合和重复 Topic 合并。
 - 读取 MCAP Header / Footer / Summary，筛选视频 Channel。
 - 根据 ChunkIndex 定位候选 MessageIndex，按偏移顺序合并近邻索引区间。
 - 统计 Topic 首尾时间戳、时长、帧数及全局消息时长。
-- 默认顺序扫描；启用多 worker 时使用统一线程池处理所有分组。
+- 默认单 worker 顺序扫描；启用多 worker 时使用统一线程池处理所有分组，并按原始目录顺序还原结果。
+- MCAP 文件大小随解析结果返回，避免扫描结束后再次查询文件元数据。
 - 本机 Web UI、扫描状态展示和安全退出。
 
 ## MCAP 读取说明
