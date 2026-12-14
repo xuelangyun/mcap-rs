@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     convert::Infallible,
     fs::File,
-    io::SeekFrom,
+    io::{SeekFrom, Write},
     path::Path,
     process::Command,
     time::Duration,
@@ -690,8 +690,8 @@ fn collect_video_samples(path: &str, topic: &str) -> anyhow::Result<(&'static st
                 }
                 codec = Some(found);
                 total = total.saturating_add(data.len());
-                if total > 1024 * 1024 * 1024 {
-                    anyhow::bail!("视频编码数据超过 1 GiB 安全处理上限");
+                if total > 512 * 1024 * 1024 {
+                    anyhow::bail!("视频编码数据超过 512 MiB 安全处理上限");
                 }
                 let annex_b = normalize_annex_b(&data)?;
                 let keyframe = is_keyframe(found, &annex_b);
@@ -798,18 +798,18 @@ fn build_video_mp4(path: &str, topic: &str) -> anyhow::Result<(tempfile::NamedTe
         adjusted.push(adjusted[i - 1].saturating_add(delta));
     }
 
-    let temp = tempfile::NamedTempFile::new()?;
     let video_codec = if codec == "h264" { VideoCodec::H264 } else { VideoCodec::H265 };
-    let mut muxer = MuxerBuilder::new(temp)
+    let mut muxer = MuxerBuilder::new(Vec::new())
         .video(video_codec, width, height, fps)
-        .with_fast_start(false)
-        .build_streaming()?;
+        .build()?;
     for (index, sample) in samples.iter().enumerate() {
         let pts = adjusted[index] as f64 / 1_000_000_000f64;
         muxer.write_video(pts, &sample.data, sample.keyframe)?;
     }
     muxer.finish_in_place()?;
-    let output = muxer.into_writer();
+    let bytes = muxer.into_writer();
+    let mut output = tempfile::NamedTempFile::new()?;
+    output.write_all(&bytes)?;
     output.as_file().sync_all()?;
     Ok((output, codec))
 }
