@@ -168,9 +168,11 @@ pub async fn play(Query(query): Query<VideoQuery>, headers: HeaderMap) -> Respon
         let probe = probe_file(&file_path, &topic)?;
         if probe.mode == "mp4" {
             let (temp, codec) = build_video_mp4(&file_path, &topic)?;
-            if codec == "h265" && transcode.eq_ignore_ascii_case("h264") {
-                anyhow::bail!("H.265→H.264 转码尚未接入；当前已支持 H.264/H.265 原始 MP4 封装");
-            }
+            let temp = if codec == "h265" && transcode.eq_ignore_ascii_case("h264") {
+                transcode_h265_to_h264(temp)?
+            } else {
+                temp
+            };
             Ok(PlaybackOutput::Mp4 { temp })
         } else {
             Ok(PlaybackOutput::Mjpeg(collect_frames(&file_path, &topic)?))
@@ -808,10 +810,29 @@ fn build_video_mp4(path: &str, topic: &str) -> anyhow::Result<(tempfile::NamedTe
     }
     muxer.finish_in_place()?;
     let bytes = muxer.into_writer();
-    let mut output = tempfile::NamedTempFile::new()?;
+    let mut output = tempfile::Builder::new().suffix(".mp4").tempfile()?;
     output.write_all(&bytes)?;
     output.as_file().sync_all()?;
     Ok((output, codec))
+}
+
+fn transcode_h265_to_h264(input: tempfile::NamedTempFile) -> anyhow::Result<tempfile::NamedTempFile> {
+    if !detect_ffmpeg() {
+        anyhow::bail!("当前系统未安装 FFmpeg，无法将 H.265 转码为 H.264");
+    }
+    let output = tempfile::Builder::new().suffix(".mp4").tempfile()?;
+    let result = Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(input.path())
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-movflags", "+faststart"])
+        .arg(output.path())
+        .output()?;
+    if !result.status.success() {
+        let detail = String::from_utf8_lossy(&result.stderr);
+        anyhow::bail!("FFmpeg H.265→H.264 转码失败: {}", detail.trim());
+    }
+    output.as_file().sync_all()?;
+    Ok(output)
 }
 
 fn median_frame_delta(samples: &[VideoSample]) -> u64 {
