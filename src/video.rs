@@ -622,7 +622,7 @@ mod tests {
         msg.extend_from_slice(&1u32.to_le_bytes()); // height
         msg.extend_from_slice(&1u32.to_le_bytes()); // width
         msg.extend_from_slice(&5u32.to_le_bytes()); // encoding length
-        msg.extend_from_slice(b"rgb8\\0");
+        msg.extend_from_slice(b"rgb8\0");
         msg.push(0); // is_bigendian
         msg.extend_from_slice(&3u32.to_le_bytes()); // step
         msg.extend_from_slice(&3u32.to_le_bytes()); // data length
