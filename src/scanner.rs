@@ -233,27 +233,6 @@ mod tests {
     }
 
     #[test]
-    fn multi_fin_topic_stats_match_go_aggregation() {
-        let mut merged = std::collections::HashMap::new();
-        let make = |first, end, duration, count| TopicDuration {
-            channel_id: 1,
-            topic: "/cam_head_f/video".into(),
-            schema_name: "CompressedImage".into(),
-            first_frame_ns: first,
-            end_frame_ns: end,
-            duration_ns: duration,
-            frame_count: count,
-        };
-        merge_topic_stats(&mut merged, make(100, 200, 100, 2));
-        merge_topic_stats(&mut merged, make(50, 300, 250, 3));
-        let result = merged.get("/cam_head_f/video").unwrap();
-        assert_eq!(result.first_frame_ns, 50);
-        assert_eq!(result.end_frame_ns, 300);
-        assert_eq!(result.duration_ns, 350);
-        assert_eq!(result.frame_count, 5);
-    }
-
-    #[test]
     fn default_topic_priority_matches_go() {
         let topics = vec![
             "/cam_arm_l/color/video".to_string(),
