@@ -601,9 +601,8 @@ mod tests {
     #[test]
     fn inspect_matches_go_style_synthetic_mcap() {
         let path = std::env::temp_dir().join(format!(
-            "mcap-rs-fixture-{}-{}.mcap",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
+            "mcap-rs-fixture-{}.mcap",
+            std::process::id()
         ));
         std::fs::write(&path, synthetic_video_mcap()).unwrap();
         let result = inspect(&path).unwrap();
