@@ -396,7 +396,7 @@ fn decode_protobuf(data: &[u8], schema: &str, depth: usize) -> anyhow::Result<Op
                     }
                 }
                 if let Some(codec) = classify_video_payload(payload, &format_hint, schema) {
-                    return Ok(Some(Media::Video { codec, data: data.to_vec() }));
+                    return Ok(Some(Media::Video { codec, data: payload.to_vec() }));
                 }
                 payloads.push(payload);
             }
@@ -464,7 +464,7 @@ fn decode_ros_compressed(data: &[u8], cdr: bool, schema: &str) -> anyhow::Result
         return Ok(Some(Media::Image(frame)));
     }
     if let Some(codec) = classify_video_payload(&payload, &format, schema) {
-        return Ok(Some(Media::Video { codec, data: data.to_vec() }));
+        return Ok(Some(Media::Video { codec, data: payload.to_vec() }));
     }
     Ok(None)
 }
