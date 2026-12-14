@@ -1247,7 +1247,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("multipart/x-mixed-replace"));
         let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
-        assert!(body.windows(15).any(|part| part == b"--mcapframe\r\n"));
+        assert!(body.windows(13).any(|part| part == b"--mcapframe\r\n"));
         assert!(body.windows(frame.len()).any(|part| part == frame));
     }
 
