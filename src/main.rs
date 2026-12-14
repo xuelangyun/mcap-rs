@@ -132,14 +132,38 @@ async fn main() -> anyhow::Result<()> {
     println!("MCAP Time Rust 已启动: {url}");
     let _ = webbrowser::open(&url);
     axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {},
-                _ = stop.notified() => {},
-            }
-        })
+        .with_graceful_shutdown(shutdown_signal(stop))
         .await?;
     Ok(())
+}
+
+async fn shutdown_signal(stop: Arc<Notify>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate()).expect("register SIGTERM handler");
+        #[cfg(target_os = "linux")]
+        let mut hangup = signal(SignalKind::hangup()).expect("register SIGHUP handler");
+
+        #[cfg(target_os = "linux")]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+            _ = hangup.recv() => {},
+            _ = stop.notified() => {},
+        }
+        #[cfg(not(target_os = "linux"))]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+            _ = stop.notified() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {},
+        _ = stop.notified() => {},
+    }
 }
 
 #[cfg(target_os = "linux")]
