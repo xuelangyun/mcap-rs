@@ -45,7 +45,7 @@ impl TimeRange {
     }
 }
 
-const MAGIC: &[u8; 8] = b"\\x89MCAP0\\r\\n";
+const MAGIC: &[u8; 8] = b"\x89MCAP0\r\n";
 const FOOTER_RECORD_LEN: usize = 29;
 const TAIL_LEN: usize = FOOTER_RECORD_LEN + MAGIC.len();
 const MIN_FILE_SIZE: usize = MAGIC.len() + TAIL_LEN;
@@ -427,17 +427,30 @@ mod tests {
         record
     }
 
+    fn add_mcap_envelope(mut bytes: Vec<u8>) -> Vec<u8> {
+        let mut head = MAGIC.to_vec();
+        head.append(&mut bytes);
+        let mut footer = vec![0x02];
+        footer.extend_from_slice(&20u64.to_le_bytes());
+        footer.extend_from_slice(&8u64.to_le_bytes());
+        footer.extend_from_slice(&0u64.to_le_bytes());
+        footer.extend_from_slice(MAGIC);
+        head.extend_from_slice(&footer);
+        head
+    }
+
     #[test]
     fn index_batches_merge_nearby_offsets() {
         let first = index_record(1, &[100, 200]);
         let second = index_record(1, &[300, 500]);
-        let mut bytes = first.clone();
-        let second_offset = bytes.len() as u64 + 32;
+        let second_offset = 8 + first.len() as u64 + 32;
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&first);
         bytes.resize(second_offset as usize, 0);
         bytes.extend_from_slice(&second);
-
+        let bytes = add_mcap_envelope(bytes[MAGIC.len()..].to_vec());
         let tasks = [
-            IndexTask { offset: 0, channel_id: 1 },
+            IndexTask { offset: 8, channel_id: 1 },
             IndexTask { offset: second_offset, channel_id: 1 },
         ];
         let batches = plan_index_batches(&tasks, &bytes).unwrap();
@@ -449,13 +462,14 @@ mod tests {
     #[test]
     fn index_batches_split_when_gap_is_too_large() {
         let first = index_record(1, &[100]);
-        let second_offset = MAX_INDEX_BATCH_GAP + first.len() as u64 + 1;
-        let mut bytes = first;
+        let second_offset = 8 + MAX_INDEX_BATCH_GAP + first.len() as u64 + 1;
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&first);
         bytes.resize(second_offset as usize, 0);
         bytes.extend_from_slice(&index_record(1, &[200]));
-
+        let bytes = add_mcap_envelope(bytes[MAGIC.len()..].to_vec());
         let tasks = [
-            IndexTask { offset: 0, channel_id: 1 },
+            IndexTask { offset: 8, channel_id: 1 },
             IndexTask { offset: second_offset, channel_id: 1 },
         ];
         let batches = plan_index_batches(&tasks, &bytes).unwrap();
@@ -472,6 +486,35 @@ mod tests {
         assert_eq!(range.min, 100);
         assert_eq!(range.max, 900);
         assert_eq!(range.count, 3);
+    }
+
+    #[test]
+    fn mismatched_channel_is_ignored_like_go() {
+        let record = index_record(8, &[100, 200]);
+        let mut range = TimeRange::default();
+        parse_index_record(&record, 7, &mut range).unwrap();
+        assert!(!range.has_time);
+        assert_eq!(range.count, 0);
+    }
+
+    #[test]
+    fn trailing_partial_index_entry_is_ignored_like_go() {
+        let mut record = index_record(7, &[100]);
+        record[9 + 2..9 + 6].copy_from_slice(&17u32.to_le_bytes());
+        record[1..9].copy_from_slice(&23u64.to_le_bytes());
+        record.push(0xaa);
+        let mut range = TimeRange::default();
+        parse_index_record(&record, 7, &mut range).unwrap();
+        assert_eq!(range.count, 1);
+        assert_eq!(range.min, 100);
+    }
+
+    #[test]
+    fn file_envelope_checks_magic_footer_and_summary() {
+        let mut bytes = add_mcap_envelope(vec![0x01, 0, 0, 0]);
+        assert!(validate_file_envelope(&bytes).is_ok());
+        bytes[0] = 0;
+        assert!(validate_file_envelope(&bytes).is_err());
     }
 
     #[test]
