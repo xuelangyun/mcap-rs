@@ -746,6 +746,27 @@ fn video_nalus(data: &[u8]) -> Vec<&[u8]> {
     }
 }
 
+fn normalize_annex_b(data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    if has_annex_b(data) {
+        return Ok(data.to_vec());
+    }
+    let nalus = split_length_prefixed_nalus(data);
+    if nalus.is_empty() {
+        anyhow::bail!("视频帧既不是 Annex-B，也不是有效的 4 字节长度前缀码流");
+    }
+    let capacity = data.len().saturating_add(nalus.len().saturating_mul(4));
+    let mut out = Vec::with_capacity(capacity);
+    for nal in nalus {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    Ok(out)
+}
+
+fn is_keyframe(codec: &str, data: &[u8]) -> bool {
+    is_keyframe_payload(codec, data)
+}
+
 fn is_keyframe_payload(codec: &str, data: &[u8]) -> bool {
     video_nalus(data).iter().any(|nal| {
         if nal.is_empty() { return false; }
@@ -924,12 +945,6 @@ fn build_video_mp4(path: &str, topic: &str) -> anyhow::Result<(tempfile::NamedTe
         written += 1;
         video_index += 1;
 
-        if written % 256 == 0 {
-            let current_size = muxer.as_writer().metadata()?.len();
-            if current_size > MAX_VIDEO_OUTPUT_BYTES {
-                anyhow::bail!("生成的 MP4 超过 16 GiB 安全上限");
-            }
-        }
     }
     if written == 0 {
         anyhow::bail!("第二遍扫描未找到可封装的视频帧");
@@ -979,18 +994,6 @@ fn transcode_h265_to_h264(input: tempfile::NamedTempFile) -> anyhow::Result<temp
     }
     output.as_file().sync_all()?;
     Ok(output)
-}
-
-fn median_frame_delta(samples: &[VideoSample]) -> u64 {
-    let mut deltas: Vec<u64> = samples.windows(2)
-        .filter_map(|pair| {
-            let delta = pair[1].timestamp.checked_sub(pair[0].timestamp)?;
-            (delta > 0 && delta <= 2_000_000_000).then_some(delta)
-        })
-        .collect();
-    if deltas.is_empty() { return 33_333_333; }
-    deltas.sort_unstable();
-    deltas[deltas.len() / 2]
 }
 
 struct BitReader<'a> {
