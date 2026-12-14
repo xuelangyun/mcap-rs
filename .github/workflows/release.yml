@@ -89,11 +89,12 @@ jobs:
           EOF
           chmod +x "$stage/run.sh"
           archive="mcap-time-rs-$RELEASE_TAG-linux-x86_64.tar.gz"
-          tar -C "$RUNNER_TEMP" -czf "dist/$archive" "$package_name"
-          tar -tzf "dist/$archive" | grep -Fx "$package_name/mcap-time-rs"
-          tar -tzf "dist/$archive" | grep -Fx "$package_name/web/index.html"
-          tar -tzf "dist/$archive" | grep -Fx "$package_name/run.sh"
-          test -s "dist/$archive"
+          archive_path="$GITHUB_WORKSPACE/dist/$archive"
+          tar -C "$RUNNER_TEMP" -czf "$archive_path" "$package_name"
+          tar -tzf "$archive_path" | grep -Fx "$package_name/mcap-time-rs"
+          tar -tzf "$archive_path" | grep -Fx "$package_name/web/index.html"
+          tar -tzf "$archive_path" | grep -Fx "$package_name/run.sh"
+          test -s "$archive_path"
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
