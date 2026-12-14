@@ -1200,20 +1200,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn serves_mjpeg_spool_as_multipart_stream() {
-        use std::io::Write as _;
-        let mut temp = tempfile::Builder::new().suffix(".mjpeg").tempfile().unwrap();
-        let frame = [0xff, 0xd8, 0xff, 0xd9];
-        temp.write_all(&0u64.to_le_bytes()).unwrap();
-        temp.write_all(&[1]).unwrap();
-        temp.write_all(&(frame.len() as u32).to_le_bytes()).unwrap();
-        temp.write_all(&frame).unwrap();
-        let response = serve_mjpeg_spool(temp).await;
+    async fn serves_mjpeg_frames_as_multipart_stream() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(Ok(Frame {
+            timestamp: 0,
+            mime: "image/jpeg",
+            codec: "jpeg",
+            data: vec![0xff, 0xd8, 0xff, 0xd9],
+        })).unwrap();
+        drop(sender);
+        let response = serve_mjpeg_receiver(receiver);
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("multipart/x-mixed-replace"));
         let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
-        assert!(body.windows(13).any(|part| part == b"--mcapframe\r\n"));
-        assert!(body.windows(frame.len()).any(|part| part == frame));
+        assert!(body.windows(13).any(|part| part == b"--mcapframe\\r\\n"));
+        assert!(body.windows(4).any(|part| part == [0xff, 0xd8, 0xff, 0xd9]));
     }
 
     #[tokio::test]
