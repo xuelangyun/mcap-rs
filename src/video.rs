@@ -879,19 +879,23 @@ fn transcode_h265_to_h264(input: tempfile::NamedTempFile) -> anyhow::Result<temp
     if !detect_ffmpeg() {
         anyhow::bail!("当前系统未安装 FFmpeg，无法将 H.265 转码为 H.264");
     }
-    let output = tempfile::Builder::new().suffix(".mp4").tempfile()?;
-    let output_path = output.into_temp_path();
     let result = Command::new("ffmpeg")
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(input.path())
-        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-movflags", "+faststart"])
-        .arg(&output_path)
+        .args([
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1",
+        ])
         .output()?;
     if !result.status.success() {
         let detail = String::from_utf8_lossy(&result.stderr);
         anyhow::bail!("FFmpeg H.265→H.264 转码失败: {}", detail.trim());
     }
-    let output = tempfile::NamedTempFile::from_temp_path(output_path)?;
+    if result.stdout.is_empty() {
+        anyhow::bail!("FFmpeg 转码未生成 MP4 数据");
+    }
+    let mut output = tempfile::Builder::new().suffix(".mp4").tempfile()?;
+    output.write_all(&result.stdout)?;
     output.as_file().sync_all()?;
     Ok(output)
 }
