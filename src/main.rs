@@ -83,6 +83,13 @@ struct DirList {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    match launch_in_terminal_if_needed() {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(error) => eprintln!("打开独立终端窗口失败: {error}"),
+    }
+
     let mut addr = "127.0.0.1:0".to_string();
     let mut root = String::new();
     let mut workers = 1usize;
@@ -133,6 +140,73 @@ async fn main() -> anyhow::Result<()> {
         })
         .await?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn launch_in_terminal_if_needed() -> anyhow::Result<bool> {
+    if std::env::var("MCAP_TIME_IN_TERMINAL").as_deref() == Ok("1")
+        || has_interactive_terminal()
+        || (std::env::var_os("DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none())
+    {
+        return Ok(false);
+    }
+
+    let program = std::env::current_exe()?;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut errors = Vec::new();
+
+    for terminal in [
+        "gnome-terminal",
+        "kgx",
+        "xfce4-terminal",
+        "mate-terminal",
+        "konsole",
+        "x-terminal-emulator",
+        "xterm",
+    ] {
+        let mut command = Command::new(terminal);
+        match terminal {
+            "gnome-terminal" | "mate-terminal" => {
+                command.args(["--window", "--wait", "--"]);
+            }
+            "kgx" => {
+                command.arg("--");
+            }
+            "xfce4-terminal" => {
+                command.args(["--disable-server", "--window", "--execute"]);
+            }
+            "konsole" => {
+                command.args(["--separate", "-e"]);
+            }
+            _ => {
+                command.arg("-e");
+            }
+        }
+        let result = command
+            .arg(&program)
+            .args(&args)
+            .env("MCAP_TIME_IN_TERMINAL", "1")
+            .spawn();
+        match result {
+            Ok(_child) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => errors.push(format!("{terminal}: {error}")),
+        }
+    }
+
+    if errors.is_empty() {
+        anyhow::bail!("未找到终端模拟器，请安装 gnome-terminal、xfce4-terminal 或 xterm");
+    }
+    anyhow::bail!("未能启动可用终端：{}", errors.join("；"))
+}
+
+#[cfg(target_os = "linux")]
+fn has_interactive_terminal() -> bool {
+    Command::new("sh")
+        .args(["-c", "test -t 0 && test -t 1 && test -t 2"])
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 async fn config(State(state): State<StateData>, headers: HeaderMap) -> Json<Config> {
