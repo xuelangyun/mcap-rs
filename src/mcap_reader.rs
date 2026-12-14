@@ -176,6 +176,16 @@ fn parse_index_record(
     Ok(())
 }
 
+#[derive(Clone, Copy, Default)]
+struct ChunkSelection {
+    fallback: TimeRange,
+    has_valid_offset: bool,
+    min_start: u64,
+    first_end_bound: u64,
+    max_end: u64,
+    last_start_bound: u64,
+}
+
 struct VideoChannel {
     topic: String,
     schema_name: String,
@@ -277,64 +287,66 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
         });
     }
 
-    // Select only the first/last boundary-overlapping MessageIndex records per
-    // video channel. Keep offsets sorted so the mapped-file access remains ordered.
-    let mut tasks = Vec::<(u64, u16)>::new();
-    let mut fallback_ranges = HashMap::<u16, TimeRange>::new();
+    // Visit ChunkIndex once to build per-video-channel boundary metadata.
+    // This replaces the previous O(video_channels * chunk_indexes) filtering
+    // and avoids temporary refs/valid Vec allocations for every channel.
+    let mut selections: HashMap<u16, ChunkSelection> = video_channels
+        .keys()
+        .map(|channel_id| (*channel_id, ChunkSelection::default()))
+        .collect();
 
-    for channel_id in video_channels.keys().copied() {
-        let refs: Vec<(u64, u64, u64)> = summary
-            .chunk_indexes
-            .iter()
-            .filter_map(|chunk| {
-                chunk.message_index_offsets.get(&channel_id).map(|offset| {
-                    (
-                        *offset,
-                        chunk.message_start_time,
-                        chunk.message_end_time,
-                    )
-                })
-            })
-            .collect();
+    for chunk in &summary.chunk_indexes {
+        for (&channel_id, &offset) in &chunk.message_index_offsets {
+            let Some(selection) = selections.get_mut(&channel_id) else {
+                continue;
+            };
 
-        let valid: Vec<(u64, u64, u64)> = refs
-            .iter()
-            .filter(|(offset, _, _)| *offset > 0)
-            .map(|(offset, start, end)| (*offset, *start, *end))
-            .collect();
-
-        // Go 版在 MessageIndex 没有可用时间戳时，回退到该通道全部 ChunkIndex。
-        // 即使存在索引偏移但索引为空，也必须保留这个兜底范围。
-        let mut fallback = TimeRange::default();
-        for (_, start, end) in &refs {
-            fallback.include(*start);
-            fallback.include(*end);
-        }
-        if fallback.has_time {
-            fallback_ranges.insert(channel_id, fallback);
-        }
-        if valid.is_empty() {
-            continue;
-        }
-
-        let mut first = valid[0];
-        let mut last = valid[0];
-        for item in valid.iter().copied().skip(1) {
-            if item.1 < first.1 {
-                first = item;
+            selection.fallback.include(chunk.message_start_time);
+            selection.fallback.include(chunk.message_end_time);
+            if offset == 0 {
+                continue;
             }
-            if item.2 > last.2 {
-                last = item;
+
+            if !selection.has_valid_offset {
+                selection.has_valid_offset = true;
+                selection.min_start = chunk.message_start_time;
+                selection.first_end_bound = chunk.message_end_time;
+                selection.max_end = chunk.message_end_time;
+                selection.last_start_bound = chunk.message_start_time;
+            } else {
+                if chunk.message_start_time < selection.min_start {
+                    selection.min_start = chunk.message_start_time;
+                    selection.first_end_bound = chunk.message_end_time;
+                }
+                if chunk.message_end_time > selection.max_end {
+                    selection.max_end = chunk.message_end_time;
+                    selection.last_start_bound = chunk.message_start_time;
+                }
             }
         }
+    }
 
-        for (offset, start, end) in valid {
-            if start <= first.2 || end >= last.1 {
+    // Revisit the ChunkIndex sequence once to emit only first/last boundary-
+    // overlapping MessageIndex records, preserving the Go candidate-selection rule.
+    let mut tasks = Vec::<(u64, u16)>::with_capacity(summary.chunk_indexes.len());
+    for chunk in &summary.chunk_indexes {
+        for (&channel_id, &offset) in &chunk.message_index_offsets {
+            if offset == 0 {
+                continue;
+            }
+            let Some(selection) = selections.get(&channel_id) else {
+                continue;
+            };
+            if selection.has_valid_offset
+                && (chunk.message_start_time <= selection.first_end_bound
+                    || chunk.message_end_time >= selection.last_start_bound)
+            {
                 tasks.push((offset, channel_id));
             }
         }
     }
 
+    // Go also de-duplicates offsets globally. Sorting first makes equal offsets adjacent.
     tasks.sort_unstable_by_key(|task| task.0);
     tasks.dedup_by_key(|task| task.0);
     let index_tasks: Vec<IndexTask> = tasks
@@ -363,8 +375,10 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
     for (channel_id, channel) in video_channels {
         let mut range = ranges.remove(&channel_id).unwrap_or_default();
         if !range.has_time {
-            if let Some(fallback) = fallback_ranges.remove(&channel_id) {
-                range = fallback;
+            if let Some(selection) = selections.get(&channel_id) {
+                if selection.fallback.has_time {
+                    range = selection.fallback;
+                }
             }
         }
 
