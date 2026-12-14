@@ -570,7 +570,9 @@ mod tests {
         chunk_index.extend_from_slice(&10u32.to_le_bytes());
         chunk_index.extend_from_slice(&1u16.to_le_bytes());
         chunk_index.extend_from_slice(&index_offset.to_le_bytes());
-        // ChunkIndex compression string, then uncompressed/compressed sizes.
+        // MCAP ChunkIndex tail: message_index_length, compression, compressed_size,
+        // uncompressed_size. The Go parser only needs the offsets map above.
+        chunk_index.extend_from_slice(&41u64.to_le_bytes());
         chunk_index.extend_from_slice(&0u32.to_le_bytes());
         chunk_index.extend_from_slice(&100u64.to_le_bytes());
         chunk_index.extend_from_slice(&100u64.to_le_bytes());
