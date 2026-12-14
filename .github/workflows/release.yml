@@ -47,17 +47,18 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/${{ matrix.binary }} dist/
-          tar -C dist -czf "mcap-time-rs-$RELEASE_TAG-linux-x86_64.tar.gz" ${{ matrix.binary }}
-          sha256sum "mcap-time-rs-${{ github.event.inputs.tag || github.ref_name }}-linux-x86_64.tar.gz" > dist/SHA256SUMS
-          mv "mcap-time-rs-${{ github.event.inputs.tag || github.ref_name }}-linux-x86_64.tar.gz" dist/
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" dist/
+          archive="mcap-time-rs-$RELEASE_TAG-linux-x86_64.tar.gz"
+          tar -C dist -czf "$archive" "${{ matrix.binary }}"
+          sha256sum "$archive" > dist/SHA256SUMS
+          mv "$archive" dist/
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" dist/
-          $archive = $archive = "mcap-time-rs-$env:RELEASE_TAG-windows-x86_64.zip"
+          $archive = "mcap-time-rs-$env:RELEASE_TAG-windows-x86_64.zip"
           Compress-Archive -Path "dist/${{ matrix.binary }}" -DestinationPath $archive -Force
           Get-FileHash $archive -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $archive" } | Set-Content dist/SHA256SUMS
           Move-Item $archive dist/
