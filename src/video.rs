@@ -856,8 +856,9 @@ fn scan_video_metadata(path: &str, topic: &str) -> anyhow::Result<VideoMetadata>
                 if first_keyframe_index.is_none() && is_keyframe_payload(found, &data) {
                     first_keyframe_index = Some(video_count);
                 }
-                video_count += 1;
-                if deltas.len() < FRAME_DELTA_SAMPLE_LIMIT {
+                if first_keyframe_index.is_some_and(|first| video_count > first)
+                    && deltas.len() < FRAME_DELTA_SAMPLE_LIMIT
+                {
                     if let Some(previous) = previous_timestamp {
                         let delta = message.log_time.saturating_sub(previous);
                         if delta > 0 && delta <= 2_000_000_000 {
@@ -866,6 +867,7 @@ fn scan_video_metadata(path: &str, topic: &str) -> anyhow::Result<VideoMetadata>
                     }
                 }
                 previous_timestamp = Some(message.log_time);
+                video_count += 1;
             }
             Some(Media::Image(_)) => anyhow::bail!("同一 Topic 混合图像与视频消息，暂不支持混合播放"),
             None => {}
