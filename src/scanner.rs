@@ -2,138 +2,139 @@ use crate::mcap_reader::{self,TopicDuration};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::{collections::BTreeSet,fs,path::{Path,PathBuf},time::Instant};
-#[derive(Clone,Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub global_duration_ns:u64,pub video_topics:Vec<TopicDuration>}
+#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub global_duration_ns:u64,pub video_topics:Vec<TopicDuration>,#[serde(skip)] fin_path:Option<PathBuf>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Group{pub name:String,pub path:String,pub root_path:String,pub level:String,pub is_empty:bool,pub items:Vec<Item>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct ResultData{pub root_path:String,pub level:String,pub elapsed_ms:u128,pub workers:usize,pub available_topics:Vec<String>,pub default_topic:String,pub groups:Vec<Group>}
 fn fin(n:&str)->bool{n=="FIN.mcap"||n.ends_with(".FIN.mcap")}
 fn base(p:&Path)->String{p.file_name().unwrap_or_default().to_string_lossy().to_string()}
-fn dirs(p:&Path)->anyhow::Result<(bool,Vec<PathBuf>)>{let(mut f,mut d)=(false,Vec::new());for e in fs::read_dir(p)?{let e=e?;if e.file_type()?.is_dir(){d.push(e.path())}else if e.file_type()?.is_file()&&fin(&e.file_name().to_string_lossy()){f=true}}d.sort_by(|a,b|a.file_name().cmp(&b.file_name()));Ok((f,d))}
-fn item(p:&Path)->Item{Item{name:base(p),path:p.display().to_string(),status:String::new(),error_message:String::new(),fin_files:vec![],file_size:0,global_duration_ns:0,video_topics:vec![]}}
-fn plan(p:&Path)->anyhow::Result<(String,Vec<Group>)>{let(direct,children)=dirs(p)?;let name=base(p);if direct{return Ok(("item".into(),vec![Group{name,path:p.display().to_string(),root_path:p.display().to_string(),level:"item".into(),is_empty:false,items:vec![item(p)]}]))}if children.is_empty(){return Ok(("batch".into(),vec![Group{name,path:p.display().to_string(),root_path:p.display().to_string(),level:"batch".into(),is_empty:true,items:vec![]}]))}
- let mut detail=Vec::new();let(mut has_fin,mut deep)=(false,false);for c in &children{let(f,sub)=dirs(c)?;has_fin|=f;deep|=!sub.is_empty();detail.push((c.clone(),sub))}
- if has_fin||!deep{return Ok(("batch".into(),vec![Group{name,path:p.display().to_string(),root_path:p.display().to_string(),level:"batch".into(),is_empty:false,items:children.iter().map(|x|item(x)).collect()}]))}
- Ok(("root".into(),detail.into_iter().map(|(g,sub)|Group{name:base(&g),path:g.display().to_string(),root_path:p.display().to_string(),level:"root".into(),is_empty:sub.is_empty(),items:sub.iter().map(|x|item(x)).collect()}).collect()))
+// Directory planning records the FIN file once; scan_item never walks the directory again.
+fn dirs(p: &Path) -> anyhow::Result<(Option<PathBuf>, Vec<PathBuf>)> {
+    let mut fin_path = None;
+    let mut children = Vec::new();
+    for entry in fs::read_dir(p)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            children.push(entry.path());
+        } else if kind.is_file() && fin_path.is_none() {
+            let name = entry.file_name();
+            if fin(&name.to_string_lossy()) {
+                fin_path = Some(entry.path());
+            }
+        }
+    }
+    children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    Ok((fin_path, children))
 }
-fn scan_item(mut i: Item) -> Item {
-    let mut files = Vec::new();
-    match fs::read_dir(&i.path) {
-        Ok(rd) => {
-            for entry in rd.flatten() {
-                if entry.file_type().map(|t| t.is_file()).unwrap_or(false)
-                    && fin(&entry.file_name().to_string_lossy())
-                {
-                    files.push(entry.path());
-                }
-            }
-        }
-        Err(e) => {
-            i.status = "invalid_mcap".into();
-            i.error_message = format!("读取目录失败: {e}");
-            return i;
-        }
+
+fn item(p: &Path, fin_path: Option<PathBuf>) -> Item {
+    let fin_files = fin_path.as_ref().map(|path| vec![base(path)]).unwrap_or_default();
+    Item {
+        name: base(p),
+        path: p.display().to_string(),
+        status: String::new(),
+        error_message: String::new(),
+        fin_files,
+        file_size: 0,
+        global_duration_ns: 0,
+        video_topics: Vec::new(),
+        fin_path,
     }
-    files.sort();
-    i.fin_files = files.iter().map(|p| base(p)).collect();
-
-    if files.is_empty() {
-        i.status = "missing_fin".into();
-        i.error_message = "未找到 *.FIN.mcap".into();
-        return i;
-    }
-
-    if files.len() == 1 {
-        let path = &files[0];
-        match mcap_reader::inspect(path) {
-            Err(e) => {
-                i.status = "invalid_mcap".into();
-                i.error_message = e.to_string();
-            }
-            Ok(stats) => {
-                if let Ok(meta) = fs::metadata(path) {
-                    i.file_size = meta.len();
-                }
-                i.global_duration_ns = stats.global_duration_ns;
-                i.video_topics = stats.video_topics;
-                if i.video_topics.is_empty() {
-                    i.status = "no_video_topic".into();
-                    i.error_message = "MCAP 中未识别到视频 topic".into();
-                } else {
-                    i.status = "ok".into();
-                }
-            }
-        }
-        return i;
-    }
-
-    // 与 Go scanMultipleFinFiles 一致：只累计成功解析文件，按 Topic 合并。
-    let mut merged = std::collections::HashMap::<String, TopicDuration>::new();
-    let mut total_size = 0u64;
-    let mut total_global_ns = 0u64;
-    let mut parsed_count = 0usize;
-    let mut failed = Vec::new();
-
-    for path in &files {
-        match mcap_reader::inspect(path) {
-            Err(e) => failed.push(format!("{}: {}", base(path), e)),
-            Ok(stats) => {
-                parsed_count += 1;
-                total_size = total_size.saturating_add(
-                    fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-                );
-                total_global_ns = total_global_ns.saturating_add(stats.global_duration_ns);
-
-                for topic in stats.video_topics {
-                    merge_topic_stats(&mut merged, topic);
-                }
-            }
-        }
-    }
-
-    if parsed_count == 0 {
-        i.status = "invalid_mcap".into();
-        i.error_message = format!(
-            "全部 {} 个 FIN.mcap 解析失败（{}）",
-            files.len(),
-            failed.join("; ")
-        );
-        return i;
-    }
-
-    i.file_size = total_size;
-    i.global_duration_ns = total_global_ns;
-    i.video_topics = merged.into_values().collect();
-    i.video_topics.sort_by(|a, b| a.topic.cmp(&b.topic));
-    i.status = "multi_fin".into();
-    i.error_message = format!(
-        "存在 {} 个 FIN.mcap 文件，已累加时长{}",
-        files.len(),
-        if failed.is_empty() {
-            String::new()
-        } else {
-            format!("（部分失败: {}）", failed.join("; "))
-        }
-    );
-    i
 }
-fn merge_topic_stats(
-    merged: &mut std::collections::HashMap<String, TopicDuration>,
-    topic: TopicDuration,
-) {
-    match merged.get_mut(&topic.topic) {
-        None => {
-            merged.insert(topic.topic.clone(), topic);
+
+fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
+    let (direct_fin, children) = dirs(p)?;
+    let name = base(p);
+    if let Some(fin_path) = direct_fin {
+        return Ok(("item".into(), vec![Group {
+            name,
+            path: p.display().to_string(),
+            root_path: p.display().to_string(),
+            level: "item".into(),
+            is_empty: false,
+            items: vec![item(p, Some(fin_path))],
+        }]));
+    }
+
+    if children.is_empty() {
+        return Ok(("batch".into(), vec![Group {
+            name,
+            path: p.display().to_string(),
+            root_path: p.display().to_string(),
+            level: "batch".into(),
+            is_empty: true,
+            items: vec![],
+        }]));
+    }
+
+    let mut detail = Vec::with_capacity(children.len());
+    let mut has_fin = false;
+    let mut deep = false;
+    for child in &children {
+        let (child_fin, subdirs) = dirs(child)?;
+        has_fin |= child_fin.is_some();
+        deep |= !subdirs.is_empty();
+        detail.push((child.clone(), child_fin, subdirs));
+    }
+
+    if has_fin || !deep {
+        let items = detail.into_iter()
+            .map(|(path, fin_path, _)| item(&path, fin_path))
+            .collect();
+        return Ok(("batch".into(), vec![Group {
+            name,
+            path: p.display().to_string(),
+            root_path: p.display().to_string(),
+            level: "batch".into(),
+            is_empty: false,
+            items,
+        }]));
+    }
+
+    let mut groups = Vec::with_capacity(detail.len());
+    for (group_path, _, subdirs) in detail {
+        let mut items = Vec::with_capacity(subdirs.len());
+        for subdir in &subdirs {
+            let (fin_path, _) = dirs(subdir)?;
+            items.push(item(subdir, fin_path));
         }
-        Some(current) => {
-            if current.first_frame_ns == 0
-                || (topic.first_frame_ns > 0 && topic.first_frame_ns < current.first_frame_ns)
-            {
-                current.first_frame_ns = topic.first_frame_ns;
+        groups.push(Group {
+            name: base(&group_path),
+            path: group_path.display().to_string(),
+            root_path: p.display().to_string(),
+            level: "root".into(),
+            is_empty: items.is_empty(),
+            items,
+        });
+    }
+    Ok(("root".into(), groups))
+}
+
+fn scan_item(mut item: Item) -> Item {
+    let Some(path) = item.fin_path.take() else {
+        item.status = "missing_fin".into();
+        item.error_message = "未找到 *.FIN.mcap".into();
+        return item;
+    };
+
+    match mcap_reader::inspect(&path) {
+        Err(error) => {
+            item.status = "invalid_mcap".into();
+            item.error_message = error.to_string();
+        }
+        Ok(stats) => {
+            item.file_size = fs::metadata(&path).map(|metadata| metadata.len()).unwrap_or(0);
+            item.global_duration_ns = stats.global_duration_ns;
+            item.video_topics = stats.video_topics;
+            if item.video_topics.is_empty() {
+                item.status = "no_video_topic".into();
+                item.error_message = "MCAP 中未识别到视频 topic".into();
+            } else {
+                item.status = "ok".into();
             }
-            current.end_frame_ns = current.end_frame_ns.max(topic.end_frame_ns);
-            current.duration_ns = current.duration_ns.saturating_add(topic.duration_ns);
-            current.frame_count = current.frame_count.saturating_add(topic.frame_count);
         }
     }
+    item
 }
 
 fn pick_default_topic(topics: &[String]) -> String {
@@ -165,12 +166,22 @@ pub fn scan_many(paths: &[PathBuf], workers: usize) -> anyhow::Result<ResultData
         groups.append(&mut planned_groups);
     }
 
-    // 与 Go 一致：先将所有分组中的条目展平，再由一个固定大小的 worker pool 扫描。
-    // 避免每个 group 单独创建线程池，导致多个小 group 无法充分并行。
+    // Flatten all groups into one task vector. Keep stable indices to restore the
+    // original UI order after parallel scanning, without cloning completed Items.
     let mut tasks = Vec::<(usize, usize, Item)>::new();
     for (group_index, group) in groups.iter_mut().enumerate() {
-        for (item_index, item) in std::mem::take(&mut group.items).into_iter().enumerate() {
-            tasks.push((group_index, item_index, item));
+        for (item_index, task) in std::mem::take(&mut group.items).into_iter().enumerate() {
+            tasks.push((group_index, item_index, task));
+        }
+    }
+
+    let mut slots: Vec<Vec<Option<Item>>> = groups.iter()
+        .map(|group| (0..group.items.capacity().max(0)).map(|_| None).collect())
+        .collect();
+    // Group item vectors were moved out above; use the recorded task indices to size slots.
+    for (group_index, item_index, _) in &tasks {
+        if slots[*group_index].len() <= *item_index {
+            slots[*group_index].resize_with(item_index + 1, || None);
         }
     }
 
@@ -178,24 +189,24 @@ pub fn scan_many(paths: &[PathBuf], workers: usize) -> anyhow::Result<ResultData
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(effective_workers)
             .build()?;
-        pool.install(|| {
-            tasks.into_par_iter()
-                .map(|(g, i, item)| (g, i, scan_item(item)))
-                .collect()
-        })
+        pool.install(|| tasks.into_par_iter()
+            .map(|(group, index, task)| (group, index, scan_item(task)))
+            .collect())
     } else {
         tasks.into_iter()
-            .map(|(g, i, item)| (g, i, scan_item(item)))
+            .map(|(group, index, task)| (group, index, scan_item(task)))
             .collect()
     };
 
     let mut topics = BTreeSet::new();
-    for (group_index, item_index, item) in scanned {
-        for topic in &item.video_topics {
+    for (group_index, item_index, scanned_item) in scanned {
+        for topic in &scanned_item.video_topics {
             topics.insert(topic.topic.clone());
         }
-        groups[group_index].items.resize_with(item_index + 1, || item.clone());
-        groups[group_index].items[item_index] = item;
+        slots[group_index][item_index] = Some(scanned_item);
+    }
+    for (group, group_slots) in groups.iter_mut().zip(slots) {
+        group.items = group_slots.into_iter().flatten().collect();
     }
 
     let available_topics: Vec<String> = topics.into_iter().collect();
