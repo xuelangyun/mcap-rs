@@ -83,25 +83,7 @@ fn scan_item(mut i: Item) -> Item {
                 total_global_ns = total_global_ns.saturating_add(stats.global_duration_ns);
 
                 for topic in stats.video_topics {
-                    match merged.get_mut(&topic.topic) {
-                        None => {
-                            merged.insert(topic.topic.clone(), topic);
-                        }
-                        Some(current) => {
-                            if current.first_frame_ns == 0
-                                || (topic.first_frame_ns > 0
-                                    && topic.first_frame_ns < current.first_frame_ns)
-                            {
-                                current.first_frame_ns = topic.first_frame_ns;
-                            }
-                            current.end_frame_ns =
-                                current.end_frame_ns.max(topic.end_frame_ns);
-                            current.duration_ns =
-                                current.duration_ns.saturating_add(topic.duration_ns);
-                            current.frame_count =
-                                current.frame_count.saturating_add(topic.frame_count);
-                        }
-                    }
+                    merge_topic_stats(&mut merged, topic);
                 }
             }
         }
@@ -133,6 +115,27 @@ fn scan_item(mut i: Item) -> Item {
     );
     i
 }
+fn merge_topic_stats(
+    merged: &mut std::collections::HashMap<String, TopicDuration>,
+    topic: TopicDuration,
+) {
+    match merged.get_mut(&topic.topic) {
+        None => {
+            merged.insert(topic.topic.clone(), topic);
+        }
+        Some(current) => {
+            if current.first_frame_ns == 0
+                || (topic.first_frame_ns > 0 && topic.first_frame_ns < current.first_frame_ns)
+            {
+                current.first_frame_ns = topic.first_frame_ns;
+            }
+            current.end_frame_ns = current.end_frame_ns.max(topic.end_frame_ns);
+            current.duration_ns = current.duration_ns.saturating_add(topic.duration_ns);
+            current.frame_count = current.frame_count.saturating_add(topic.frame_count);
+        }
+    }
+}
+
 fn pick_default_topic(topics: &[String]) -> String {
     topics.iter()
         .find(|t| {
@@ -146,4 +149,45 @@ fn pick_default_topic(topics: &[String]) -> String {
 }
 pub fn scan_many(paths:&[PathBuf],workers:usize)->anyhow::Result<ResultData>{let start=Instant::now();let(mut groups,mut topics,mut level)=(Vec::new(),BTreeSet::new(),"multi".to_string());for p in paths{let root=p.canonicalize()?;if !root.is_dir(){anyhow::bail!("不是目录: {}",root.display())}let(l,mut gs)=plan(&root)?;if paths.len()==1{level=l.clone()}for g in &mut gs{let old=std::mem::take(&mut g.items);g.items=if workers>1{let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;pool.install(||old.into_par_iter().map(scan_item).collect())}else{old.into_iter().map(scan_item).collect()};for i in &g.items{for t in &i.video_topics{topics.insert(t.topic.clone());}}}groups.extend(gs)}
  let available_topics:Vec<String>=topics.into_iter().collect();let default_topic = pick_default_topic(&available_topics);Ok(ResultData{root_path:paths.iter().map(|p|p.display().to_string()).collect::<Vec<_>>().join("; "),level,elapsed_ms:start.elapsed().as_millis(),workers:workers.max(1),available_topics,default_topic,groups})}
-#[cfg(test)] mod tests{#[test]fn fin_names(){assert!("FIN.mcap".ends_with(".mcap"));}}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fin_names() {
+        assert!(fin("FIN.mcap"));
+        assert!(fin("R01.FIN.mcap"));
+        assert!(!fin("R01.CANCELED.mcap"));
+    }
+
+    #[test]
+    fn multi_fin_topic_stats_match_go_aggregation() {
+        let mut merged = std::collections::HashMap::new();
+        let make = |first, end, duration, count| TopicDuration {
+            channel_id: 1,
+            topic: "/cam_head_f/video".into(),
+            schema_name: "CompressedImage".into(),
+            first_frame_ns: first,
+            end_frame_ns: end,
+            duration_ns: duration,
+            frame_count: count,
+        };
+        merge_topic_stats(&mut merged, make(100, 200, 100, 2));
+        merge_topic_stats(&mut merged, make(50, 300, 250, 3));
+        let result = merged.get("/cam_head_f/video").unwrap();
+        assert_eq!(result.first_frame_ns, 50);
+        assert_eq!(result.end_frame_ns, 300);
+        assert_eq!(result.duration_ns, 350);
+        assert_eq!(result.frame_count, 5);
+    }
+
+    #[test]
+    fn default_topic_priority_matches_go() {
+        let topics = vec![
+            "/cam_arm_l/color/video".to_string(),
+            "/cam_head_f/stereo/video".to_string(),
+            "/other/video".to_string(),
+        ];
+        assert_eq!(pick_default_topic(&topics), "/cam_head_f/stereo/video");
+    }
+}
