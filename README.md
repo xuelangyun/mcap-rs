@@ -38,3 +38,20 @@ cargo run --release -- -root /data/mcap -workers 1
 ```
 
 默认单 worker 顺序扫描。增加 `-workers N` 可启用并行扫描。
+
+
+## Release 包运行
+
+Release 压缩包包含可执行文件、`web/` 静态页面、README 和启动脚本。解压后从包目录运行，启动脚本会自动切换到自身目录，确保 Web 页面资源能被正确加载。
+
+Linux：
+
+```bash
+./run.sh -root /data/mcap -workers 1
+```
+
+Windows：
+
+```bat
+run.bat -root "D:\\data\\mcap" -workers 1
+```
