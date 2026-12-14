@@ -13,7 +13,8 @@ Go 版 [mcap-time](https://github.com/xuelangyun/mcap-time) 的 Rust 跨平台�
 - 统计 Topic 首尾时间戳、时长、帧数及全局消息时长。
 - 默认单 worker 顺序扫描；启用多 worker 时使用统一线程池处理所有分组，并按原始目录顺序还原结果。
 - MCAP 文件大小随解析结果返回，避免扫描结束后再次查询文件元数据。
-- 本机 Web UI、扫描状态展示和安全退出。
+- 与 Go 版对齐的 Web 页面布局：多路径标签、目录浏览、分组汇总、Topic 选择、状态/时长过滤、排序及结果操作。
+- 目录浏览、打开目录、安全删除及安全退出 API；删除操作校验扫描根路径、层级和符号链接。
 
 ## MCAP 读取说明
 
@@ -23,10 +24,8 @@ Rust 版本当前使用 Foxglove `mcap` crate 读取 Summary，并使用 mmap �
 
 ## 尚未完成的 Go 版功能
 
-- MP4 转码、HTTP Range 播放及视频播放器切换。
-- MJPEG 流式播放。
+- MCAP 视频解码与实际播放：MP4 封装/转码、HTTP Range、MJPEG 流式播放。
 - MP4 LRU 缓存和转码任务去重。
-- 文件夹浏览、文件操作及对应确认流程。
 - Linux 独立终端启动与关闭行为的完整对齐。
 
 当前版本不应视为 Go 版全部功能的完整替代品。
