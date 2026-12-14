@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context};
 use memmap2::MmapOptions;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     fs::File,
     path::Path,
 };
@@ -40,20 +40,6 @@ impl TimeRange {
         self.count += 1;
     }
 
-    fn merge(&mut self, other: &Self) {
-        if !other.has_time {
-            return;
-        }
-        if !self.has_time {
-            self.min = other.min;
-            self.max = other.max;
-            self.has_time = true;
-        } else {
-            self.min = self.min.min(other.min);
-            self.max = self.max.max(other.max);
-        }
-        self.count += other.count;
-    }
 }
 
 struct VideoChannel {
@@ -116,7 +102,7 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
     let mut fallback_ranges = HashMap::<u16, TimeRange>::new();
 
     for channel_id in video_channels.keys().copied() {
-        let refs: Vec<(u64, u64, u64, u64)> = summary
+        let refs: Vec<(u64, u64, u64)> = summary
             .chunk_indexes
             .iter()
             .filter_map(|chunk| {
@@ -125,7 +111,6 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
                         *offset,
                         chunk.message_start_time,
                         chunk.message_end_time,
-                        chunk.chunk_start_offset,
                     )
                 })
             })
@@ -133,13 +118,13 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
 
         let valid: Vec<(u64, u64, u64)> = refs
             .iter()
-            .filter(|(offset, _, _, _)| *offset > 0)
-            .map(|(offset, start, end, _)| (*offset, *start, *end))
+            .filter(|(offset, _, _)| *offset > 0)
+            .map(|(offset, start, end)| (*offset, *start, *end))
             .collect();
 
         if valid.is_empty() {
             let mut fallback = TimeRange::default();
-            for (_, start, end, _) in refs {
+            for (_, start, end) in refs {
                 fallback.add(start);
                 fallback.add(end);
             }
