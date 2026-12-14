@@ -17,7 +17,7 @@ use std::{
     process::Command,
     sync::{Arc, Mutex, OnceLock},
     collections::VecDeque,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 use muxide::api::{MuxerBuilder, VideoCodec};
 
