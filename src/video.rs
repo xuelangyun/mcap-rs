@@ -164,7 +164,7 @@ pub async fn play(Query(query): Query<VideoQuery>, headers: HeaderMap) -> Respon
     let topic = query.topic.clone();
     let transcode = query.transcode.clone().unwrap_or_default();
     let range = headers.get(header::RANGE).and_then(|value| value.to_str().ok()).map(str::to_owned);
-    let result = tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<PlaybackOutput> {
         let probe = probe_file(&file_path, &topic)?;
         if probe.mode == "mp4" {
             let (temp, codec) = build_video_mp4(&file_path, &topic)?;
