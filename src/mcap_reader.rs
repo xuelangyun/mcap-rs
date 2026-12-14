@@ -518,6 +518,107 @@ mod tests {
         assert!(validate_file_envelope(&bytes).is_err());
     }
 
+
+    fn append_record(file: &mut Vec<u8>, opcode: u8, body: &[u8]) -> u64 {
+        let offset = file.len() as u64;
+        file.push(opcode);
+        file.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        file.extend_from_slice(body);
+        offset
+    }
+
+    fn append_string(body: &mut Vec<u8>, value: &str) {
+        body.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        body.extend_from_slice(value.as_bytes());
+    }
+
+    fn synthetic_video_mcap() -> Vec<u8> {
+        let mut file = MAGIC.to_vec();
+        let index_offset = file.len() as u64;
+
+        let mut index = Vec::new();
+        index.extend_from_slice(&1u16.to_le_bytes());
+        index.extend_from_slice(&32u32.to_le_bytes());
+        index.extend_from_slice(&100u64.to_le_bytes());
+        index.extend_from_slice(&0u64.to_le_bytes());
+        index.extend_from_slice(&200u64.to_le_bytes());
+        index.extend_from_slice(&100u64.to_le_bytes());
+        append_record(&mut file, 0x07, &index);
+
+        let summary_start = file.len() as u64;
+
+        let mut schema = Vec::new();
+        schema.extend_from_slice(&1u16.to_le_bytes());
+        append_string(&mut schema, "sensor_msgs/msg/CompressedImage");
+        append_string(&mut schema, "protobuf");
+        append_string(&mut schema, "");
+        append_record(&mut file, 0x03, &schema);
+
+        let mut channel = Vec::new();
+        channel.extend_from_slice(&1u16.to_le_bytes());
+        channel.extend_from_slice(&1u16.to_le_bytes());
+        append_string(&mut channel, "/cam_head_f/stereo_color_l/video");
+        append_string(&mut channel, "protobuf");
+        channel.extend_from_slice(&0u32.to_le_bytes());
+        append_record(&mut file, 0x04, &channel);
+
+        let mut chunk_index = Vec::new();
+        chunk_index.extend_from_slice(&100u64.to_le_bytes());
+        chunk_index.extend_from_slice(&200u64.to_le_bytes());
+        chunk_index.extend_from_slice(&0u64.to_le_bytes());
+        chunk_index.extend_from_slice(&0u64.to_le_bytes());
+        chunk_index.extend_from_slice(&10u32.to_le_bytes());
+        chunk_index.extend_from_slice(&1u16.to_le_bytes());
+        chunk_index.extend_from_slice(&index_offset.to_le_bytes());
+        chunk_index.extend_from_slice(&100u64.to_le_bytes());
+        chunk_index.extend_from_slice(&100u64.to_le_bytes());
+        append_record(&mut file, 0x08, &chunk_index);
+
+        let mut statistics = Vec::new();
+        statistics.extend_from_slice(&2u64.to_le_bytes());
+        statistics.extend_from_slice(&1u16.to_le_bytes());
+        statistics.extend_from_slice(&1u32.to_le_bytes());
+        statistics.extend_from_slice(&0u32.to_le_bytes());
+        statistics.extend_from_slice(&0u32.to_le_bytes());
+        statistics.extend_from_slice(&0u32.to_le_bytes());
+        statistics.extend_from_slice(&100u64.to_le_bytes());
+        statistics.extend_from_slice(&200u64.to_le_bytes());
+        statistics.extend_from_slice(&10u32.to_le_bytes());
+        statistics.extend_from_slice(&1u16.to_le_bytes());
+        statistics.extend_from_slice(&2u64.to_le_bytes());
+        append_record(&mut file, 0x0B, &statistics);
+
+        let summary_offset_start = file.len() as u64;
+        let mut footer = Vec::new();
+        footer.extend_from_slice(&summary_start.to_le_bytes());
+        footer.extend_from_slice(&summary_offset_start.to_le_bytes());
+        footer.extend_from_slice(&0u32.to_le_bytes());
+        append_record(&mut file, 0x02, &footer);
+        file.extend_from_slice(MAGIC);
+        file
+    }
+
+    #[test]
+    fn inspect_matches_go_style_synthetic_mcap() {
+        let path = std::env::temp_dir().join(format!(
+            "mcap-rs-fixture-{}-{}.mcap",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        std::fs::write(&path, synthetic_video_mcap()).unwrap();
+        let result = inspect(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(result.global_duration_ns, 100);
+        assert_eq!(result.video_topics.len(), 1);
+        let topic = &result.video_topics[0];
+        assert_eq!(topic.topic, "/cam_head_f/stereo_color_l/video");
+        assert_eq!(topic.first_frame_ns, 100);
+        assert_eq!(topic.end_frame_ns, 200);
+        assert_eq!(topic.duration_ns, 100);
+        assert_eq!(topic.frame_count, 2);
+    }
+
     #[test]
     fn video_topic_detection_matches_go_rules() {
         assert!(is_video_channel("/cam_arm_l/color/video", ""));
