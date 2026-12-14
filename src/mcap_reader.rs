@@ -570,6 +570,8 @@ mod tests {
         chunk_index.extend_from_slice(&10u32.to_le_bytes());
         chunk_index.extend_from_slice(&1u16.to_le_bytes());
         chunk_index.extend_from_slice(&index_offset.to_le_bytes());
+        // ChunkIndex compression string, then uncompressed/compressed sizes.
+        chunk_index.extend_from_slice(&0u32.to_le_bytes());
         chunk_index.extend_from_slice(&100u64.to_le_bytes());
         chunk_index.extend_from_slice(&100u64.to_le_bytes());
         append_record(&mut file, 0x08, &chunk_index);
