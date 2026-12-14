@@ -39,9 +39,17 @@ impl TimeRange {
         }
     }
 
-    fn add(&mut self, timestamp: u64) {
-        self.include(timestamp);
-        self.count += 1;
+    fn merge(&mut self, other: TimeRange) {
+        if !other.has_time {
+            return;
+        }
+        if !self.has_time {
+            *self = other;
+            return;
+        }
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+        self.count = self.count.saturating_add(other.count);
     }
 }
 
@@ -159,31 +167,42 @@ fn parse_index_record(
     {
         return Err(anyhow!("MessageIndex 记录长度异常: {record_len}"));
     }
+
     let body = &bytes[9..9 + record_len as usize];
     let channel_id = u16::from_le_bytes(body[0..2].try_into().unwrap());
-    // 与 Go 版一致：不属于目标 Channel 的索引记录直接跳过。
+    // Go 版行为：不属于目标 Channel 的索引记录直接跳过。
     if channel_id != expected_channel_id {
         return Ok(());
     }
-    // Go 版按 16 字节向下取整；尾部不足一个完整条目的数据不参与统计。
+
     let entries_len = u32::from_le_bytes(body[2..6].try_into().unwrap()) as usize;
     if entries_len > body.len() - 6 {
         return Err(anyhow!("MessageIndex 数组长度越界: {entries_len}"));
     }
-    for entry in body[6..6 + entries_len].chunks_exact(16) {
-        range.add(u64::from_le_bytes(entry[0..8].try_into().unwrap()));
-    }
-    Ok(())
-}
 
-#[derive(Clone, Copy, Default)]
-struct ChunkSelection {
-    fallback: TimeRange,
-    has_valid_offset: bool,
-    min_start: u64,
-    first_end_bound: u64,
-    max_end: u64,
-    last_start_bound: u64,
+    // 每条索引先在局部变量中计算 min/max，最后一次性合并到 Channel 统计，
+    // 避免对每个 frame 都执行 TimeRange 状态分支。
+    let mut entries = body[6..6 + entries_len].chunks_exact(16);
+    let Some(first) = entries.next() else {
+        return Ok(());
+    };
+    let first_timestamp = u64::from_le_bytes(first[0..8].try_into().unwrap());
+    let (mut min, mut max) = (first_timestamp, first_timestamp);
+    let mut count = 1u64;
+    for entry in entries {
+        let timestamp = u64::from_le_bytes(entry[0..8].try_into().unwrap());
+        min = min.min(timestamp);
+        max = max.max(timestamp);
+        count += 1;
+    }
+
+    range.merge(TimeRange {
+        min,
+        max,
+        count,
+        has_time: true,
+    });
+    Ok(())
 }
 
 struct VideoChannel {
@@ -328,7 +347,7 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
 
     // Revisit the ChunkIndex sequence once to emit only first/last boundary-
     // overlapping MessageIndex records, preserving the Go candidate-selection rule.
-    let mut tasks = Vec::<(u64, u16)>::with_capacity(summary.chunk_indexes.len());
+    let mut tasks = Vec::<IndexTask>::with_capacity(summary.chunk_indexes.len());
     for chunk in &summary.chunk_indexes {
         for (&channel_id, &offset) in &chunk.message_index_offsets {
             if offset == 0 {
@@ -341,19 +360,15 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
                 && (chunk.message_start_time <= selection.first_end_bound
                     || chunk.message_end_time >= selection.last_start_bound)
             {
-                tasks.push((offset, channel_id));
+                tasks.push(IndexTask { offset, channel_id });
             }
         }
     }
 
     // Go also de-duplicates offsets globally. Sorting first makes equal offsets adjacent.
-    tasks.sort_unstable_by_key(|task| task.0);
-    tasks.dedup_by_key(|task| task.0);
-    let index_tasks: Vec<IndexTask> = tasks
-        .into_iter()
-        .map(|(offset, channel_id)| IndexTask { offset, channel_id })
-        .collect();
-    let batches = plan_index_batches(&index_tasks, &mmap)?;
+    tasks.sort_unstable_by_key(|task| task.offset);
+    tasks.dedup_by_key(|task| task.offset);
+    let batches = plan_index_batches(&tasks, &mmap)?;
 
     let mut ranges = HashMap::<u16, TimeRange>::new();
     for batch in batches {
@@ -362,7 +377,7 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
         let bytes = mmap.get(start..end)
             .ok_or_else(|| anyhow!("MessageIndex 批次越界: {}..{}", batch.start, batch.end))?;
 
-        for task in &index_tasks[batch.first_task..batch.end_task] {
+        for task in &tasks[batch.first_task..batch.end_task] {
             let relative = usize::try_from(task.offset - batch.start)
                 .context("MessageIndex 相对偏移超出平台范围")?;
             let range = ranges.entry(task.channel_id).or_default();
