@@ -68,8 +68,8 @@ fn open_messages(path: &str) -> anyhow::Result<(File, memmap2::Mmap)> {
 }
 
 fn detect_ffmpeg() -> bool {
-    Command::new(if cfg!(windows) { "where" } else { "which" })
-        .arg("ffmpeg")
+    Command::new("ffmpeg")
+        .arg("-version")
         .output()
         .is_ok_and(|output| output.status.success())
 }
@@ -115,14 +115,18 @@ fn collect_frames(path: &str, topic: &str) -> anyhow::Result<Vec<Frame>> {
             continue;
         }
         let schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
-        if let Some(Media::Image(frame)) =
-            decode_media(&message.data, schema, &message.channel.message_encoding)?
-        {
-            total = total.saturating_add(frame.data.len());
-            if total > MAX_PLAYBACK_BYTES {
-                anyhow::bail!("视频图像总数据超过 128 MiB 播放缓存上限");
+        match decode_media(&message.data, schema, &message.channel.message_encoding)? {
+            Some(Media::Image(frame)) => {
+                total = total.saturating_add(frame.data.len());
+                if total > MAX_PLAYBACK_BYTES {
+                    anyhow::bail!("视频图像总数据超过 128 MiB 播放缓存上限");
+                }
+                frames.push(frame_with_time(frame, message.log_time));
             }
-            frames.push(frame_with_time(frame, message.log_time));
+            Some(Media::Video { codec }) => {
+                anyhow::bail!("{codec} 视频已识别，但 MP4 封装模块尚未移植；当前播放接口支持图像/MJPEG Topic");
+            }
+            None => {}
         }
     }
     if frames.is_empty() {
@@ -152,34 +156,9 @@ pub async fn probe(Query(query): Query<VideoQuery>) -> Response {
 }
 
 pub async fn play(Query(query): Query<VideoQuery>) -> Response {
-    let result = tokio::task::spawn_blocking(move || {
-        let (_file, mmap) = open_messages(&query.file)?;
-        let mut first_media: Option<&'static str> = None;
-        for item in mcap::MessageStream::new(&mmap[..])? {
-            let message = item?;
-            if message.channel.topic != query.topic {
-                continue;
-            }
-            let schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
-            if let Some(media) = decode_media(&message.data, schema, &message.channel.message_encoding)? {
-                match media {
-                    Media::Video { codec } => {
-                        anyhow::bail!("{codec} 视频已识别，但 Rust MP4 封装模块尚未移植；当前播放接口先支持图像/MJPEG Topic");
-                    }
-                    Media::Image(frame) => {
-                        first_media = Some(frame.mime);
-                        break;
-                    }
-                }
-            }
-        }
-        if first_media.is_none() {
-            anyhow::bail!("Topic 中没有可播放的图像帧");
-        }
-        collect_frames(&query.file, &query.topic)
-    }).await;
+    let result = tokio::task::spawn_blocking(move || collect_frames(&query.file, &query.topic)).await;
 
-    let frames = match result {
+        let frames = match result {
         Ok(Ok(frames)) => frames,
         Ok(Err(error)) => {
             return (StatusCode::UNPROCESSABLE_ENTITY, Json(ApiError { error: error.to_string() })).into_response();
@@ -227,13 +206,16 @@ fn decode_media(data: &[u8], schema: &str, encoding: &str) -> anyhow::Result<Opt
     let enc = encoding.trim().to_ascii_lowercase();
     let schema = schema.trim().to_ascii_lowercase();
     if enc == "protobuf" {
-        if let Some(media) = decode_protobuf(data, &schema, 0)? {
+        if let Ok(Some(media)) = decode_protobuf(data, &schema, 0) {
             return Ok(Some(media));
         }
     } else if enc == "cdr" || enc == "ros1msg" {
-        if let Some(media) = decode_ros_compressed(data, enc == "cdr", &schema)? {
+        if let Ok(Some(media)) = decode_ros_compressed(data, enc == "cdr", &schema) {
             return Ok(Some(media));
         }
+    }
+    if let Some(frame) = embedded_image_frame(data) {
+        return Ok(Some(Media::Image(frame)));
     }
     if has_annex_b(data) {
         if let Some(codec) = infer_h26x(data) {
@@ -241,6 +223,18 @@ fn decode_media(data: &[u8], schema: &str, encoding: &str) -> anyhow::Result<Opt
         }
     }
     Ok(None)
+}
+
+fn embedded_image_frame(data: &[u8]) -> Option<Frame> {
+    let jpeg = data.windows(3).position(|w| w == [0xff, 0xd8, 0xff]);
+    let png = data.windows(8).position(|w| w == b"\\x89PNG\\r\\n\\x1a\\n");
+    let start = match (jpeg, png) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    image_frame(&data[start..])
 }
 
 fn image_frame(data: &[u8]) -> Option<Frame> {
@@ -442,6 +436,12 @@ fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_embedded_jpeg_payload() {
+        let payload = [0x01, 0x02, 0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+        assert_eq!(embedded_image_frame(&payload).unwrap().mime, "image/jpeg");
+    }
 
     #[test]
     fn detects_jpeg_png_and_webp_magic() {
