@@ -87,6 +87,7 @@ fn probe_file(path: &str, topic: &str) -> anyhow::Result<ProbeResponse> {
     }
     let (_file, mmap) = open_messages(path)?;
     for item in mcap::MessageStream::new(&mmap[..])? {
+        if sender.is_closed() { return Ok(()); }
         let message = item?;
         if message.channel.topic != topic {
             continue;
@@ -1213,7 +1214,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("multipart/x-mixed-replace"));
         let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
-        assert!(body.windows(13).any(|part| part == b"--mcapframe\\r\\n"));
+        assert!(body.windows(13).any(|part| part == b"--mcapframe\r\n"));
         assert!(body.windows(4).any(|part| part == [0xff, 0xd8, 0xff, 0xd9]));
     }
 
