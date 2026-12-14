@@ -6,6 +6,7 @@ use axum::{
     Json,
 };
 use futures_util::stream;
+use image::ImageEncoder;
 use memmap2::MmapOptions;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -210,6 +211,11 @@ fn decode_media(data: &[u8], schema: &str, encoding: &str) -> anyhow::Result<Opt
             return Ok(Some(media));
         }
     } else if enc == "cdr" || enc == "ros1msg" {
+        if is_raw_image_schema(&schema) {
+            if let Ok(Some(frame)) = decode_ros_raw_image(data, enc == "cdr") {
+                return Ok(Some(Media::Image(frame)));
+            }
+        }
         if let Ok(Some(media)) = decode_ros_compressed(data, enc == "cdr", &schema) {
             return Ok(Some(media));
         }
@@ -259,6 +265,7 @@ fn decode_protobuf(data: &[u8], schema: &str, depth: usize) -> anyhow::Result<Op
     }
     let mut pos = 0usize;
     let mut payloads: Vec<&[u8]> = Vec::new();
+    let mut format_hint = String::new();
     while pos < data.len() {
         let (tag, used) = read_varint(data, pos)?;
         pos += used;
@@ -281,10 +288,15 @@ fn decode_protobuf(data: &[u8], schema: &str, depth: usize) -> anyhow::Result<Op
                 if let Some(frame) = image_frame(payload) {
                     return Ok(Some(Media::Image(frame)));
                 }
-                if has_annex_b(payload) {
-                    if let Some(codec) = infer_h26x(payload) {
-                        return Ok(Some(Media::Video { codec }));
+                if payload.len() <= 64 {
+                    if let Ok(value) = std::str::from_utf8(payload) {
+                        if parse_codec_hint(value).is_some() {
+                            format_hint = value.to_string();
+                        }
                     }
+                }
+                if let Some(codec) = classify_video_payload(payload, &format_hint, schema) {
+                    return Ok(Some(Media::Video { codec }));
                 }
                 payloads.push(payload);
             }
@@ -293,7 +305,7 @@ fn decode_protobuf(data: &[u8], schema: &str, depth: usize) -> anyhow::Result<Op
         }
     }
     for payload in &payloads {
-        if let Some(media) = decode_protobuf(payload, schema, depth + 1)? {
+        if let Ok(Some(media)) = decode_protobuf(payload, schema, depth + 1) {
             return Ok(Some(media));
         }
     }
@@ -352,16 +364,138 @@ fn decode_ros_compressed(data: &[u8], cdr: bool, schema: &str) -> anyhow::Result
         return Ok(Some(Media::Image(frame)));
     }
     let hint = format.to_ascii_lowercase();
-    if has_annex_b(&payload) {
-        if let Some(codec) = infer_h26x(&payload).or_else(|| {
-            if hint.contains("h265") || hint.contains("hevc") { Some("h265") }
-            else if hint.contains("h264") || hint.contains("avc") { Some("h264") }
-            else { None }
-        }) {
-            return Ok(Some(Media::Video { codec }));
-        }
+    if let Some(codec) = classify_video_payload(&payload, &format, schema) {
+        return Ok(Some(Media::Video { codec }));
     }
     Ok(None)
+}
+
+fn is_raw_image_schema(schema: &str) -> bool {
+    !schema.contains("compressed")
+        && !schema.contains("video")
+        && (schema.ends_with("/image") || schema.ends_with(".image") || schema.contains("msg/image"))
+}
+
+fn decode_ros_raw_image(data: &[u8], cdr: bool) -> anyhow::Result<Option<Frame>> {
+    if data.len() < 24 {
+        return Ok(None);
+    }
+    let mut pos = 4usize;
+    pos += 8; // Header timestamp
+    let (_, next) = read_ros_string(data, pos, cdr)?;
+    pos = next;
+    let height = read_u32(data, pos)? as usize;
+    let width = read_u32(data, pos + 4)? as usize;
+    pos += 8;
+    let (encoding, next) = read_ros_string(data, pos, cdr)?;
+    pos = next;
+    pos = pos.checked_add(1).filter(|v| *v <= data.len()).ok_or_else(|| anyhow::anyhow!("Image is_bigendian 字段缺失"))?;
+    if cdr { pos = (pos + 3) & !3; }
+    let step = read_u32(data, pos)? as usize;
+    let data_len = read_u32(data, pos + 4)? as usize;
+    pos += 8;
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || width.saturating_mul(height) > 64 * 1024 * 1024 {
+        anyhow::bail!("Image 宽高非法");
+    }
+    let end = pos.checked_add(data_len).filter(|v| *v <= data.len()).ok_or_else(|| anyhow::anyhow!("Image 像素数据越界"))?;
+    let pixels = &data[pos..end];
+    let encoding = encoding.to_ascii_lowercase();
+    let channels = match encoding.as_str() {
+        "rgb8" | "bgr8" => 3,
+        "rgba8" | "bgra8" => 4,
+        "mono8" | "8uc1" => 1,
+        _ => anyhow::bail!("暂不支持原始图像像素格式: {encoding}"),
+    };
+    let min_step = width.checked_mul(channels).ok_or_else(|| anyhow::anyhow!("Image 行宽溢出"))?;
+    if step < min_step || pixels.len() < step.saturating_mul(height) {
+        anyhow::bail!("Image 像素缓冲区长度不足");
+    }
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    for y in 0..height {
+        let row = &pixels[y * step..];
+        for x in 0..width {
+            let p = &row[x * channels..x * channels + channels];
+            let (r, g, b) = match encoding.as_str() {
+                "rgb8" => (p[0], p[1], p[2]),
+                "bgr8" => (p[2], p[1], p[0]),
+                "rgba8" => (p[0], p[1], p[2]),
+                "bgra8" => (p[2], p[1], p[0]),
+                "mono8" | "8uc1" => (p[0], p[0], p[0]),
+                _ => unreachable!(),
+            };
+            rgb.extend_from_slice(&[r, g, b]);
+        }
+    }
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
+        .write_image(&rgb, width as u32, height as u32, image::ExtendedColorType::Rgb8)?;
+    Ok(Some(Frame { timestamp: 0, mime: "image/jpeg", codec: "jpeg", data: jpeg }))
+}
+
+fn parse_codec_hint(raw: &str) -> Option<&'static str> {
+    let value = raw.to_ascii_lowercase();
+    if value.contains("h265") || value.contains("h.265") || value.contains("hevc") {
+        Some("h265")
+    } else if value.contains("h264") || value.contains("h.264") || value.contains("avc") {
+        Some("h264")
+    } else {
+        None
+    }
+}
+
+fn classify_video_payload(payload: &[u8], format: &str, schema: &str) -> Option<&'static str> {
+    if payload.len() < 4 || payload.len() > MAX_FRAME_BYTES {
+        return None;
+    }
+    let nalus = if has_annex_b(payload) {
+        split_annex_b(payload)
+    } else if parse_length_prefixed_nalus(payload) {
+        split_length_prefixed_nalus(payload)
+    } else {
+        Vec::new()
+    };
+    if nalus.is_empty() {
+        return None;
+    }
+    parse_codec_hint(format)
+        .or_else(|| parse_codec_hint(schema))
+        .or_else(|| infer_h26x_nalus(&nalus))
+}
+
+fn parse_length_prefixed_nalus(payload: &[u8]) -> bool {
+    !split_length_prefixed_nalus(payload).is_empty()
+}
+
+fn split_length_prefixed_nalus(payload: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset + 4 <= payload.len() {
+        let len = u32::from_be_bytes(payload[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        if len == 0 || len > payload.len().saturating_sub(offset) {
+            return Vec::new();
+        }
+        out.push(&payload[offset..offset + len]);
+        offset += len;
+    }
+    if offset == payload.len() { out } else { Vec::new() }
+}
+
+fn infer_h26x_nalus(nalus: &[&[u8]]) -> Option<&'static str> {
+    let mut h264 = 0;
+    let mut h265 = 0;
+    for nal in nalus {
+        if nal.is_empty() { continue; }
+        let ty = nal[0] & 0x1f;
+        if ty == 7 || ty == 8 || ty == 5 { h264 += 3; }
+        else if ty == 1 || ty == 6 || ty == 9 { h264 += 1; }
+        if nal.len() >= 2 && nal[0] & 0x80 == 0 {
+            let ty = (nal[0] >> 1) & 0x3f;
+            if ty == 32 || ty == 33 || ty == 34 || (16..=21).contains(&ty) { h265 += 4; }
+            else if ty <= 9 || ty == 35 || ty == 39 { h265 += 1; }
+        }
+    }
+    if h265 > h264 { Some("h265") } else if h264 > 0 { Some("h264") } else { None }
 }
 
 fn read_ros_string(data: &[u8], mut pos: usize, cdr: bool) -> anyhow::Result<(String, usize)> {
