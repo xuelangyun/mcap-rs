@@ -317,12 +317,13 @@ mod tests {
         fs::create_dir_all(&task).unwrap();
         fs::write(task.join("episode.FIN.mcap"), []).unwrap();
 
-        let (level, groups) = plan(&root).unwrap();
+        let (level, mut groups) = plan(&root).unwrap();
         assert_eq!(level, "batch");
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].items.len(), 1);
         assert_eq!(groups[0].items[0].fin_files, vec!["episode.FIN.mcap"]);
-        let scanned = scan_item(item(&task, dirs(&task)));
+        let planned_item = groups[0].items.pop().unwrap();
+        let scanned = scan_item(planned_item);
         assert_eq!(scanned.status, "invalid_mcap");
         assert!(!scanned.error_message.is_empty());
         let _ = fs::remove_dir_all(root);
