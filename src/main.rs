@@ -25,5 +25,15 @@ async fn scan(State(s):State<StateData>,Json(q):Json<ScanRequest>)->impl IntoRes
  match tokio::task::spawn_blocking(move||scanner::scan_many(&paths,s.workers)).await{Ok(Ok(v))=>(StatusCode::OK,Json(v)).into_response(),Ok(Err(e))=>(StatusCode::BAD_REQUEST,Json(ApiError{error:e.to_string()})).into_response(),Err(e)=>(StatusCode::INTERNAL_SERVER_ERROR,Json(ApiError{error:e.to_string()})).into_response()}
 }
 async fn shutdown(State(s):State<StateData>,h:HeaderMap)->impl IntoResponse{if !loopback(&h)||!same_origin(&h){return (StatusCode::FORBIDDEN,Json(ApiError{error:"仅允许本机页面安全退出".into()})).into_response()}s.stop.notify_one();(StatusCode::OK,Json(serde_json::json!({"ok":true}))).into_response()}
-fn loopback(h:&HeaderMap)->bool{let v=h.get("host").and_then(|x|x.to_str().ok()).unwrap_or("");let v=v.split(':').next().unwrap_or(v);v=="127.0.0.1"||v=="localhost"||v=="[::1]"}
+fn loopback(h: &HeaderMap) -> bool {
+    let host = h.get("host").and_then(|value| value.to_str().ok()).unwrap_or("");
+    // Host headers may contain a port. Handle bracketed IPv6 separately so
+    // [::1]:port is recognized correctly instead of being split at the first ':'.
+    let hostname = if let Some(rest) = host.strip_prefix('[') {
+        rest.split_once(']').map(|(ip, _)| ip).unwrap_or("")
+    } else {
+        host.rsplit_once(':').map(|(name, _)| name).unwrap_or(host)
+    };
+    hostname == "127.0.0.1" || hostname.eq_ignore_ascii_case("localhost") || hostname == "::1"
+}
 fn same_origin(h:&HeaderMap)->bool{let o=h.get("origin").and_then(|x|x.to_str().ok()).unwrap_or("");let host=h.get("host").and_then(|x|x.to_str().ok()).unwrap_or("");o==format!("http://{}",host)||o==format!("https://{}",host)}
