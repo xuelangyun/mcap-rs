@@ -708,36 +708,36 @@ fn get_cached_video_mp4(
 
     // Build outside the global cache lock: different MCAP files can be muxed concurrently.
     // Requests for the same key wait above and reuse the single completed result.
-    let built = (|| -> anyhow::Result<Arc<tempfile::NamedTempFile>> {
+    let built = (|| -> anyhow::Result<(Arc<tempfile::NamedTempFile>, u64)> {
         let (temp, codec) = build_video_mp4(path, topic)?;
         let temp = if codec == "h265" && transcode.eq_ignore_ascii_case("h264") {
             transcode_h265_to_h264(temp)?
         } else {
             temp
         };
-        Ok(Arc::new(temp))
+        let size = temp.as_file().metadata()?.len();
+        Ok((Arc::new(temp), size))
     })();
 
     let mut state = lock.lock().map_err(|_| anyhow::anyhow!("视频缓存锁已损坏"))?;
     state.building.remove(&key);
-    if let Ok(file) = &built {
-        let size = file.as_file().metadata()?.len();
-        if size <= MAX_VIDEO_CACHE_ENTRY {
+    if let Ok((file, size)) = &built {
+        if *size <= MAX_VIDEO_CACHE_ENTRY {
             while state.entries.len() >= 4
                 || state.entries.iter().map(|entry| entry.size).sum::<u64>()
-                    .saturating_add(size) > MAX_VIDEO_CACHE_BYTES
+                    .saturating_add(*size) > MAX_VIDEO_CACHE_BYTES
             {
                 if state.entries.pop_front().is_none() { break; }
             }
             state.entries.push_back(VideoCacheItem {
                 key,
                 file: file.clone(),
-                size,
+                size: *size,
             });
         }
     }
     ready.notify_all();
-    built
+    built.map(|(file, _)| file)
 }
 
 fn video_cache_key(path: &str, topic: &str, transcode: &str) -> anyhow::Result<String> {
