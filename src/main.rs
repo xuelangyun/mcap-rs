@@ -1,39 +1,295 @@
 mod scanner;
 mod mcap_reader;
-use axum::{extract::State,http::{HeaderMap,StatusCode},response::IntoResponse,routing::{get,post},Json,Router};
-use serde::{Deserialize,Serialize};
-use std::{path::PathBuf,sync::Arc};
+
+use axum::{
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Component, Path, PathBuf},
+    process::Command,
+    sync::Arc,
+};
 use tokio::sync::Notify;
 use tower_http::services::ServeDir;
-#[derive(Clone)] struct StateData{root:String,workers:usize,stop:Arc<Notify>}
-#[derive(Serialize)] #[serde(rename_all="camelCase")] struct Config{default_root:String,os:&'static str,default_workers:usize,can_shutdown:bool}
-#[derive(Deserialize)] struct ScanRequest{path:String,workers:Option<usize>}
-#[derive(Serialize)] struct ApiError{error:String}
-#[tokio::main] async fn main()->anyhow::Result<()>{
- let mut addr="127.0.0.1:0".to_string();let mut root=String::new();let mut workers=1usize;let mut a=std::env::args().skip(1);
- while let Some(v)=a.next(){match v.as_str(){"-addr"=>addr=a.next().unwrap_or(addr),"-root"=>root=a.next().unwrap_or_default(),"-workers"=>workers=a.next().and_then(|x|x.parse().ok()).unwrap_or(1),"--help"=>{println!("mcap-time-rs [-addr ADDRESS] [-root PATH] [-workers N]");return Ok(())},_=>{}}}
- let stop=Arc::new(Notify::new());let state=StateData{root,workers:workers.max(1),stop:stop.clone()};
- let app=Router::new().route("/api/config",get(config)).route("/api/scan",post(scan)).route("/api/shutdown",post(shutdown)).fallback_service(ServeDir::new("web").append_index_html_on_directories(true)).with_state(state);
- let listener=tokio::net::TcpListener::bind(&addr).await?;let local=listener.local_addr()?;let host=if local.ip().is_unspecified(){format!("127.0.0.1:{}",local.port())}else{local.to_string()};let url=format!("http://{}",host);
- println!("MCAP Time Rust 已启动: {}",url);let _=webbrowser::open(&url);
- axum::serve(listener,app).with_graceful_shutdown(async move{tokio::select!{_ = tokio::signal::ctrl_c()=>{},_ = stop.notified()=>{}}}).await?;Ok(())
+
+#[derive(Clone)]
+struct StateData {
+    root: String,
+    workers: usize,
+    stop: Arc<Notify>,
 }
-async fn config(State(s):State<StateData>,h:HeaderMap)->Json<Config>{Json(Config{default_root:s.root,os:std::env::consts::OS,default_workers:s.workers,can_shutdown:loopback(&h)})}
-async fn scan(State(s):State<StateData>,Json(q):Json<ScanRequest>)->impl IntoResponse{
- let paths:Vec<PathBuf>=q.path.split([';','；','\n','\r']).map(|x|PathBuf::from(x.trim().trim_matches('"').trim_matches('\'').to_string())).filter(|p|!p.as_os_str().is_empty()).collect();
- if paths.is_empty(){return (StatusCode::BAD_REQUEST,Json(ApiError{error:"请填写有效目录".into()})).into_response()}
- let workers=effective_scan_workers(q.workers,s.workers);
- match tokio::task::spawn_blocking(move||scanner::scan_many(&paths,workers)).await{Ok(Ok(v))=>(StatusCode::OK,Json(v)).into_response(),Ok(Err(e))=>(StatusCode::BAD_REQUEST,Json(ApiError{error:e.to_string()})).into_response(),Err(e)=>(StatusCode::INTERNAL_SERVER_ERROR,Json(ApiError{error:e.to_string()})).into_response()}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Config {
+    default_root: String,
+    os: &'static str,
+    default_workers: usize,
+    can_shutdown: bool,
 }
-async fn shutdown(State(s):State<StateData>,h:HeaderMap)->impl IntoResponse{if !loopback(&h)||!same_origin(&h){return (StatusCode::FORBIDDEN,Json(ApiError{error:"仅允许本机页面安全退出".into()})).into_response()}s.stop.notify_one();(StatusCode::OK,Json(serde_json::json!({"ok":true}))).into_response()}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScanRequest {
+    path: String,
+    workers: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct PathQuery {
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PathRequest {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteRequest {
+    path: String,
+    root_path: String,
+    level: String,
+}
+
+#[derive(Serialize)]
+struct ApiError {
+    error: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DirEntry {
+    name: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DirList {
+    current_path: String,
+    parent_path: String,
+    is_root_list: bool,
+    entries: Vec<DirEntry>,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let mut addr = "127.0.0.1:0".to_string();
+    let mut root = String::new();
+    let mut workers = 1usize;
+    let mut args = std::env::args().skip(1);
+    while let Some(value) = args.next() {
+        match value.as_str() {
+            "-addr" => addr = args.next().unwrap_or(addr),
+            "-root" => root = args.next().unwrap_or_default(),
+            "-workers" => workers = args.next().and_then(|v| v.parse().ok()).unwrap_or(1),
+            "--help" => {
+                println!("mcap-time-rs [-addr ADDRESS] [-root PATH] [-workers N]");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    let stop = Arc::new(Notify::new());
+    let state = StateData { root, workers: workers.max(1), stop: stop.clone() };
+    let app = Router::new()
+        .route("/api/config", get(config))
+        .route("/api/scan", post(scan))
+        .route("/api/fs/list", get(list_directories))
+        .route("/api/fs/open", post(open_directory))
+        .route("/api/fs/delete", post(delete_directory))
+        .route("/api/shutdown", post(shutdown))
+        .route("/api/video/probe", get(video_unavailable))
+        .route("/api/video/play", get(video_unavailable))
+        .fallback_service(ServeDir::new("web").append_index_html_on_directories(true))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let local = listener.local_addr()?;
+    let host = if local.ip().is_unspecified() {
+        format!("127.0.0.1:{}", local.port())
+    } else {
+        local.to_string()
+    };
+    let url = format!("http://{host}");
+    println!("MCAP Time Rust 已启动: {url}");
+    let _ = webbrowser::open(&url);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = stop.notified() => {},
+            }
+        })
+        .await?;
+    Ok(())
+}
+
+async fn config(State(state): State<StateData>, headers: HeaderMap) -> Json<Config> {
+    Json(Config {
+        default_root: state.root,
+        os: std::env::consts::OS,
+        default_workers: state.workers,
+        can_shutdown: loopback(&headers),
+    })
+}
+
+async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) -> impl IntoResponse {
+    let paths: Vec<PathBuf> = request.path
+        .split([';', '；', '\\n', '\\r'])
+        .map(|part| PathBuf::from(part.trim().trim_matches('"').trim_matches('\\'').to_string()))
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect();
+    if paths.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(ApiError { error: "请填写有效目录路径".into() })).into_response();
+    }
+    let workers = effective_scan_workers(request.workers, state.workers);
+    match tokio::task::spawn_blocking(move || scanner::scan_many(&paths, workers)).await {
+        Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(Err(error)) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn list_directories(Query(query): Query<PathQuery>) -> impl IntoResponse {
+    match tokio::task::spawn_blocking(move || list_directory(query.path.as_deref().unwrap_or(""))).await {
+        Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(Err(error)) => (StatusCode::BAD_REQUEST, Json(ApiError { error })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+fn list_directory(raw_path: &str) -> Result<DirList, String> {
+    let raw_path = raw_path.trim();
+    if raw_path.is_empty() {
+        let mut entries = Vec::new();
+        #[cfg(windows)]
+        for letter in b'A'..=b'Z' {
+            let drive = format!("{}:\\", letter as char);
+            if Path::new(&drive).is_dir() {
+                entries.push(DirEntry { name: drive.clone(), path: drive });
+            }
+        }
+        #[cfg(not(windows))]
+        entries.push(DirEntry { name: "/".into(), path: "/".into() });
+        return Ok(DirList { current_path: String::new(), parent_path: String::new(), is_root_list: true, entries });
+    }
+
+    let path = PathBuf::from(raw_path);
+    let metadata = std::fs::metadata(&path).map_err(|e| format!("访问目录失败: {e}"))?;
+    if !metadata.is_dir() {
+        return Err(format!("指定路径不是目录: {}", path.display()));
+    }
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&path).map_err(|e| format!("读取目录失败: {e}"))? {
+        let entry = match entry { Ok(value) => value, Err(_) => continue };
+        let file_type = match entry.file_type() { Ok(value) => value, Err(_) => continue };
+        let child = entry.path();
+        let is_dir = file_type.is_dir() || (file_type.is_symlink() && std::fs::metadata(&child).map(|m| m.is_dir()).unwrap_or(false));
+        if is_dir {
+            entries.push(DirEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                path: child.to_string_lossy().into_owned(),
+            });
+        }
+    }
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    let current = std::fs::canonicalize(&path).unwrap_or(path);
+    let parent = current.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(DirList {
+        current_path: current.to_string_lossy().into_owned(),
+        parent_path: if parent == current.to_string_lossy() { String::new() } else { parent },
+        is_root_list: false,
+        entries,
+    })
+}
+
+async fn open_directory(Json(request): Json<PathRequest>) -> impl IntoResponse {
+    let path = PathBuf::from(request.path.trim());
+    if request.path.trim().is_empty() || !path.is_dir() {
+        return (StatusCode::BAD_REQUEST, Json(ApiError { error: "目标目录不存在或不可访问".into() })).into_response();
+    }
+    let result = open_directory_os(&path);
+    match result {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true, "message": "已打开文件夹"}))).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(ApiError { error })).into_response(),
+    }
+}
+
+fn open_directory_os(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    let mut command = { let mut c = Command::new("explorer"); c.arg(path); c };
+    #[cfg(target_os = "macos")]
+    let mut command = { let mut c = Command::new("open"); c.arg(path); c };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = { let mut c = Command::new("xdg-open"); c.arg(path); c };
+    command.spawn().map(|_| ()).map_err(|e| format!("打开文件夹失败: {e}"))
+}
+
+async fn delete_directory(Json(request): Json<DeleteRequest>) -> impl IntoResponse {
+    let result = tokio::task::spawn_blocking(move || {
+        delete_data_directory(&request.path, &request.root_path, &request.level)
+    }).await;
+    match result {
+        Ok(Ok(())) => (StatusCode::OK, Json(serde_json::json!({"ok": true, "message": "已删除数据目录"}))).into_response(),
+        Ok(Err(error)) => (StatusCode::BAD_REQUEST, Json(ApiError { error })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+fn delete_data_directory(target: &str, root: &str, level: &str) -> Result<(), String> {
+    let target = std::fs::canonicalize(target).map_err(|e| format!("访问目标目录失败: {e}"))?;
+    let root = std::fs::canonicalize(root).map_err(|e| format!("访问扫描根目录失败: {e}"))?;
+    let metadata = std::fs::symlink_metadata(&target).map_err(|e| format!("读取目标目录失败: {e}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("拒绝删除非普通目录或符号链接".into());
+    }
+    if target == root.parent().unwrap_or(&root) || target.parent().is_none() {
+        return Err("拒绝删除磁盘根目录或根目录的直接父目录".into());
+    }
+    let relative = target.strip_prefix(&root).map_err(|_| "拒绝删除扫描范围外的目录".to_string())?;
+    let parts: Vec<_> = relative.components().filter(|c| matches!(c, Component::Normal(_))).collect();
+    let allowed = match level {
+        "root" => parts.len() == 2,
+        "batch" => parts.len() == 1,
+        "item" => relative.as_os_str().is_empty() && target.parent().and_then(Path::parent).is_some(),
+        _ => false,
+    };
+    if !allowed {
+        return Err("目标目录层级与扫描结果不匹配，拒绝删除".into());
+    }
+    std::fs::remove_dir_all(&target).map_err(|e| format!("删除目录失败: {e}"))
+}
+
+async fn video_unavailable() -> impl IntoResponse {
+    (StatusCode::NOT_IMPLEMENTED, Json(ApiError {
+        error: "Rust 版视频播放接口尚未移植；当前可使用 MCAP 时长统计、分组筛选和目录操作。".into(),
+    }))
+}
+
+async fn shutdown(State(state): State<StateData>, headers: HeaderMap) -> impl IntoResponse {
+    if !loopback(&headers) || !same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, Json(ApiError { error: "仅允许本机页面安全退出".into() })).into_response();
+    }
+    state.stop.notify_one();
+    (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
+}
+
 fn effective_scan_workers(requested: Option<usize>, default: usize) -> usize {
     requested.unwrap_or(default.max(1)).clamp(1, 32)
 }
 
-fn loopback(h: &HeaderMap) -> bool {
-    let host = h.get("host").and_then(|value| value.to_str().ok()).unwrap_or("");
-    // Host headers may contain a port. Handle bracketed IPv6 separately so
-    // [::1]:port is recognized correctly instead of being split at the first ':'.
+fn loopback(headers: &HeaderMap) -> bool {
+    let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
     let hostname = if let Some(rest) = host.strip_prefix('[') {
         rest.split_once(']').map(|(ip, _)| ip).unwrap_or("")
     } else {
@@ -41,7 +297,12 @@ fn loopback(h: &HeaderMap) -> bool {
     };
     hostname == "127.0.0.1" || hostname.eq_ignore_ascii_case("localhost") || hostname == "::1"
 }
-fn same_origin(h:&HeaderMap)->bool{let o=h.get("origin").and_then(|x|x.to_str().ok()).unwrap_or("");let host=h.get("host").and_then(|x|x.to_str().ok()).unwrap_or("");o==format!("http://{}",host)||o==format!("https://{}",host)}
+
+fn same_origin(headers: &HeaderMap) -> bool {
+    let origin = headers.get("origin").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
+    origin == format!("http://{host}") || origin == format!("https://{host}")
+}
 
 #[cfg(test)]
 mod tests {
@@ -58,6 +319,15 @@ mod tests {
     }
 
     #[test]
+    fn loopback_rejects_non_local_hosts() {
+        for host in ["0.0.0.0:8080", "192.168.1.10:8080", "example.com"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static(host));
+            assert!(!loopback(&headers), "expected non-loopback host: {host}");
+        }
+    }
+
+    #[test]
     fn scan_worker_count_is_bounded_and_uses_config_default() {
         assert_eq!(effective_scan_workers(None, 4), 4);
         assert_eq!(effective_scan_workers(Some(0), 4), 1);
@@ -67,11 +337,14 @@ mod tests {
     }
 
     #[test]
-    fn loopback_rejects_non_local_hosts() {
-        for host in ["0.0.0.0:8080", "192.168.1.10:8080", "example.com"] {
-            let mut headers = HeaderMap::new();
-            headers.insert("host", HeaderValue::from_static(host));
-            assert!(!loopback(&headers), "expected non-loopback host: {host}");
-        }
+    fn directory_browser_lists_only_directories() {
+        let root = std::env::temp_dir().join(format!("mcap-rs-browser-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("b-dir")).unwrap();
+        std::fs::create_dir_all(root.join("a-dir")).unwrap();
+        std::fs::write(root.join("file.txt"), "ignored").unwrap();
+        let listed = list_directory(root.to_str().unwrap()).unwrap();
+        assert_eq!(listed.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["a-dir", "b-dir"]);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
