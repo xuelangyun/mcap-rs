@@ -74,15 +74,15 @@ jobs:
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force dist | Out-Null
           $archive = "mcap-time-rs-$env:RELEASE_TAG-windows-x86_64.zip"
-          $sourceDir = Join-Path $env:GITHUB_WORKSPACE "target\\${{ matrix.target }}\\release"
+          $sourceDir = Join-Path $env:GITHUB_WORKSPACE "target/${{ matrix.target }}/release"
           Push-Location $sourceDir
           try {
-            Compress-Archive -Path "${{ matrix.binary }}" -DestinationPath (Join-Path $env:GITHUB_WORKSPACE "dist\\$archive") -CompressionLevel Optimal -Force
+            Compress-Archive -Path "${{ matrix.binary }}" -DestinationPath (Join-Path $env:GITHUB_WORKSPACE "dist/$archive") -CompressionLevel Optimal -Force
           }
           finally {
             Pop-Location
           }
-          if (!(Test-Path (Join-Path $env:GITHUB_WORKSPACE "dist\\$archive"))) {
+          if (!(Test-Path (Join-Path $env:GITHUB_WORKSPACE "dist/$archive"))) {
             throw "Windows package was not created: $archive"
           }
       - uses: actions/upload-artifact@v4
@@ -106,7 +106,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -d '' archives < <(find packages -type f \\( -name '*.tar.gz' -o -name '*.zip' \\) -print0 | sort -z)
+          mapfile -d '' archives < <(find packages -type f \( -name '*.tar.gz' -o -name '*.zip' \) -print0 | sort -z)
           if [[ "${#archives[@]}" -ne 2 ]]; then
             echo "Expected exactly two platform archives, found ${#archives[@]}"
             find packages -maxdepth 3 -type f -print
@@ -115,7 +115,7 @@ jobs:
           : > packages/SHA256SUMS
           for archive in "${archives[@]}"; do
             hash="$(sha256sum "$archive" | awk '{print $1}')"
-            printf '%s  %s\\n' "$hash" "$(basename "$archive")" >> packages/SHA256SUMS
+            printf '%s  %s\n' "$hash" "$(basename "$archive")" >> packages/SHA256SUMS
           done
           cat packages/SHA256SUMS
       - name: Create release and upload packages
