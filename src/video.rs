@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     convert::Infallible,
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::SeekFrom,
     path::Path,
     process::Command,
     time::Duration,
@@ -324,7 +324,7 @@ fn decode_media(data: &[u8], schema: &str, encoding: &str) -> anyhow::Result<Opt
     }
     if has_annex_b(data) {
         if let Some(codec) = infer_h26x(data) {
-            return Ok(Some(Media::Video { codec, data: payload.to_vec() }));
+            return Ok(Some(Media::Video { codec, data: data.to_vec() }));
         }
     }
     Ok(None)
