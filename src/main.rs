@@ -168,7 +168,8 @@ async fn shutdown_signal(stop: Arc<Notify>) {
 
 #[cfg(target_os = "linux")]
 fn launch_in_terminal_if_needed() -> anyhow::Result<bool> {
-    if std::env::var("MCAP_TIME_IN_TERMINAL").as_deref() == Ok("1")
+    if std::env::var_os("MCAP_TIME_IN_TERMINAL")
+        .is_some_and(|value| value == std::ffi::OsStr::new("1"))
         || has_interactive_terminal()
         || (std::env::var_os("DISPLAY").is_none()
             && std::env::var_os("WAYLAND_DISPLAY").is_none())
