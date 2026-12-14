@@ -363,7 +363,6 @@ fn decode_ros_compressed(data: &[u8], cdr: bool, schema: &str) -> anyhow::Result
     if let Some(frame) = image_frame(&payload) {
         return Ok(Some(Media::Image(frame)));
     }
-    let hint = format.to_ascii_lowercase();
     if let Some(codec) = classify_video_payload(&payload, &format, schema) {
         return Ok(Some(Media::Video { codec }));
     }
@@ -610,6 +609,33 @@ mod tests {
         msg.extend_from_slice(&jpeg);
         let found = decode_ros_compressed(&msg, false, "sensor_msgs/compressedimage").unwrap();
         assert!(matches!(found, Some(Media::Image(_))));
+    }
+
+    #[test]
+    fn ros1_raw_rgb_image_is_encoded_to_jpeg() {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&0u32.to_le_bytes()); // seq
+        msg.extend_from_slice(&0u32.to_le_bytes()); // stamp sec
+        msg.extend_from_slice(&0u32.to_le_bytes()); // stamp nsec
+        msg.extend_from_slice(&1u32.to_le_bytes()); // frame_id length
+        msg.push(0);
+        msg.extend_from_slice(&1u32.to_le_bytes()); // height
+        msg.extend_from_slice(&1u32.to_le_bytes()); // width
+        msg.extend_from_slice(&5u32.to_le_bytes()); // encoding length
+        msg.extend_from_slice(b"rgb8\\0");
+        msg.push(0); // is_bigendian
+        msg.extend_from_slice(&3u32.to_le_bytes()); // step
+        msg.extend_from_slice(&3u32.to_le_bytes()); // data length
+        msg.extend_from_slice(&[255, 0, 0]);
+        let frame = decode_ros_raw_image(&msg, false).unwrap().unwrap();
+        assert_eq!(frame.mime, "image/jpeg");
+        assert!(frame.data.starts_with(&[0xff, 0xd8, 0xff]));
+    }
+
+    #[test]
+    fn classifies_length_prefixed_h264_payload() {
+        let payload = [0, 0, 0, 2, 0x65, 0x88];
+        assert_eq!(classify_video_payload(&payload, "h264", "video"), Some("h264"));
     }
 
     #[test]
