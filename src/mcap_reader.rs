@@ -205,6 +205,16 @@ fn parse_index_record(
     Ok(())
 }
 
+#[derive(Clone, Copy, Default)]
+struct ChunkSelection {
+    fallback: TimeRange,
+    has_valid_offset: bool,
+    min_start: u64,
+    first_end_bound: u64,
+    max_end: u64,
+    last_start_bound: u64,
+}
+
 struct VideoChannel {
     topic: String,
     schema_name: String,
