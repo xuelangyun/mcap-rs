@@ -212,14 +212,16 @@ pub fn scan_many(paths: &[PathBuf], workers: usize) -> anyhow::Result<ResultData
     let start = Instant::now();
     let effective_workers = workers.max(1);
     let mut groups = Vec::new();
+    let mut roots = Vec::with_capacity(paths.len());
     let mut level = "multi".to_string();
 
     for path in paths {
         let root = path.canonicalize().map_err(|error| anyhow::anyhow!("访问路径失败 {}: {error}", path.display()))?;
         if !root.is_dir() {
-            anyhow::bail!("不是目录: {}", root.display());
+            anyhow::bail!("指定路径不是目录: {}", root.display());
         }
         let (detected_level, mut planned_groups) = plan(&root)?;
+        roots.push(root);
         if paths.len() == 1 {
             level = detected_level;
         }
@@ -264,7 +266,7 @@ pub fn scan_many(paths: &[PathBuf], workers: usize) -> anyhow::Result<ResultData
     let available_topics: Vec<String> = topics.into_iter().collect();
     let default_topic = pick_default_topic(&available_topics);
     Ok(ResultData {
-        root_path: paths.iter().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()).display().to_string()).collect::<Vec<_>>().join("; "),
+        root_path: roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("; "),
         level,
         elapsed_ms: start.elapsed().as_millis(),
         workers: effective_workers,
@@ -347,6 +349,20 @@ mod tests {
         assert_eq!(groups[0].name, "group-a");
         assert_eq!(groups[1].name, "group-b");
         assert_eq!(groups[0].items[0].name, "task-001");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parallel_scan_preserves_item_order_with_large_worker_request() {
+        let root = test_dir("parallel-order");
+        fs::create_dir_all(root.join("task-b")).unwrap();
+        fs::create_dir_all(root.join("task-a")).unwrap();
+
+        let result = scan_many(&[root.clone()], 10_000).unwrap();
+        assert_eq!(result.groups[0].items[0].name, "task-a");
+        assert_eq!(result.groups[0].items[1].name, "task-b");
+        assert_eq!(result.groups[0].items[0].status, "missing_fin");
+        assert_eq!(result.groups[0].items[1].status, "missing_fin");
         let _ = fs::remove_dir_all(root);
     }
 
