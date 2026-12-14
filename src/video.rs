@@ -187,7 +187,7 @@ fn stream_mjpeg_frames(
     Ok(())
 }
 
-fn serve_mjpeg_receiver(mut receiver: tokio::sync::mpsc::Receiver<Result<Frame, String>>) -> Response {
+fn serve_mjpeg_receiver(receiver: tokio::sync::mpsc::Receiver<Result<Frame, String>>) -> Response {
     let parts = stream::unfold((receiver, None::<u64>), |(mut receiver, previous)| async move {
         match receiver.recv().await {
             Some(Ok(frame)) => {
@@ -1005,7 +1005,7 @@ fn parse_h264_dimensions(sps: &[u8]) -> anyhow::Result<(u32, u32)> {
     let _sps_id = br.read_ue()?;
     let mut chroma = 1u32;
     let mut separate_colour_plane = 0u32;
-    if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
+    if matches!(profile, 100 | 110 | 122 | 144 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
         chroma = br.read_ue()?;
         if chroma == 3 { separate_colour_plane = br.read_bit()?; }
         let _bit_depth_luma = br.read_ue()?;
