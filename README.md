@@ -16,6 +16,9 @@ Go 版 [mcap-time](https://github.com/xuelangyun/mcap-time) 的 Rust 跨平台�
 - 与 Go 版对齐的 Web 页面布局：多路径标签、目录浏览、分组汇总、Topic 选择、状态/时长过滤、排序及结果操作。
 - 目录浏览、打开目录、安全删除及安全退出 API；删除操作校验扫描根路径、层级和符号链接。
 - 图像 Topic 播放：识别 JPEG / PNG / WebP、Protobuf、ROS1/ROS2 压缩图像及 ROS 原始 RGB/BGR/RGBA/BGRA/Mono 图像，并输出 MJPEG multipart 流。
+- H.264/H.265 视频 Topic：解析 Annex-B / 4 字节长度前缀 NALU，提取 SPS/PPS/VPS 与分辨率，使用纯 Rust `muxide` 封装 fast-start MP4。
+- MP4 支持 HTTP Range（206 / Content-Range）；临时文件 LRU 最多缓存 4 项、总计 512 MiB，避免浏览器分段请求重复解析 MCAP 和封装。
+- H.265 可按浏览器请求使用 FFmpeg 转码为 H.264；未安装 FFmpeg 时仍可播放浏览器原生支持的 H.265 MP4。
 
 ## MCAP 读取说明
 
@@ -25,8 +28,8 @@ Rust 版本当前使用 Foxglove `mcap` crate 读取 Summary，并使用 mmap �
 
 ## 尚未完成的 Go 版功能
 
-- H.264/H.265 视频播放：MP4 封装、HTTP Range、可选 H.265→H.264 转码及视频缓存。当前已识别编码格式，但这些播放功能仍待实现。
-- MP4 LRU 缓存和转码任务去重。
+- 完整 B 帧 PTS/DTS 对齐（当前以 MCAP LogTime 构造单调时间轴，异常/重复时间戳按中位帧间隔修正）。
+- 音频轨道封装、音视频同步及多音轨支持。
 - Linux 独立终端启动与关闭行为的完整对齐。
 
 当前版本不应视为 Go 版全部功能的完整替代品。
