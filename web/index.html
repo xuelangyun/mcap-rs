@@ -1,1 +1,232 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MCAP Time</title><link rel="stylesheet" href="/style.css"></head><body><main><header><div><h1>MCAP Time</h1><small>Rust · Linux / Windows</small></div><button id="shutdown" class="secondary">安全退出</button></header><section class="panel"><label>数据目录（多个目录使用分号或换行分隔）</label><textarea id="paths" rows="2"></textarea><div class="actions"><label>扫描并发 <input id="workers" type="number" min="1" max="32" value="1"></label><button id="scan">开始统计</button><span id="status"></span></div></section><section id="summary" class="summary" hidden></section><section id="results"></section></main><script src="/app.js"></script></body></html>
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MCAP Time</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="alternate icon" href="/icon.ico">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="page-header">
+    <div class="header-inner">
+      <div class="header-actions">
+        <div class="env-badge" id="envBadge">就绪</div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="toolbar-card" aria-label="扫描与筛选控制">
+      <search>
+        <form id="scanForm" class="scan-form">
+          <label for="pathInput" class="inline-label">目录路径</label>
+          <div class="path-editor">
+            <div id="pathTags" class="path-tags" aria-label="已添加的目录路径"></div>
+            <div class="path-add-row">
+              <input
+                id="pathInput"
+                name="path"
+                type="text"
+                placeholder="输入目录路径，或点击浏览目录添加"
+                autocomplete="off"
+                spellcheck="false"
+              >
+              <button type="button" id="addPathBtn" class="btn btn-secondary">添加</button>
+              <button type="button" id="browseBtn" class="btn btn-secondary">浏览目录</button>
+            </div>
+          </div>
+          <button type="submit" id="scanBtn" class="btn btn-primary">开始统计</button>
+          <button type="button" id="exitBtn" class="btn btn-ghost btn-sm" hidden>安全退出</button>
+        </form>
+      </search>
+
+      <div class="controls-row" id="controlsRow" hidden>
+        <div class="topic-picker">
+          <label for="topicSelect" class="inline-label">视频 Topic</label>
+          <select id="topicSelect"></select>
+        </div>
+      </div>
+
+      <p class="error-banner" id="errorBanner" role="alert" hidden></p>
+      <p class="status-notice" id="statusNotice" aria-live="polite" hidden></p>
+    </section>
+
+    <section class="summary-bar" id="summarySection" aria-label="汇总统计指标" hidden>
+      <div class="summary-item is-primary">
+        <span class="summary-k">累计总时长</span>
+        <strong class="summary-v tabular mono" id="sumDurationMain">00:00:00</strong>
+        <span class="summary-meta tabular" id="sumDurationSub">0.0 分 · 0 秒</span>
+      </div>
+      <div class="summary-item">
+        <span class="summary-k">层级</span>
+        <strong class="summary-v-sm" id="sumLevelText">-</strong>
+        <span class="summary-meta tabular" id="sumScanMeta">0 ms</span>
+      </div>
+      <div class="summary-item">
+        <span class="summary-k">有效条目</span>
+        <strong class="summary-v-sm tabular" id="sumOkCount">0 / 0</strong>
+        <span class="summary-meta tabular" id="sumFramesText">0 帧</span>
+      </div>
+      <div class="summary-item" id="anomalyCard">
+        <span class="summary-k">异常目录</span>
+        <strong class="summary-v-sm tabular" id="sumErrCount">0</strong>
+        <span class="summary-meta" id="sumErrHint">正常</span>
+      </div>
+    </section>
+
+    <section class="results-section" id="resultsSection" aria-label="统计结果明细">
+      <div class="empty-state" id="emptyState">
+        <p>请输入或浏览选择 <code>data_original</code> 根目录、任务目录（如 <code>293120_460675</code>）或单条数据目录，点击“开始统计”。</p>
+      </div>
+      <div id="groupOverviewContainer"></div>
+      <div class="detail-panel" id="detailPanel" hidden>
+        <div class="detail-toolbar">
+          <div class="detail-heading-group">
+            <span class="results-section-heading" id="detailHeadingText">数据明细</span>
+            <button type="button" id="clearGroupBtn" class="action-btn" hidden>显示全部分组</button>
+          </div>
+          <div class="detail-filters" role="group" aria-label="明细过滤条件">
+            <div class="filter-buttons" role="group" aria-label="状态筛选">
+              <button type="button" class="chip-btn is-active" data-filter="all" id="filterAllBtn">全部 (<span id="countAll">0</span>)</button>
+              <button type="button" class="chip-btn" data-filter="ok" id="filterOkBtn">正常 (<span id="countOk">0</span>)</button>
+              <button type="button" class="chip-btn" data-filter="error" id="filterErrBtn">异常 (<span id="countErr">0</span>)</button>
+            </div>
+            <div class="duration-controls" role="group" aria-label="按时长秒数筛选">
+              <label for="minDurationInput" class="inline-label">秒数</label>
+              <input id="minDurationInput" type="number" min="0" step="0.1" inputmode="decimal" placeholder="最短" aria-label="最短时长，秒">
+              <span class="duration-separator" aria-hidden="true">至</span>
+              <input id="maxDurationInput" type="number" min="0" step="0.1" inputmode="decimal" placeholder="最长" aria-label="最长时长，秒">
+              <button type="button" id="clearDurationFilterBtn" class="btn btn-secondary btn-sm">清除</button>
+            </div>
+          </div>
+        </div>
+        <p id="sortStatus" role="status" class="visually-hidden"></p>
+        <div id="detailTableContainer"></div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="dirDialog" closedby="any" aria-labelledby="dirDialogTitle">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <h1 id="dirDialogTitle">选择数据目录</h1>
+        <form method="dialog">
+          <button type="submit" class="btn btn-ghost btn-sm" value="cancel" aria-label="关闭目录浏览窗口">关闭</button>
+        </form>
+      </div>
+
+      <div class="dialog-nav">
+        <button type="button" id="dirRootsBtn" class="btn btn-secondary btn-sm">盘符 / 根目录</button>
+        <button type="button" id="dirUpBtn" class="btn btn-secondary btn-sm">上级目录</button>
+        <code class="dialog-current-path" id="dirCurrentPath">根入口</code>
+      </div>
+
+      <p class="error-banner" id="dirError" role="alert" hidden></p>
+
+      <div class="dir-list-wrap" tabindex="0" role="region" aria-label="子目录列表">
+        <ul class="dir-list" id="dirList"></ul>
+      </div>
+
+      <div class="dialog-footer">
+        <span class="dialog-hint">点击目录名进入子目录</span>
+        <div class="dialog-actions">
+          <form method="dialog">
+            <button type="submit" class="btn btn-secondary btn-sm" value="cancel">取消</button>
+          </form>
+          <button type="button" id="dirConfirmBtn" class="btn btn-primary btn-sm" disabled>选择当前目录并统计</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="deleteDialog" aria-labelledby="deleteDialogTitle">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <h1 id="deleteDialogTitle">确认删除该条数据？</h1>
+        <form method="dialog">
+          <button type="submit" class="btn btn-ghost btn-sm" value="cancel" aria-label="关闭删除确认窗口">关闭</button>
+        </form>
+      </div>
+
+      <div class="delete-body">
+        <p class="delete-warning">此操作将从磁盘永久删除整个数据目录及内部全部文件，删除后不可恢复。</p>
+        <dl class="delete-meta">
+          <div>
+            <dt>目录名称</dt>
+            <dd class="mono" id="deleteItemName">-</dd>
+          </div>
+          <div>
+            <dt>完整路径</dt>
+            <dd class="mono delete-path" id="deleteItemPath">-</dd>
+          </div>
+          <div>
+            <dt>占用信息</dt>
+            <dd class="tabular" id="deleteItemInfo">-</dd>
+          </div>
+        </dl>
+        <p class="error-banner" id="deleteError" role="alert" hidden></p>
+      </div>
+
+      <div class="dialog-footer dialog-footer-end">
+        <div class="dialog-actions">
+          <form method="dialog">
+            <button type="submit" id="deleteCancelBtn" class="btn btn-secondary btn-sm" value="cancel" autofocus>取消</button>
+          </form>
+          <button type="button" id="deleteConfirmBtn" class="btn btn-danger btn-sm">确认永久删除</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="shutdownDialog" aria-labelledby="shutdownDialogTitle">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <h1 id="shutdownDialogTitle">确认安全退出？</h1>
+        <form method="dialog">
+          <button type="submit" class="btn btn-ghost btn-sm" value="cancel" aria-label="关闭退出确认窗口">关闭</button>
+        </form>
+      </div>
+      <div class="delete-body">
+        <p class="exit-warning">退出后将停止本机 MCAP Time 服务，当前页面将无法继续扫描或播放。</p>
+        <p class="exit-note">不会删除或修改已扫描的数据，也不会删除磁盘上的任何文件。</p>
+        <p class="error-banner" id="shutdownError" role="alert" hidden></p>
+      </div>
+      <div class="dialog-footer dialog-footer-end">
+        <div class="dialog-actions">
+          <form method="dialog">
+            <button type="submit" id="shutdownCancelBtn" class="btn btn-secondary btn-sm" value="cancel" autofocus>取消</button>
+          </form>
+          <button type="button" id="shutdownConfirmBtn" class="btn btn-danger btn-sm">安全退出</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="videoDialog" class="video-dialog" aria-labelledby="videoTitle">
+    <div class="video-dialog-shell">
+      <div class="dialog-header">
+        <h2 id="videoTitle">视频播放</h2>
+        <form method="dialog">
+          <button type="submit" class="btn btn-ghost btn-sm" aria-label="关闭视频播放器">关闭</button>
+        </form>
+      </div>
+      <div class="video-stage">
+        <video id="videoPlayer" controls autoplay playsinline hidden></video>
+        <img id="videoImage" alt="MCAP 视频画面" hidden>
+      </div>
+      <p id="videoStatus" class="video-status" aria-live="polite">等待播放</p>
+    </div>
+  </dialog>
+
+  <div id="shutdownOverlay" class="shutdown-overlay" role="status" aria-live="polite" hidden>
+    <div class="shutdown-card">
+      <h1>程序已安全退出</h1>
+      <p>本机 MCAP Time 服务已停止运行，可以关闭此浏览器标签页。</p>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
