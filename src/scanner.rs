@@ -175,9 +175,7 @@ pub fn scan_many(paths: &[PathBuf], workers: usize) -> anyhow::Result<ResultData
         }
     }
 
-    let mut slots: Vec<Vec<Option<Item>>> = groups.iter()
-        .map(|group| (0..group.items.capacity().max(0)).map(|_| None).collect())
-        .collect();
+    let mut slots: Vec<Vec<Option<Item>>> = (0..groups.len()).map(|_| Vec::new()).collect();
     // Group item vectors were moved out above; use the recorded task indices to size slots.
     for (group_index, item_index, _) in &tasks {
         if slots[*group_index].len() <= *item_index {
