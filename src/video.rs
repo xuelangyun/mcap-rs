@@ -10,7 +10,6 @@ use image::ImageEncoder;
 use memmap2::MmapOptions;
 use serde::{Deserialize, Serialize};
 use std::{
-    convert::Infallible,
     fs::File,
     io::{Read, SeekFrom},
     process::Stdio,
