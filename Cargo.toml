@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 axum = "0.8"
 mcap = "0.26"
 memmap2 = "0.9"
