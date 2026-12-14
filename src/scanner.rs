@@ -123,7 +123,7 @@ fn scan_item(mut item: Item) -> Item {
             item.error_message = error.to_string();
         }
         Ok(stats) => {
-            item.file_size = fs::metadata(&path).map(|metadata| metadata.len()).unwrap_or(0);
+            item.file_size = stats.file_size;
             item.global_duration_ns = stats.global_duration_ns;
             item.video_topics = stats.video_topics;
             if item.video_topics.is_empty() {
