@@ -87,7 +87,6 @@ fn probe_file(path: &str, topic: &str) -> anyhow::Result<ProbeResponse> {
     }
     let (_file, mmap) = open_messages(path)?;
     for item in mcap::MessageStream::new(&mmap[..])? {
-        if sender.is_closed() { return Ok(()); }
         let message = item?;
         if message.channel.topic != topic {
             continue;
@@ -164,6 +163,7 @@ fn stream_mjpeg_frames(
     let (_file, mmap) = open_messages(path)?;
     let mut count = 0usize;
     for item in mcap::MessageStream::new(&mmap[..])? {
+        if sender.is_closed() { return Ok(()); }
         let message = item?;
         if message.channel.topic != topic {
             continue;
