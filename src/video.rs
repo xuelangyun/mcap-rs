@@ -665,12 +665,8 @@ fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
 }
 
 
-struct VideoSample {
-    timestamp: u64,
-    data: Vec<u8>,
-    keyframe: bool,
-}
-
+const MAX_VIDEO_OUTPUT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const FRAME_DELTA_SAMPLE_LIMIT: usize = 4096;
 
 struct VideoCacheItem {
     key: String,
@@ -731,11 +727,47 @@ fn video_cache_key(path: &str, topic: &str, transcode: &str) -> anyhow::Result<S
     ))
 }
 
-fn collect_video_samples(path: &str, topic: &str) -> anyhow::Result<(&'static str, Vec<VideoSample>)> {
+struct VideoMetadata {
+    codec: &'static str,
+    vps: Option<Vec<u8>>,
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+    width: u32,
+    height: u32,
+    first_keyframe_index: usize,
+    fallback_delta: u64,
+}
+
+fn video_nalus(data: &[u8]) -> Vec<&[u8]> {
+    if has_annex_b(data) {
+        split_annex_b(data)
+    } else {
+        split_length_prefixed_nalus(data)
+    }
+}
+
+fn is_keyframe_payload(codec: &str, data: &[u8]) -> bool {
+    video_nalus(data).iter().any(|nal| {
+        if nal.is_empty() { return false; }
+        if codec == "h264" {
+            nal[0] & 0x1f == 5
+        } else {
+            (16..=21).contains(&((nal[0] >> 1) & 0x3f))
+        }
+    })
+}
+
+fn scan_video_metadata(path: &str, topic: &str) -> anyhow::Result<VideoMetadata> {
     let (_file, mmap) = open_messages(path)?;
     let mut codec: Option<&'static str> = None;
-    let mut samples = Vec::new();
-    let mut total = 0usize;
+    let mut vps: Option<Vec<u8>> = None;
+    let mut sps: Option<Vec<u8>> = None;
+    let mut pps: Option<Vec<u8>> = None;
+    let mut first_keyframe_index = None;
+    let mut video_count = 0usize;
+    let mut previous_timestamp = None;
+    let mut deltas = Vec::with_capacity(FRAME_DELTA_SAMPLE_LIMIT);
+
     for item in mcap::MessageStream::new(&mmap[..])? {
         let message = item?;
         if message.channel.topic != topic {
@@ -748,129 +780,168 @@ fn collect_video_samples(path: &str, topic: &str) -> anyhow::Result<(&'static st
                     anyhow::bail!("同一 Topic 混合了 H.264/H.265 编码，拒绝生成错误 MP4");
                 }
                 codec = Some(found);
-                total = total.saturating_add(data.len());
-                if total > 512 * 1024 * 1024 {
-                    anyhow::bail!("视频编码数据超过 512 MiB 安全处理上限");
+                let nalus = video_nalus(&data);
+                for nal in nalus {
+                    if nal.is_empty() { continue; }
+                    if found == "h264" {
+                        match nal[0] & 0x1f {
+                            7 if sps.is_none() => sps = Some(nal.to_vec()),
+                            8 if pps.is_none() => pps = Some(nal.to_vec()),
+                            _ => {}
+                        }
+                    } else {
+                        match (nal[0] >> 1) & 0x3f {
+                            32 if vps.is_none() => vps = Some(nal.to_vec()),
+                            33 if sps.is_none() => sps = Some(nal.to_vec()),
+                            34 if pps.is_none() => pps = Some(nal.to_vec()),
+                            _ => {}
+                        }
+                    }
                 }
-                let annex_b = normalize_annex_b(&data)?;
-                let keyframe = is_keyframe(found, &annex_b);
-                samples.push(VideoSample { timestamp: message.log_time, data: annex_b, keyframe });
+                if first_keyframe_index.is_none() && is_keyframe_payload(found, &data) {
+                    first_keyframe_index = Some(video_count);
+                }
+                video_count += 1;
+                if deltas.len() < FRAME_DELTA_SAMPLE_LIMIT {
+                    if let Some(previous) = previous_timestamp {
+                        let delta = message.log_time.saturating_sub(previous);
+                        if delta > 0 && delta <= 2_000_000_000 {
+                            deltas.push(delta);
+                        }
+                    }
+                }
+                previous_timestamp = Some(message.log_time);
             }
             Some(Media::Image(_)) => anyhow::bail!("同一 Topic 混合图像与视频消息，暂不支持混合播放"),
             None => {}
         }
     }
+
     let codec = codec.ok_or_else(|| anyhow::anyhow!("Topic 中未找到 H.264/H.265 视频帧"))?;
-    if samples.is_empty() {
-        anyhow::bail!("Topic 中没有有效视频帧");
-    }
-    Ok((codec, samples))
-}
-
-fn normalize_annex_b(data: &[u8]) -> anyhow::Result<Vec<u8>> {
-    if has_annex_b(data) {
-        return Ok(data.to_vec());
-    }
-    let nalus = split_length_prefixed_nalus(data);
-    if nalus.is_empty() {
-        anyhow::bail!("视频帧既不是 Annex-B，也不是有效的 4 字节长度前缀码流");
-    }
-    let capacity = data.len().saturating_add(nalus.len().saturating_mul(4));
-    let mut out = Vec::with_capacity(capacity);
-    for nal in nalus {
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(nal);
-    }
-    Ok(out)
-}
-
-fn is_keyframe(codec: &str, data: &[u8]) -> bool {
-    split_annex_b(data).iter().any(|nal| {
-        if nal.is_empty() { return false; }
-        if codec == "h264" {
-            nal[0] & 0x1f == 5
-        } else {
-            (16..=21).contains(&((nal[0] >> 1) & 0x3f))
-        }
-    })
-}
-
-fn build_video_mp4(path: &str, topic: &str) -> anyhow::Result<(tempfile::NamedTempFile, &'static str)> {
-    let (codec, mut samples) = collect_video_samples(path, topic)?;
-    let mut vps: Option<Vec<u8>> = None;
-    let mut sps: Option<Vec<u8>> = None;
-    let mut pps: Option<Vec<u8>> = None;
-
-    for sample in &samples {
-        for nal in split_annex_b(&sample.data) {
-            if nal.is_empty() { continue; }
-            if codec == "h264" {
-                match nal[0] & 0x1f {
-                    7 if sps.is_none() => sps = Some(nal.to_vec()),
-                    8 if pps.is_none() => pps = Some(nal.to_vec()),
-                    _ => {}
-                }
-            } else {
-                match (nal[0] >> 1) & 0x3f {
-                    32 if vps.is_none() => vps = Some(nal.to_vec()),
-                    33 if sps.is_none() => sps = Some(nal.to_vec()),
-                    34 if pps.is_none() => pps = Some(nal.to_vec()),
-                    _ => {}
-                }
-            }
-        }
-    }
-    let sps = sps.ok_or_else(|| anyhow::anyhow!("{codec} 码流缺少 SPS 参数集"))?;
-    if pps.is_none() { anyhow::bail!("{codec} 码流缺少 PPS 参数集"); }
-    if codec == "h265" && vps.is_none() { anyhow::bail!("H.265 码流缺少 VPS 参数集"); }
-
-    let first_key = samples.iter().position(|sample| sample.keyframe)
+    let first_keyframe_index = first_keyframe_index
         .ok_or_else(|| anyhow::anyhow!("{codec} 码流中没有关键帧"))?;
-    samples.drain(..first_key);
-    let first = samples.first_mut().ok_or_else(|| anyhow::anyhow!("关键帧之前没有可封装样本"))?;
-    let mut configured = Vec::new();
-    if let Some(vps) = vps { configured.extend_from_slice(&[0, 0, 0, 1]); configured.extend_from_slice(&vps); }
-    configured.extend_from_slice(&[0, 0, 0, 1]);
-    configured.extend_from_slice(&sps);
-    configured.extend_from_slice(&[0, 0, 0, 1]);
-    configured.extend_from_slice(pps.as_ref().unwrap());
-    configured.extend_from_slice(&first.data);
-    first.data = configured;
+    let sps = sps.ok_or_else(|| anyhow::anyhow!("{codec} 码流缺少 SPS 参数集"))?;
+    let pps = pps.ok_or_else(|| anyhow::anyhow!("{codec} 码流缺少 PPS 参数集"))?;
+    if codec == "h265" && vps.is_none() {
+        anyhow::bail!("H.265 码流缺少 VPS 参数集");
+    }
+    if video_count <= first_keyframe_index {
+        anyhow::bail!("关键帧之后没有可封装样本");
+    }
 
     let (width, height) = if codec == "h264" {
         parse_h264_dimensions(&sps)?
     } else {
         parse_h265_dimensions(&sps)?
     };
-    let fallback_delta = median_frame_delta(&samples);
-    let fps = (1_000_000_000f64 / fallback_delta as f64).clamp(1.0, 240.0);
-    let mut adjusted = Vec::with_capacity(samples.len());
-    adjusted.push(0u64);
-    for i in 1..samples.len() {
-        let prev = samples[i - 1].timestamp;
-        let current = samples[i].timestamp;
-        let delta = if current > prev && current - prev <= 2_000_000_000 {
-            current - prev
-        } else {
-            fallback_delta
-        };
-        adjusted.push(adjusted[i - 1].saturating_add(delta));
-    }
+    deltas.sort_unstable();
+    let fallback_delta = deltas.get(deltas.len() / 2).copied().unwrap_or(33_333_333);
 
-    let video_codec = if codec == "h264" { VideoCodec::H264 } else { VideoCodec::H265 };
+    Ok(VideoMetadata {
+        codec,
+        vps,
+        sps,
+        pps,
+        width,
+        height,
+        first_keyframe_index,
+        fallback_delta,
+    })
+}
+
+fn build_video_mp4(path: &str, topic: &str) -> anyhow::Result<(tempfile::NamedTempFile, &'static str)> {
+    // Pass 1: retain only codec configuration and a bounded frame-interval sample.
+    let metadata = scan_video_metadata(path, topic)?;
+    let fps = (1_000_000_000f64 / metadata.fallback_delta as f64).clamp(1.0, 240.0);
+    let video_codec = if metadata.codec == "h264" { VideoCodec::H264 } else { VideoCodec::H265 };
     let temp = tempfile::Builder::new().suffix(".mp4").tempfile()?;
     let mut muxer = MuxerBuilder::new(temp)
-        .video(video_codec, width, height, fps)
+        .video(video_codec, metadata.width, metadata.height, fps)
         .with_fast_start(false)
         .build_streaming()?;
-    for (index, sample) in samples.iter().enumerate() {
-        let pts = adjusted[index] as f64 / 1_000_000_000f64;
-        muxer.write_video(pts, &sample.data, sample.keyframe)?;
+
+    let mut configured = Vec::new();
+    if let Some(vps) = &metadata.vps {
+        configured.extend_from_slice(&[0, 0, 0, 1]);
+        configured.extend_from_slice(vps);
+    }
+    configured.extend_from_slice(&[0, 0, 0, 1]);
+    configured.extend_from_slice(&metadata.sps);
+    configured.extend_from_slice(&[0, 0, 0, 1]);
+    configured.extend_from_slice(&metadata.pps);
+
+    // Pass 2: decode and mux one MCAP message at a time. No frame-sized collection is kept.
+    let (_file, mmap) = open_messages(path)?;
+    let mut video_index = 0usize;
+    let mut previous_timestamp = None;
+    let mut adjusted_timestamp = 0u64;
+    let mut written = 0usize;
+    for item in mcap::MessageStream::new(&mmap[..])? {
+        let message = item?;
+        if message.channel.topic != topic {
+            continue;
+        }
+        let schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
+        let Some(Media::Video { codec, data }) =
+            decode_media(&message.data, schema, &message.channel.message_encoding)?
+        else {
+            continue;
+        };
+        if codec != metadata.codec {
+            anyhow::bail!("第二遍扫描发现视频编码发生变化");
+        }
+        if video_index < metadata.first_keyframe_index {
+            video_index += 1;
+            continue;
+        }
+
+        let mut sample = normalize_annex_b(&data)?;
+        let keyframe = is_keyframe(metadata.codec, &sample);
+        if written == 0 {
+            if !keyframe {
+                anyhow::bail!("第二遍扫描的首个样本不是关键帧，MCAP 文件可能已发生变化");
+            }
+            let mut first_sample = configured.clone();
+            first_sample.extend_from_slice(&sample);
+            sample = first_sample;
+        }
+
+        let pts = if let Some(previous) = previous_timestamp {
+            let delta = if message.log_time > previous
+                && message.log_time - previous <= 2_000_000_000
+            {
+                message.log_time - previous
+            } else {
+                metadata.fallback_delta
+            };
+            adjusted_timestamp = adjusted_timestamp.saturating_add(delta);
+            adjusted_timestamp
+        } else {
+            0
+        };
+        previous_timestamp = Some(message.log_time);
+        muxer.write_video(pts as f64 / 1_000_000_000f64, &sample, keyframe)?;
+        written += 1;
+        video_index += 1;
+
+        if written % 256 == 0 {
+            let current_size = muxer.as_writer().metadata()?.len();
+            if current_size > MAX_VIDEO_OUTPUT_BYTES {
+                anyhow::bail!("生成的 MP4 超过 16 GiB 安全上限");
+            }
+        }
+    }
+    if written == 0 {
+        anyhow::bail!("第二遍扫描未找到可封装的视频帧");
     }
     muxer.finish_in_place()?;
     let output = muxer.into_writer();
+    let size = output.as_file().metadata()?.len();
+    if size > MAX_VIDEO_OUTPUT_BYTES {
+        anyhow::bail!("生成的 MP4 超过 16 GiB 安全上限");
+    }
     output.as_file().sync_all()?;
-    Ok((output, codec))
+    Ok((output, metadata.codec))
 }
 
 fn transcode_h265_to_h264(input: tempfile::NamedTempFile) -> anyhow::Result<tempfile::NamedTempFile> {
