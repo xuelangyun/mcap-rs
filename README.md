@@ -16,8 +16,8 @@ Go 版 [mcap-time](https://github.com/xuelangyun/mcap-time) 的 Rust 跨平台�
 - 与 Go 版对齐的 Web 页面布局：多路径标签、目录浏览、分组汇总、Topic 选择、状态/时长过滤、排序及结果操作。
 - 目录浏览、打开目录、安全删除及安全退出 API；删除操作校验扫描根路径、层级和符号链接。
 - 图像 Topic 播放：识别 JPEG / PNG / WebP、Protobuf、ROS1/ROS2 压缩图像及 ROS 原始 RGB/BGR/RGBA/BGRA/Mono 图像，并输出 MJPEG multipart 流。
-- H.264/H.265 视频 Topic：解析 Annex-B / 4 字节长度前缀 NALU，提取 SPS/PPS/VPS 与分辨率，使用纯 Rust `muxide` 流式封装 MP4，避免把完整视频复制到内存；采用 `mdat` 在前、`moov` 在尾的布局，由 HTTP Range 支持浏览器读取索引和视频数据。
-- MP4 支持 HTTP Range（206 / Content-Range）；临时文件 LRU 最多缓存 4 项、单项不超过 256 MiB、总计 512 MiB，避免浏览器分段请求重复解析 MCAP 和封装。
+- H.264/H.265 视频 Topic：解析 Annex-B / 4 字节长度前缀 NALU，提取 SPS/PPS/VPS 与分辨率；两遍扫描 MCAP，第一遍仅保留编码参数和有界帧间隔样本，第二遍逐帧写入纯 Rust `muxide` 流式 MP4，不缓存完整视频样本；采用 `mdat` 在前、`moov` 在尾的布局，由 HTTP Range 支持浏览器读取索引和视频数据。
+- MP4 支持 HTTP Range（206 / Content-Range）；临时文件 LRU 最多缓存 4 项、单项不超过 256 MiB、总计 512 MiB；相同视频请求共享一次构建，不同视频可并行封装，避免浏览器分段请求重复解析 MCAP 和封装。
 - H.265 可按浏览器请求使用 FFmpeg 转码为 H.264；未安装 FFmpeg 时仍可播放浏览器原生支持的 H.265 MP4。
 
 ## MCAP 读取说明
