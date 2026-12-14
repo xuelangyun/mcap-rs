@@ -664,6 +664,353 @@ fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
     nalus
 }
 
+
+struct VideoSample {
+    timestamp: u64,
+    data: Vec<u8>,
+    keyframe: bool,
+}
+
+fn collect_video_samples(path: &str, topic: &str) -> anyhow::Result<(&'static str, Vec<VideoSample>)> {
+    let (_file, mmap) = open_messages(path)?;
+    let mut codec: Option<&'static str> = None;
+    let mut samples = Vec::new();
+    let mut total = 0usize;
+    for item in mcap::MessageStream::new(&mmap[..])? {
+        let message = item?;
+        if message.channel.topic != topic {
+            continue;
+        }
+        let schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
+        match decode_media(&message.data, schema, &message.channel.message_encoding)? {
+            Some(Media::Video { codec: found, data }) => {
+                if codec.is_some_and(|existing| existing != found) {
+                    anyhow::bail!("同一 Topic 混合了 H.264/H.265 编码，拒绝生成错误 MP4");
+                }
+                codec = Some(found);
+                total = total.saturating_add(data.len());
+                if total > 1024 * 1024 * 1024 {
+                    anyhow::bail!("视频编码数据超过 1 GiB 安全处理上限");
+                }
+                let annex_b = normalize_annex_b(&data)?;
+                let keyframe = is_keyframe(found, &annex_b);
+                samples.push(VideoSample { timestamp: message.log_time, data: annex_b, keyframe });
+            }
+            Some(Media::Image(_)) => anyhow::bail!("同一 Topic 混合图像与视频消息，暂不支持混合播放"),
+            None => {}
+        }
+    }
+    let codec = codec.ok_or_else(|| anyhow::anyhow!("Topic 中未找到 H.264/H.265 视频帧"))?;
+    if samples.is_empty() {
+        anyhow::bail!("Topic 中没有有效视频帧");
+    }
+    Ok((codec, samples))
+}
+
+fn normalize_annex_b(data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    if has_annex_b(data) {
+        return Ok(data.to_vec());
+    }
+    let nalus = split_length_prefixed_nalus(data);
+    if nalus.is_empty() {
+        anyhow::bail!("视频帧既不是 Annex-B，也不是有效的 4 字节长度前缀码流");
+    }
+    let capacity = data.len().saturating_add(nalus.len().saturating_mul(4));
+    let mut out = Vec::with_capacity(capacity);
+    for nal in nalus {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    Ok(out)
+}
+
+fn is_keyframe(codec: &str, data: &[u8]) -> bool {
+    split_annex_b(data).iter().any(|nal| {
+        if nal.is_empty() { return false; }
+        if codec == "h264" {
+            nal[0] & 0x1f == 5
+        } else {
+            (16..=21).contains(&((nal[0] >> 1) & 0x3f))
+        }
+    })
+}
+
+fn build_video_mp4(path: &str, topic: &str) -> anyhow::Result<(tempfile::NamedTempFile, &'static str)> {
+    let (codec, mut samples) = collect_video_samples(path, topic)?;
+    let mut vps: Option<Vec<u8>> = None;
+    let mut sps: Option<Vec<u8>> = None;
+    let mut pps: Option<Vec<u8>> = None;
+
+    for sample in &samples {
+        for nal in split_annex_b(&sample.data) {
+            if nal.is_empty() { continue; }
+            if codec == "h264" {
+                match nal[0] & 0x1f {
+                    7 if sps.is_none() => sps = Some(nal.to_vec()),
+                    8 if pps.is_none() => pps = Some(nal.to_vec()),
+                    _ => {}
+                }
+            } else {
+                match (nal[0] >> 1) & 0x3f {
+                    32 if vps.is_none() => vps = Some(nal.to_vec()),
+                    33 if sps.is_none() => sps = Some(nal.to_vec()),
+                    34 if pps.is_none() => pps = Some(nal.to_vec()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let sps = sps.ok_or_else(|| anyhow::anyhow!("{codec} 码流缺少 SPS 参数集"))?;
+    if pps.is_none() { anyhow::bail!("{codec} 码流缺少 PPS 参数集"); }
+    if codec == "h265" && vps.is_none() { anyhow::bail!("H.265 码流缺少 VPS 参数集"); }
+
+    let first_key = samples.iter().position(|sample| sample.keyframe)
+        .ok_or_else(|| anyhow::anyhow!("{codec} 码流中没有关键帧"))?;
+    samples.drain(..first_key);
+    let first = samples.first_mut().ok_or_else(|| anyhow::anyhow!("关键帧之前没有可封装样本"))?;
+    let mut configured = Vec::new();
+    if let Some(vps) = vps { configured.extend_from_slice(&[0, 0, 0, 1]); configured.extend_from_slice(&vps); }
+    configured.extend_from_slice(&[0, 0, 0, 1]);
+    configured.extend_from_slice(&sps);
+    configured.extend_from_slice(&[0, 0, 0, 1]);
+    configured.extend_from_slice(pps.as_ref().unwrap());
+    configured.extend_from_slice(&first.data);
+    first.data = configured;
+
+    let (width, height) = if codec == "h264" {
+        parse_h264_dimensions(&sps)?
+    } else {
+        parse_h265_dimensions(&sps)?
+    };
+    let fallback_delta = median_frame_delta(&samples);
+    let fps = (1_000_000_000f64 / fallback_delta as f64).clamp(1.0, 240.0);
+    let mut adjusted = Vec::with_capacity(samples.len());
+    adjusted.push(0u64);
+    for i in 1..samples.len() {
+        let prev = samples[i - 1].timestamp;
+        let current = samples[i].timestamp;
+        let delta = if current > prev && current - prev <= 2_000_000_000 {
+            current - prev
+        } else {
+            fallback_delta
+        };
+        adjusted.push(adjusted[i - 1].saturating_add(delta));
+    }
+
+    let temp = tempfile::NamedTempFile::new()?;
+    let video_codec = if codec == "h264" { VideoCodec::H264 } else { VideoCodec::H265 };
+    let mut muxer = MuxerBuilder::new(temp)
+        .video(video_codec, width, height, fps)
+        .with_fast_start(false)
+        .build_streaming()?;
+    for (index, sample) in samples.iter().enumerate() {
+        let pts = adjusted[index] as f64 / 1_000_000_000f64;
+        muxer.write_video(pts, &sample.data, sample.keyframe)?;
+    }
+    muxer.finish_in_place()?;
+    let output = muxer.into_writer();
+    output.as_file().sync_all()?;
+    Ok((output, codec))
+}
+
+fn median_frame_delta(samples: &[VideoSample]) -> u64 {
+    let mut deltas: Vec<u64> = samples.windows(2)
+        .filter_map(|pair| {
+            let delta = pair[1].timestamp.checked_sub(pair[0].timestamp)?;
+            (delta > 0 && delta <= 2_000_000_000).then_some(delta)
+        })
+        .collect();
+    if deltas.is_empty() { return 33_333_333; }
+    deltas.sort_unstable();
+    deltas[deltas.len() / 2]
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self { Self { data, bit_pos: 0 } }
+
+    fn read_bit(&mut self) -> anyhow::Result<u32> {
+        if self.bit_pos >= self.data.len().saturating_mul(8) {
+            anyhow::bail!("SPS 比特流越界");
+        }
+        let value = u32::from((self.data[self.bit_pos / 8] >> (7 - self.bit_pos % 8)) & 1);
+        self.bit_pos += 1;
+        Ok(value)
+    }
+
+    fn read_bits(&mut self, count: usize) -> anyhow::Result<u32> {
+        if count > 32 { anyhow::bail!("SPS 位字段长度超过 32"); }
+        let mut value = 0u32;
+        for _ in 0..count { value = (value << 1) | self.read_bit()?; }
+        Ok(value)
+    }
+
+    fn skip_bits(&mut self, count: usize) -> anyhow::Result<()> {
+        self.bit_pos = self.bit_pos.checked_add(count)
+            .filter(|pos| *pos <= self.data.len().saturating_mul(8))
+            .ok_or_else(|| anyhow::anyhow!("SPS 比特流跳过越界"))?;
+        Ok(())
+    }
+
+    fn read_ue(&mut self) -> anyhow::Result<u32> {
+        let mut zeros = 0usize;
+        while self.read_bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 { anyhow::bail!("SPS Exp-Golomb 前导零过长"); }
+        }
+        if zeros == 0 { return Ok(0); }
+        Ok(((1u32 << zeros) - 1).saturating_add(self.read_bits(zeros)?))
+    }
+
+    fn read_se(&mut self) -> anyhow::Result<i32> {
+        let value = self.read_ue()?;
+        if value & 1 == 0 { Ok(-((value / 2) as i32)) } else { Ok(((value + 1) / 2) as i32) }
+    }
+}
+
+fn rbsp_from_nal(nal: &[u8], header_len: usize) -> anyhow::Result<Vec<u8>> {
+    if nal.len() <= header_len { anyhow::bail!("SPS NAL 长度不足"); }
+    let mut out = Vec::with_capacity(nal.len() - header_len);
+    let mut zeros = 0usize;
+    for byte in &nal[header_len..] {
+        if zeros >= 2 && *byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        out.push(*byte);
+        if *byte == 0 { zeros += 1; } else { zeros = 0; }
+    }
+    Ok(out)
+}
+
+fn skip_scaling_list(br: &mut BitReader<'_>, size: usize) -> anyhow::Result<()> {
+    let mut last_scale = 8i32;
+    let mut next_scale = 8i32;
+    for _ in 0..size {
+        if next_scale != 0 {
+            let delta = br.read_se()?;
+            next_scale = (last_scale + delta + 256) % 256;
+        }
+        if next_scale != 0 { last_scale = next_scale; }
+    }
+    Ok(())
+}
+
+fn parse_h264_dimensions(sps: &[u8]) -> anyhow::Result<(u32, u32)> {
+    let rbsp = rbsp_from_nal(sps, 1)?;
+    if rbsp.len() < 4 { anyhow::bail!("H.264 SPS 数据不足"); }
+    let profile = rbsp[0];
+    let mut br = BitReader::new(&rbsp[3..]);
+    let _sps_id = br.read_ue()?;
+    let mut chroma = 1u32;
+    let mut separate_colour_plane = 0u32;
+    if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
+        chroma = br.read_ue()?;
+        if chroma == 3 { separate_colour_plane = br.read_bit()?; }
+        let _bit_depth_luma = br.read_ue()?;
+        let _bit_depth_chroma = br.read_ue()?;
+        br.skip_bits(1)?;
+        if br.read_bit()? == 1 {
+            let limit = if chroma == 3 { 12 } else { 8 };
+            for index in 0..limit {
+                if br.read_bit()? == 1 {
+                    skip_scaling_list(&mut br, if index < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+    let _log2_max_frame_num = br.read_ue()?;
+    let poc_type = br.read_ue()?;
+    if poc_type == 0 {
+        let _ = br.read_ue()?;
+    } else if poc_type == 1 {
+        br.skip_bits(1)?;
+        let _ = br.read_se()?;
+        let _ = br.read_se()?;
+        let count = br.read_ue()?;
+        if count > 256 { anyhow::bail!("H.264 SPS 参考帧数异常"); }
+        for _ in 0..count { let _ = br.read_se()?; }
+    }
+    let _max_refs = br.read_ue()?;
+    br.skip_bits(1)?;
+    let width_mbs = br.read_ue()?.saturating_add(1);
+    let height_map = br.read_ue()?.saturating_add(1);
+    let frame_only = br.read_bit()?;
+    if frame_only == 0 { br.skip_bits(1)?; }
+    br.skip_bits(1)?;
+    let cropping = br.read_bit()?;
+    let (mut left, mut right, mut top, mut bottom) = (0, 0, 0, 0);
+    if cropping == 1 {
+        left = br.read_ue()?;
+        right = br.read_ue()?;
+        top = br.read_ue()?;
+        bottom = br.read_ue()?;
+    }
+    let chroma_array = if separate_colour_plane == 1 { 0 } else { chroma };
+    let mut crop_x = 1u32;
+    let mut crop_y = 2 - frame_only;
+    match chroma_array {
+        1 => { crop_x = 2; crop_y *= 2; }
+        2 => crop_x = 2,
+        _ => {}
+    }
+    let width = width_mbs.saturating_mul(16).saturating_sub((left + right).saturating_mul(crop_x));
+    let height = (2 - frame_only).saturating_mul(height_map).saturating_mul(16)
+        .saturating_sub((top + bottom).saturating_mul(crop_y));
+    if width == 0 || height == 0 || width > 65535 || height > 65535 {
+        anyhow::bail!("H.264 分辨率异常: {width}x{height}");
+    }
+    Ok((width, height))
+}
+
+fn parse_h265_dimensions(sps: &[u8]) -> anyhow::Result<(u32, u32)> {
+    let rbsp = rbsp_from_nal(sps, 2)?;
+    let mut br = BitReader::new(&rbsp);
+    br.skip_bits(4)?;
+    let max_sub_layers = br.read_bits(3)? as usize;
+    if max_sub_layers > 6 { anyhow::bail!("H.265 SPS 子层数量异常"); }
+    br.skip_bits(1)?;
+    br.skip_bits(96)?; // general profile_tier_level
+    let mut profile_present = vec![0u32; max_sub_layers];
+    let mut level_present = vec![0u32; max_sub_layers];
+    for i in 0..max_sub_layers {
+        profile_present[i] = br.read_bit()?;
+        level_present[i] = br.read_bit()?;
+    }
+    if max_sub_layers > 0 {
+        br.skip_bits((8 - max_sub_layers) * 2)?;
+    }
+    for i in 0..max_sub_layers {
+        if profile_present[i] == 1 { br.skip_bits(88)?; }
+        if level_present[i] == 1 { br.skip_bits(8)?; }
+    }
+    let _sps_id = br.read_ue()?;
+    let chroma = br.read_ue()?;
+    if chroma == 3 { br.skip_bits(1)?; }
+    let width = br.read_ue()?;
+    let height = br.read_ue()?;
+    let window = br.read_bit()?;
+    let (mut left, mut right, mut top, mut bottom) = (0, 0, 0, 0);
+    if window == 1 {
+        left = br.read_ue()?;
+        right = br.read_ue()?;
+        top = br.read_ue()?;
+        bottom = br.read_ue()?;
+    }
+    let sub_w = if chroma == 1 || chroma == 2 { 2 } else { 1 };
+    let sub_h = if chroma == 1 { 2 } else { 1 };
+    let final_w = width.saturating_sub((left + right).saturating_mul(sub_w));
+    let final_h = height.saturating_sub((top + bottom).saturating_mul(sub_h));
+    if final_w == 0 || final_h == 0 || final_w > 65535 || final_h > 65535 {
+        anyhow::bail!("H.265 分辨率异常: {final_w}x{final_h}");
+    }
+    Ok((final_w, final_h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
