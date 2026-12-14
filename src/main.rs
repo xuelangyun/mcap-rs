@@ -247,12 +247,13 @@ async fn delete_directory(Json(request): Json<DeleteRequest>) -> impl IntoRespon
 }
 
 fn delete_data_directory(target: &str, root: &str, level: &str) -> Result<(), String> {
-    let target = std::fs::canonicalize(target).map_err(|e| format!("访问目标目录失败: {e}"))?;
-    let root = std::fs::canonicalize(root).map_err(|e| format!("访问扫描根目录失败: {e}"))?;
-    let metadata = std::fs::symlink_metadata(&target).map_err(|e| format!("读取目标目录失败: {e}"))?;
+    let raw_target = PathBuf::from(target);
+    let metadata = std::fs::symlink_metadata(&raw_target).map_err(|e| format!("读取目标目录失败: {e}"))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err("拒绝删除非普通目录或符号链接".into());
     }
+    let target = std::fs::canonicalize(&raw_target).map_err(|e| format!("访问目标目录失败: {e}"))?;
+    let root = std::fs::canonicalize(root).map_err(|e| format!("访问扫描根目录失败: {e}"))?
     if target == root.parent().unwrap_or(&root) || target.parent().is_none() {
         return Err("拒绝删除磁盘根目录或根目录的直接父目录".into());
     }
