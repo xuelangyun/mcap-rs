@@ -24,6 +24,6 @@ async fn scan(State(s):State<StateData>,Json(q):Json<ScanRequest>)->impl IntoRes
  if paths.is_empty(){return (StatusCode::BAD_REQUEST,Json(ApiError{error:"请填写有效目录".into()})).into_response()}
  match tokio::task::spawn_blocking(move||scanner::scan_many(&paths,s.workers)).await{Ok(Ok(v))=>(StatusCode::OK,Json(v)).into_response(),Ok(Err(e))=>(StatusCode::BAD_REQUEST,Json(ApiError{error:e.to_string()})).into_response(),Err(e)=>(StatusCode::INTERNAL_SERVER_ERROR,Json(ApiError{error:e.to_string()})).into_response()}
 }
-async fn shutdown(State(s):State<StateData>,h:HeaderMap)->impl IntoResponse{if !loopback(&h)||!same_origin(&h){return (StatusCode::FORBIDDEN,Json(ApiError{error:"仅允许本机页面安全退出".into()}))}s.stop.notify_one();(StatusCode::OK,Json(serde_json::json!({"ok":true})))}
+async fn shutdown(State(s):State<StateData>,h:HeaderMap)->impl IntoResponse{if !loopback(&h)||!same_origin(&h){return (StatusCode::FORBIDDEN,Json(ApiError{error:"仅允许本机页面安全退出".into()})).into_response()}s.stop.notify_one();(StatusCode::OK,Json(serde_json::json!({"ok":true}))).into_response()}
 fn loopback(h:&HeaderMap)->bool{let v=h.get("host").and_then(|x|x.to_str().ok()).unwrap_or("");let v=v.split(':').next().unwrap_or(v);v=="127.0.0.1"||v=="localhost"||v=="[::1]"}
 fn same_origin(h:&HeaderMap)->bool{let o=h.get("origin").and_then(|x|x.to_str().ok()).unwrap_or("");let host=h.get("host").and_then(|x|x.to_str().ok()).unwrap_or("");o==format!("http://{}",host)||o==format!("https://{}",host)}
