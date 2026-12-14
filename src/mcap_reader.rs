@@ -182,6 +182,7 @@ struct VideoChannel {
 }
 
 pub struct FileStats {
+    pub file_size: u64,
     pub global_duration_ns: u64,
     pub video_topics: Vec<TopicDuration>,
 }
@@ -270,6 +271,7 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
 
     if video_channels.is_empty() {
         return Ok(FileStats {
+            file_size: file_len,
             global_duration_ns,
             video_topics: Vec::new(),
         });
@@ -392,6 +394,7 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
     video_topics.sort_by(|a, b| a.topic.cmp(&b.topic));
 
     Ok(FileStats {
+        file_size: file_len,
         global_duration_ns,
         video_topics,
     })
