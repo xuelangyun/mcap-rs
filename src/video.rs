@@ -1183,6 +1183,29 @@ mod tests {
         let mp4 = muxer.into_writer();
         let bytes = std::fs::read(mp4.path()).unwrap();
         assert!(bytes.windows(4).any(|part| part == b"ftyp"));
+        if detect_ffmpeg() {
+            let transcoded = transcode_h265_to_h264(mp4).unwrap();
+            let transcoded_bytes = std::fs::read(transcoded.path()).unwrap();
+            assert!(transcoded_bytes.windows(4).any(|part| part == b"ftyp"));
+            let verify = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(transcoded.path())
+                .args(["-f", "null", "-"])
+                .output().unwrap();
+            assert!(verify.status.success(), "H.265→H.264 transcode output should decode");
+        }
+    }
+
+    #[tokio::test]
+    async fn serves_mp4_byte_ranges() {
+        use std::io::Write as _;
+        let mut temp = tempfile::Builder::new().suffix(".mp4").tempfile().unwrap();
+        temp.write_all(b"0123456789").unwrap();
+        let response = serve_mp4_range(Arc::new(temp), Some("bytes=2-5".into())).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 2-5/10");
+        let body = axum::body::to_bytes(response.into_body(), 64).await.unwrap();
+        assert_eq!(&body[..], b"2345");
     }
 
     #[test]
