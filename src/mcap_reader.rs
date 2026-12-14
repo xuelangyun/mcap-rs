@@ -110,42 +110,48 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
         });
     }
 
-    // For each video channel, retain chunks which may contain its first or last
-    // message. This mirrors the Go reader's boundary-overlap selection.
-    let mut selected_chunks = BTreeSet::<usize>::new();
+    // Select only the first/last boundary-overlapping MessageIndex records per
+    // video channel. Keep offsets sorted so the mapped-file access remains ordered.
+    let mut tasks = Vec::<(u64, u16)>::new();
     let mut fallback_ranges = HashMap::<u16, TimeRange>::new();
 
     for channel_id in video_channels.keys().copied() {
-        let refs: Vec<(usize, u64, u64)> = summary
+        let refs: Vec<(u64, u64, u64, u64)> = summary
             .chunk_indexes
             .iter()
-            .enumerate()
-            .filter_map(|(index, chunk)| {
-                chunk
-                    .message_index_offsets
-                    .contains_key(&channel_id)
-                    .then_some((index, chunk.message_start_time, chunk.message_end_time))
+            .filter_map(|chunk| {
+                chunk.message_index_offsets.get(&channel_id).map(|offset| {
+                    (
+                        *offset,
+                        chunk.message_start_time,
+                        chunk.message_end_time,
+                        chunk.chunk_start_offset,
+                    )
+                })
             })
             .collect();
 
-        if refs.is_empty() {
-            let mut range = TimeRange::default();
-            for chunk in &summary.chunk_indexes {
-                if chunk.message_index_offsets.is_empty() {
-                    range.add(chunk.message_start_time);
-                    range.add(chunk.message_end_time);
-                }
+        let valid: Vec<(u64, u64, u64)> = refs
+            .iter()
+            .filter(|(offset, _, _, _)| *offset > 0)
+            .map(|(offset, start, end, _)| (*offset, *start, *end))
+            .collect();
+
+        if valid.is_empty() {
+            let mut fallback = TimeRange::default();
+            for (_, start, end, _) in refs {
+                fallback.add(start);
+                fallback.add(end);
             }
-            if range.has_time {
-                // Chunk bounds are only a fallback when no MessageIndex is available.
-                fallback_ranges.insert(channel_id, range);
+            if fallback.has_time {
+                fallback_ranges.insert(channel_id, fallback);
             }
             continue;
         }
 
-        let mut first = refs[0];
-        let mut last = refs[0];
-        for item in refs.iter().copied().skip(1) {
+        let mut first = valid[0];
+        let mut last = valid[0];
+        for item in valid.iter().copied().skip(1) {
             if item.1 < first.1 {
                 first = item;
             }
@@ -154,29 +160,43 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
             }
         }
 
-        for (index, start, end) in refs {
+        for (offset, start, end) in valid {
             if start <= first.2 || end >= last.1 {
-                selected_chunks.insert(index);
+                tasks.push((offset, channel_id));
             }
         }
     }
 
-    let mut ranges = HashMap::<u16, TimeRange>::new();
-    for chunk_index in selected_chunks {
-        let chunk = &summary.chunk_indexes[chunk_index];
-        let indexes = summary
-            .read_message_indexes(&mmap, chunk)
-            .with_context(|| format!("读取 MCAP MessageIndex 失败，chunk={chunk_index}"))?;
+    tasks.sort_unstable_by_key(|task| task.0);
+    tasks.dedup();
 
-        for (channel, entries) in indexes {
-            let channel_id = channel.id;
-            if !video_channels.contains_key(&channel_id) {
-                continue;
-            }
-            let range = ranges.entry(channel_id).or_default();
-            for entry in entries {
-                range.add(entry.log_time);
-            }
+    let mut ranges = HashMap::<u16, TimeRange>::new();
+    for (offset, expected_channel_id) in tasks {
+        let offset = usize::try_from(offset).context("MessageIndex 偏移超出平台范围")?;
+        if offset >= mmap.len() {
+            return Err(anyhow!("MessageIndex 偏移越界: {offset}"));
+        }
+
+        let mut reader = mcap::read::LinearReader::sans_magic(&mmap[offset..]);
+        let record = reader
+            .next()
+            .ok_or_else(|| anyhow!("MessageIndex 记录为空，偏移: {offset}"))??;
+        let index = match record {
+            mcap::records::Record::MessageIndex(index) => index,
+            _ => return Err(anyhow!("偏移 {offset} 处不是 MessageIndex 记录")),
+        };
+
+        if index.channel_id != expected_channel_id {
+            return Err(anyhow!(
+                "MessageIndex channel 不匹配: expected={}, actual={}",
+                expected_channel_id,
+                index.channel_id
+            ));
+        }
+
+        let range = ranges.entry(expected_channel_id).or_default();
+        for entry in index.records {
+            range.add(entry.log_time);
         }
     }
 
