@@ -815,6 +815,7 @@ fn scan_video_metadata(path: &str, topic: &str) -> anyhow::Result<VideoMetadata>
     let mut pps: Option<Vec<u8>> = None;
     let mut first_keyframe_index = None;
     let mut video_count = 0usize;
+    let mut total_video_bytes = 0u64;
     let mut previous_timestamp = None;
     let mut deltas = Vec::with_capacity(FRAME_DELTA_SAMPLE_LIMIT);
 
@@ -830,6 +831,10 @@ fn scan_video_metadata(path: &str, topic: &str) -> anyhow::Result<VideoMetadata>
                     anyhow::bail!("同一 Topic 混合了 H.264/H.265 编码，拒绝生成错误 MP4");
                 }
                 codec = Some(found);
+                total_video_bytes = total_video_bytes.saturating_add(data.len() as u64);
+                if total_video_bytes > MAX_VIDEO_OUTPUT_BYTES {
+                    anyhow::bail!("视频编码数据超过 16 GiB 安全处理上限");
+                }
                 let nalus = video_nalus(&data);
                 for nal in nalus {
                     if nal.is_empty() { continue; }
