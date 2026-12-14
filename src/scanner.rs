@@ -2,60 +2,106 @@ use crate::mcap_reader::{self,TopicDuration};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::{collections::BTreeSet,fs,path::{Path,PathBuf},time::Instant};
-#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub global_duration_ns:u64,pub video_topics:Vec<TopicDuration>,#[serde(skip)] fin_path:Option<PathBuf>}
+#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub global_duration_ns:u64,pub video_topics:Vec<TopicDuration>,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Group{pub name:String,pub path:String,pub root_path:String,pub level:String,pub is_empty:bool,pub items:Vec<Item>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct ResultData{pub root_path:String,pub level:String,pub elapsed_ms:u128,pub workers:usize,pub available_topics:Vec<String>,pub default_topic:String,pub groups:Vec<Group>}
 fn fin(n:&str)->bool{n=="FIN.mcap"||n.ends_with(".FIN.mcap")}
 fn base(p:&Path)->String{p.file_name().unwrap_or_default().to_string_lossy().to_string()}
-// Directory planning records the FIN file once; scan_item never walks the directory again.
-fn dirs(p: &Path) -> anyhow::Result<(Option<PathBuf>, Vec<PathBuf>)> {
-    let mut fin_path = None;
-    let mut children = Vec::new();
+// Directory planning records each item's FIN file and diagnostics once. The scan phase
+// never walks an item directory again.
+struct DirectoryInfo {
+    fin_path: Option<PathBuf>,
+    children: Vec<PathBuf>,
+    file_count: usize,
+    other_mcap: Vec<String>,
+}
+
+fn dirs(p: &Path) -> anyhow::Result<DirectoryInfo> {
+    let mut info = DirectoryInfo {
+        fin_path: None,
+        children: Vec::new(),
+        file_count: 0,
+        other_mcap: Vec::new(),
+    };
     for entry in fs::read_dir(p)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            children.push(entry.path());
-        } else if kind.is_file() && fin_path.is_none() {
-            let name = entry.file_name();
-            if fin(&name.to_string_lossy()) {
-                fin_path = Some(entry.path());
+            info.children.push(entry.path());
+            continue;
+        }
+        if !kind.is_file() {
+            continue;
+        }
+        info.file_count += 1;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if fin(&name) {
+            // The data contract guarantees one FIN file per task directory.
+            // Keep the first match deterministically if a malformed directory violates it.
+            if info.fin_path.is_none() {
+                info.fin_path = Some(entry.path());
             }
+        } else if name.ends_with(".mcap") {
+            info.other_mcap.push(name.into_owned());
         }
     }
-    children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-    Ok((fin_path, children))
+    info.children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    info.other_mcap.sort();
+    Ok(info)
 }
 
-fn item(p: &Path, fin_path: Option<PathBuf>) -> Item {
-    let fin_files = fin_path.as_ref().map(|path| vec![base(path)]).unwrap_or_default();
-    Item {
-        name: base(p),
-        path: p.display().to_string(),
-        status: String::new(),
-        error_message: String::new(),
-        fin_files,
-        file_size: 0,
-        global_duration_ns: 0,
-        video_topics: Vec::new(),
-        fin_path,
+fn item(p: &Path, result: anyhow::Result<DirectoryInfo>) -> Item {
+    match result {
+        Ok(info) => {
+            let fin_files = info.fin_path.as_ref().map(|path| vec![base(path)]).unwrap_or_default();
+            Item {
+                name: base(p),
+                path: p.display().to_string(),
+                status: String::new(),
+                error_message: String::new(),
+                fin_files,
+                file_size: 0,
+                global_duration_ns: 0,
+                video_topics: Vec::new(),
+                fin_path: info.fin_path,
+                file_count: info.file_count,
+                other_mcap: info.other_mcap,
+                scan_error: None,
+            }
+        }
+        Err(error) => Item {
+            name: base(p),
+            path: p.display().to_string(),
+            status: String::new(),
+            error_message: String::new(),
+            fin_files: Vec::new(),
+            file_size: 0,
+            global_duration_ns: 0,
+            video_topics: Vec::new(),
+            fin_path: None,
+            file_count: 0,
+            other_mcap: Vec::new(),
+            scan_error: Some(error.to_string()),
+        },
     }
 }
 
 fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
-    let (direct_fin, children) = dirs(p)?;
+    let root_info = dirs(p)?;
     let name = base(p);
-    if let Some(fin_path) = direct_fin {
+    if let Some(fin_path) = root_info.fin_path {
         return Ok(("item".into(), vec![Group {
             name,
             path: p.display().to_string(),
             root_path: p.display().to_string(),
             level: "item".into(),
             is_empty: false,
-            items: vec![item(p, Some(fin_path))],
+            items: vec![item(p, dirs(p))],
         }]));
     }
 
+    let children = root_info.children;
     if children.is_empty() {
         return Ok(("batch".into(), vec![Group {
             name,
@@ -71,15 +117,17 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
     let mut has_fin = false;
     let mut deep = false;
     for child in &children {
-        let (child_fin, subdirs) = dirs(child)?;
-        has_fin |= child_fin.is_some();
-        deep |= !subdirs.is_empty();
-        detail.push((child.clone(), child_fin, subdirs));
+        let child_info = dirs(child);
+        if let Ok(info) = &child_info {
+            has_fin |= info.fin_path.is_some();
+            deep |= !info.children.is_empty();
+        }
+        detail.push((child.clone(), child_info));
     }
 
     if has_fin || !deep {
         let items = detail.into_iter()
-            .map(|(path, fin_path, _)| item(&path, fin_path))
+            .map(|(path, info)| item(&path, info))
             .collect();
         return Ok(("batch".into(), vec![Group {
             name,
@@ -92,11 +140,11 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
     }
 
     let mut groups = Vec::with_capacity(detail.len());
-    for (group_path, _, subdirs) in detail {
+    for (group_path, group_info) in detail {
+        let subdirs = group_info.map(|info| info.children).unwrap_or_default();
         let mut items = Vec::with_capacity(subdirs.len());
         for subdir in &subdirs {
-            let (fin_path, _) = dirs(subdir)?;
-            items.push(item(subdir, fin_path));
+            items.push(item(subdir, dirs(subdir)));
         }
         groups.push(Group {
             name: base(&group_path),
@@ -111,9 +159,21 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
 }
 
 fn scan_item(mut item: Item) -> Item {
+    if let Some(error) = item.scan_error.take() {
+        item.status = "invalid_mcap".into();
+        item.error_message = format!("读取目录失败: {error}");
+        return item;
+    }
+
     let Some(path) = item.fin_path.take() else {
         item.status = "missing_fin".into();
-        item.error_message = "未找到 *.FIN.mcap".into();
+        item.error_message = if item.file_count == 0 {
+            "空目录，未找到 *.FIN.mcap".into()
+        } else if !item.other_mcap.is_empty() {
+            format!("缺失 *.FIN.mcap（仅存在: {}）", item.other_mcap.join(", "))
+        } else {
+            "未找到 *.FIN.mcap".into()
+        };
         return item;
     };
 
@@ -155,7 +215,7 @@ pub fn scan_many(paths: &[PathBuf], workers: usize) -> anyhow::Result<ResultData
     let mut level = "multi".to_string();
 
     for path in paths {
-        let root = path.canonicalize()?;
+        let root = path.canonicalize().map_err(|error| anyhow::anyhow!("访问路径失败 {}: {error}", path.display()))?;
         if !root.is_dir() {
             anyhow::bail!("不是目录: {}", root.display());
         }
@@ -200,7 +260,7 @@ pub fn scan_many(paths: &[PathBuf], workers: usize) -> anyhow::Result<ResultData
     let available_topics: Vec<String> = topics.into_iter().collect();
     let default_topic = pick_default_topic(&available_topics);
     Ok(ResultData {
-        root_path: paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("; "),
+        root_path: paths.iter().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()).display().to_string()).collect::<Vec<_>>().join("; "),
         level,
         elapsed_ms: start.elapsed().as_millis(),
         workers: effective_workers,
