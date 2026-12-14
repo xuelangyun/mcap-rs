@@ -150,9 +150,13 @@ mcap-time-rs.exe %*"
           unzip -Z1 "$windows_archive" | grep -Fx "$windows_name/mcap-time-rs.exe"
           unzip -Z1 "$windows_archive" | grep -Fx "$windows_name/web/index.html"
           (
-            cd packages
-            sha256sum "release-linux-x86_64/$(basename "$linux_archive")" "release-windows-x86_64/$(basename "$windows_archive")" > SHA256SUMS
-          )
+            cd "$(dirname "$linux_archive")"
+            sha256sum "$(basename "$linux_archive")"
+          ) > packages/SHA256SUMS
+          (
+            cd "$(dirname "$windows_archive")"
+            sha256sum "$(basename "$windows_archive")"
+          ) >> packages/SHA256SUMS
           cat packages/SHA256SUMS
       - name: Create release and upload packages
         uses: softprops/action-gh-release@v2
