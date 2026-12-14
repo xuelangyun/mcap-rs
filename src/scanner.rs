@@ -280,6 +280,71 @@ mod tests {
         assert!(!fin("R01.CANCELED.mcap"));
     }
 
+    fn test_dir(label: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "mcap-rs-scanner-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn missing_fin_diagnostics_match_go() {
+        let dir = test_dir("missing-fin");
+        let empty = scan_item(item(&dir, dirs(&dir)));
+        assert_eq!(empty.status, "missing_fin");
+        assert_eq!(empty.error_message, "空目录，未找到 *.FIN.mcap");
+
+        fs::write(dir.join("capture.mcap"), []).unwrap();
+        let missing = scan_item(item(&dir, dirs(&dir)));
+        assert_eq!(missing.status, "missing_fin");
+        assert_eq!(
+            missing.error_message,
+            "缺失 *.FIN.mcap（仅存在: capture.mcap）"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scan_plan_caches_the_single_fin_file() {
+        let root = test_dir("single-fin");
+        let task = root.join("task-001");
+        fs::create_dir_all(&task).unwrap();
+        fs::write(task.join("episode.FIN.mcap"), []).unwrap();
+
+        let (level, groups) = plan(&root).unwrap();
+        assert_eq!(level, "batch");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].items.len(), 1);
+        assert_eq!(groups[0].items[0].fin_files, vec!["episode.FIN.mcap"]);
+        let scanned = scan_item(item(&task, dirs(&task)));
+        assert_eq!(scanned.status, "invalid_mcap");
+        assert!(!scanned.error_message.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn root_plan_preserves_group_and_item_order() {
+        let root = test_dir("root-order");
+        for group in ["group-b", "group-a"] {
+            let task = root.join(group).join("task-001");
+            fs::create_dir_all(&task).unwrap();
+            fs::write(task.join("FIN.mcap"), []).unwrap();
+        }
+
+        let (level, groups) = plan(&root).unwrap();
+        assert_eq!(level, "root");
+        assert_eq!(groups[0].name, "group-a");
+        assert_eq!(groups[1].name, "group-b");
+        assert_eq!(groups[0].items[0].name, "task-001");
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn default_topic_priority_matches_go() {
         let topics = vec![
