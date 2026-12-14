@@ -1457,6 +1457,23 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_length_prefixed_nalus_for_streaming_muxer() {
+        let payload = [0, 0, 0, 2, 0x65, 0x88, 0, 0, 0, 2, 0x06, 0x05];
+        assert_eq!(
+            normalize_annex_b(&payload).unwrap(),
+            [0, 0, 0, 1, 0x65, 0x88, 0, 0, 0, 1, 0x06, 0x05]
+        );
+    }
+
+    #[test]
+    fn detects_h264_and_h265_keyframes_in_length_prefixed_samples() {
+        let h264_idr = [0, 0, 0, 2, 0x65, 0x88];
+        let h265_idr = [0, 0, 0, 2, 0x26, 0x01];
+        assert!(is_keyframe_payload("h264", &h264_idr));
+        assert!(is_keyframe_payload("h265", &h265_idr));
+    }
+
+    #[test]
     fn classifies_length_prefixed_h264_payload() {
         let payload = [0, 0, 0, 2, 0x65, 0x88];
         assert_eq!(classify_video_payload(&payload, "h264", "video"), Some("h264"));
