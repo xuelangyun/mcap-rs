@@ -30,6 +30,8 @@ jobs:
             label: windows-x86_64
             binary: mcap-time-rs.exe
     runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,7 +48,7 @@ jobs:
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/${{ matrix.binary }} dist/
-          tar -C dist -czf "mcap-time-rs-${{ github.event.inputs.tag || github.ref_name }}-linux-x86_64.tar.gz" ${{ matrix.binary }}
+          tar -C dist -czf "mcap-time-rs-$RELEASE_TAG-linux-x86_64.tar.gz" ${{ matrix.binary }}
           sha256sum "mcap-time-rs-${{ github.event.inputs.tag || github.ref_name }}-linux-x86_64.tar.gz" > dist/SHA256SUMS
           mv "mcap-time-rs-${{ github.event.inputs.tag || github.ref_name }}-linux-x86_64.tar.gz" dist/
       - name: Package Windows
@@ -55,7 +57,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" dist/
-          $archive = "mcap-time-rs-${{ github.event.inputs.tag || github.ref_name }}-windows-x86_64.zip"
+          $archive = $archive = "mcap-time-rs-$env:RELEASE_TAG-windows-x86_64.zip"
           Compress-Archive -Path "dist/${{ matrix.binary }}" -DestinationPath $archive -Force
           Get-FileHash $archive -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $archive" } | Set-Content dist/SHA256SUMS
           Move-Item $archive dist/
