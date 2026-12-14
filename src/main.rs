@@ -37,3 +37,27 @@ fn loopback(h: &HeaderMap) -> bool {
     hostname == "127.0.0.1" || hostname.eq_ignore_ascii_case("localhost") || hostname == "::1"
 }
 fn same_origin(h:&HeaderMap)->bool{let o=h.get("origin").and_then(|x|x.to_str().ok()).unwrap_or("");let host=h.get("host").and_then(|x|x.to_str().ok()).unwrap_or("");o==format!("http://{}",host)||o==format!("https://{}",host)}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn loopback_accepts_ipv4_ipv6_and_localhost_with_ports() {
+        for host in ["127.0.0.1:8080", "localhost:8080", "[::1]:8080"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static(host));
+            assert!(loopback(&headers), "expected loopback host: {host}");
+        }
+    }
+
+    #[test]
+    fn loopback_rejects_non_local_hosts() {
+        for host in ["0.0.0.0:8080", "192.168.1.10:8080", "example.com"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static(host));
+            assert!(!loopback(&headers), "expected non-loopback host: {host}");
+        }
+    }
+}
