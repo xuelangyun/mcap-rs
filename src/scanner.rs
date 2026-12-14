@@ -166,45 +166,35 @@ pub fn scan_many(paths: &[PathBuf], workers: usize) -> anyhow::Result<ResultData
         groups.append(&mut planned_groups);
     }
 
-    // Flatten all groups into one task vector. Keep stable indices to restore the
-    // original UI order after parallel scanning, without cloning completed Items.
-    let mut tasks = Vec::<(usize, usize, Item)>::new();
-    for (group_index, group) in groups.iter_mut().enumerate() {
-        for (item_index, task) in std::mem::take(&mut group.items).into_iter().enumerate() {
-            tasks.push((group_index, item_index, task));
-        }
+    // Flatten Items in display order. Vec's indexed parallel iterator preserves
+    // collection order, so workers can return plain Items without per-item index
+    // tuples, Option slots, or a second reconstruction allocation.
+    let mut group_counts = Vec::with_capacity(groups.len());
+    let total_items: usize = groups.iter().map(|group| group.items.len()).sum();
+    let mut tasks = Vec::<Item>::with_capacity(total_items);
+    for group in &mut groups {
+        group_counts.push(group.items.len());
+        tasks.append(&mut group.items);
     }
 
-    let mut slots: Vec<Vec<Option<Item>>> = (0..groups.len()).map(|_| Vec::new()).collect();
-    // Group item vectors were moved out above; use the recorded task indices to size slots.
-    for (group_index, item_index, _) in &tasks {
-        if slots[*group_index].len() <= *item_index {
-            slots[*group_index].resize_with(item_index + 1, || None);
-        }
-    }
-
-    let scanned: Vec<(usize, usize, Item)> = if effective_workers > 1 && !tasks.is_empty() {
+    let scanned: Vec<Item> = if effective_workers > 1 && !tasks.is_empty() {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(effective_workers)
             .build()?;
-        pool.install(|| tasks.into_par_iter()
-            .map(|(group, index, task)| (group, index, scan_item(task)))
-            .collect())
+        pool.install(|| tasks.into_par_iter().map(scan_item).collect())
     } else {
-        tasks.into_iter()
-            .map(|(group, index, task)| (group, index, scan_item(task)))
-            .collect()
+        tasks.into_iter().map(scan_item).collect()
     };
 
     let mut topics = BTreeSet::new();
-    for (group_index, item_index, scanned_item) in scanned {
-        for topic in &scanned_item.video_topics {
-            topics.insert(topic.topic.clone());
+    let mut scanned_items = scanned.into_iter();
+    for (group, count) in groups.iter_mut().zip(group_counts) {
+        group.items = scanned_items.by_ref().take(count).collect();
+        for item in &group.items {
+            for topic in &item.video_topics {
+                topics.insert(topic.topic.clone());
+            }
         }
-        slots[group_index][item_index] = Some(scanned_item);
-    }
-    for (group, group_slots) in groups.iter_mut().zip(slots) {
-        group.items = group_slots.into_iter().flatten().collect();
     }
 
     let available_topics: Vec<String> = topics.into_iter().collect();
