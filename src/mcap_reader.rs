@@ -434,6 +434,7 @@ mod tests {
         footer.extend_from_slice(&20u64.to_le_bytes());
         footer.extend_from_slice(&8u64.to_le_bytes());
         footer.extend_from_slice(&0u64.to_le_bytes());
+        footer.extend_from_slice(&0u32.to_le_bytes());
         footer.extend_from_slice(MAGIC);
         head.extend_from_slice(&footer);
         head
