@@ -28,7 +28,7 @@ struct TimeRange {
 }
 
 impl TimeRange {
-    fn add(&mut self, timestamp: u64) {
+    fn include(&mut self, timestamp: u64) {
         if !self.has_time {
             self.min = timestamp;
             self.max = timestamp;
@@ -37,9 +37,12 @@ impl TimeRange {
             self.min = self.min.min(timestamp);
             self.max = self.max.max(timestamp);
         }
-        self.count += 1;
     }
 
+    fn add(&mut self, timestamp: u64) {
+        self.include(timestamp);
+        self.count += 1;
+    }
 }
 
 struct VideoChannel {
@@ -125,8 +128,8 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
         if valid.is_empty() {
             let mut fallback = TimeRange::default();
             for (_, start, end) in refs {
-                fallback.add(start);
-                fallback.add(end);
+                fallback.include(start);
+                fallback.include(end);
             }
             if fallback.has_time {
                 fallback_ranges.insert(channel_id, fallback);
