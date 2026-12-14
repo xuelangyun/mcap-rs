@@ -1,7 +1,7 @@
 use axum::{
     body::Body,
     extract::Query,
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -128,7 +128,7 @@ fn collect_frames(path: &str, topic: &str) -> anyhow::Result<Vec<Frame>> {
                 frames.push(frame_with_time(frame, message.log_time));
             }
             Some(Media::Video { codec, .. }) => {
-                anyhow::bail!("{codec} 视频已识别，但 MP4 封装模块尚未移植；当前播放接口支持图像/MJPEG Topic");
+                anyhow::bail!("{codec} 视频 Topic 不能作为 MJPEG 图像流播放");
             }
             None => {}
         }
@@ -159,10 +159,11 @@ pub async fn probe(Query(query): Query<VideoQuery>) -> Response {
     }
 }
 
-pub async fn play(Query(query): Query<VideoQuery>) -> Response {
+pub async fn play(Query(query): Query<VideoQuery>, headers: HeaderMap) -> Response {
     let file_path = query.file.clone();
     let topic = query.topic.clone();
     let transcode = query.transcode.clone().unwrap_or_default();
+    let range = headers.get(header::RANGE).and_then(|value| value.to_str().ok()).map(str::to_owned);
     let result = tokio::task::spawn_blocking(move || {
         let probe = probe_file(&file_path, &topic)?;
         if probe.mode == "mp4" {
@@ -215,7 +216,7 @@ pub async fn play(Query(query): Query<VideoQuery>) -> Response {
                 .body(Body::from_stream(parts))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        PlaybackOutput::Mp4 { temp } => serve_mp4_range(temp, None).await,
+        PlaybackOutput::Mp4 { temp } => serve_mp4_range(temp, range).await,
     }
 }
 
