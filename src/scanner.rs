@@ -90,14 +90,14 @@ fn item(p: &Path, result: anyhow::Result<DirectoryInfo>) -> Item {
 fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
     let root_info = dirs(p)?;
     let name = base(p);
-    if let Some(fin_path) = root_info.fin_path {
+    if root_info.fin_path.is_some() {
         return Ok(("item".into(), vec![Group {
             name,
             path: p.display().to_string(),
             root_path: p.display().to_string(),
             level: "item".into(),
             is_empty: false,
-            items: vec![item(p, dirs(p))],
+            items: vec![item(p, Ok(root_info))],
         }]));
     }
 
