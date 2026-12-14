@@ -45,6 +45,11 @@ impl TimeRange {
     }
 }
 
+const MAGIC: &[u8; 8] = b"\\x89MCAP0\\r\\n";
+const FOOTER_RECORD_LEN: usize = 29;
+const TAIL_LEN: usize = FOOTER_RECORD_LEN + MAGIC.len();
+const MIN_FILE_SIZE: usize = MAGIC.len() + TAIL_LEN;
+const MAX_SUMMARY_SIZE: u64 = 512 * 1024 * 1024;
 const MAX_INDEX_BATCH_GAP: u64 = 256 * 1024;
 const MAX_INDEX_BATCH_SIZE: u64 = 8 * 1024 * 1024;
 const MAX_MESSAGE_INDEX_SIZE: u64 = 64 * 1024 * 1024;
@@ -69,6 +74,9 @@ fn plan_index_batches(tasks: &[IndexTask], bytes: &[u8]) -> anyhow::Result<Vec<I
 
     while i < tasks.len() {
         let start = tasks[i].offset;
+        if start < MAGIC.len() as u64 {
+            return Err(anyhow!("MessageIndex 偏移非法: {start}"));
+        }
         let mut j = i + 1;
 
         while j < tasks.len() {
@@ -113,7 +121,14 @@ fn plan_index_batches(tasks: &[IndexTask], bytes: &[u8]) -> anyhow::Result<Vec<I
         if actual_header[0] != 0x07 || actual_len < 6 || actual_len > MAX_MESSAGE_INDEX_SIZE {
             return Err(anyhow!("MessageIndex 记录头无效: {actual_last}"));
         }
-        let batch_end = actual_last + 9 + actual_len;
+        let batch_end = actual_last.checked_add(9)
+            .and_then(|v| v.checked_add(actual_len))
+            .ok_or_else(|| anyhow!("MessageIndex 结束偏移溢出"))?;
+        let data_end = bytes.len().checked_sub(TAIL_LEN)
+            .ok_or_else(|| anyhow!("MCAP 文件尾部长度异常"))? as u64;
+        if batch_end > data_end {
+            return Err(anyhow!("MessageIndex 越过 Footer 边界: {actual_last}"));
+        }
         if batch_end - start > MAX_INDEX_BATCH_SIZE && j - i > 1 {
             return Err(anyhow!("MessageIndex 批次超过 8 MiB"));
         }
@@ -146,16 +161,14 @@ fn parse_index_record(
     }
     let body = &bytes[9..9 + record_len as usize];
     let channel_id = u16::from_le_bytes(body[0..2].try_into().unwrap());
+    // 与 Go 版一致：不属于目标 Channel 的索引记录直接跳过。
     if channel_id != expected_channel_id {
-        return Err(anyhow!(
-            "MessageIndex channel 不匹配: expected={}, actual={}",
-            expected_channel_id,
-            channel_id
-        ));
+        return Ok(());
     }
+    // Go 版按 16 字节向下取整；尾部不足一个完整条目的数据不参与统计。
     let entries_len = u32::from_le_bytes(body[2..6].try_into().unwrap()) as usize;
-    if entries_len % 16 != 0 || entries_len > body.len() - 6 {
-        return Err(anyhow!("MessageIndex 数组长度异常: {entries_len}"));
+    if entries_len > body.len() - 6 {
+        return Err(anyhow!("MessageIndex 数组长度越界: {entries_len}"));
     }
     for entry in body[6..6 + entries_len].chunks_exact(16) {
         range.add(u64::from_le_bytes(entry[0..8].try_into().unwrap()));
@@ -173,6 +186,46 @@ pub struct FileStats {
     pub video_topics: Vec<TopicDuration>,
 }
 
+
+/// Validate the MCAP header, Footer and Summary bounds using the same limits as Go.
+fn validate_file_envelope(bytes: &[u8]) -> anyhow::Result<()> {
+    if bytes.len() < MIN_FILE_SIZE {
+        return Err(anyhow!("MCAP 文件结构损坏: 文件过小({} bytes)", bytes.len()));
+    }
+    if bytes.get(..MAGIC.len()) != Some(MAGIC.as_slice()) {
+        return Err(anyhow!("无效的 MCAP 文件头魔数"));
+    }
+    let tail_start = bytes.len() - TAIL_LEN;
+    let tail = &bytes[tail_start..];
+    if tail.get(FOOTER_RECORD_LEN..) != Some(MAGIC.as_slice()) {
+        return Err(anyhow!("无效的 MCAP 文件尾魔数"));
+    }
+    if tail[0] != 0x02 || u64::from_le_bytes(tail[1..9].try_into().unwrap()) != 20 {
+        return Err(anyhow!("MCAP Footer 记录格式异常"));
+    }
+    let summary_start = u64::from_le_bytes(tail[9..17].try_into().unwrap());
+    let summary_offset_start = u64::from_le_bytes(tail[17..25].try_into().unwrap());
+    if summary_start == 0 {
+        return Err(anyhow!("MCAP 缺少 Summary 索引段"));
+    }
+    let footer_offset = tail_start as u64;
+    let summary_end = if summary_offset_start > summary_start
+        && summary_offset_start <= footer_offset {
+        summary_offset_start
+    } else {
+        footer_offset
+    };
+    if summary_start < MAGIC.len() as u64 || summary_end <= summary_start
+        || summary_end > footer_offset {
+        return Err(anyhow!("MCAP Summary 偏移非法({summary_start}..{summary_end})"));
+    }
+    let summary_len = summary_end - summary_start;
+    if summary_len > MAX_SUMMARY_SIZE {
+        return Err(anyhow!("MCAP Summary 体积过大({summary_len} bytes)"));
+    }
+    Ok(())
+}
+
 /// Read the MCAP summary and only visit MessageIndex records for video channels.
 ///
 /// The file is memory-mapped rather than copied into a Vec. SummaryReader seeks to
@@ -180,8 +233,13 @@ pub struct FileStats {
 /// This leaves page caching and read-ahead to the operating system.
 pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
     let file = File::open(path).with_context(|| format!("打开 MCAP 文件失败: {}", path.display()))?;
+    let file_len = file.metadata()?.len();
+    if file_len < MIN_FILE_SIZE as u64 {
+        return Err(anyhow!("MCAP 文件结构损坏: 文件过小({file_len} bytes)"));
+    }
     let mmap = unsafe { MmapOptions::new().map(&file) }
         .with_context(|| format!("映射 MCAP 文件失败: {}", path.display()))?;
+    validate_file_envelope(&mmap)?;
 
     let summary = mcap::read::Summary::read(&mmap)?
         .ok_or_else(|| anyhow!("MCAP 文件缺少 Summary，无法进行索引扫描"))?;
@@ -243,15 +301,17 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
             .map(|(offset, start, end)| (*offset, *start, *end))
             .collect();
 
+        // Go 版在 MessageIndex 没有可用时间戳时，回退到该通道全部 ChunkIndex。
+        // 即使存在索引偏移但索引为空，也必须保留这个兜底范围。
+        let mut fallback = TimeRange::default();
+        for (_, start, end) in &refs {
+            fallback.include(*start);
+            fallback.include(*end);
+        }
+        if fallback.has_time {
+            fallback_ranges.insert(channel_id, fallback);
+        }
         if valid.is_empty() {
-            let mut fallback = TimeRange::default();
-            for (_, start, end) in refs {
-                fallback.include(start);
-                fallback.include(end);
-            }
-            if fallback.has_time {
-                fallback_ranges.insert(channel_id, fallback);
-            }
             continue;
         }
 
