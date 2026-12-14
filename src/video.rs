@@ -364,7 +364,7 @@ fn decode_ros_compressed(data: &[u8], cdr: bool, schema: &str) -> anyhow::Result
         return Ok(Some(Media::Image(frame)));
     }
     if let Some(codec) = classify_video_payload(&payload, &format, schema) {
-        return Ok(Some(Media::Video { codec }));
+        return Ok(Some(Media::Video { codec, data: data.to_vec() }));
     }
     Ok(None)
 }
