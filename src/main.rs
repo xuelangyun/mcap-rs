@@ -258,6 +258,13 @@ fn delete_data_directory(target: &str, root: &str, level: &str) -> Result<(), St
     if target == root.parent().unwrap_or(&root) || target.parent().is_none() {
         return Err("拒绝删除磁盘根目录或根目录的直接父目录".into());
     }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .and_then(|path| std::fs::canonicalize(path).ok());
+    if home.as_ref().is_some_and(|home| home == &target) {
+        return Err("拒绝删除用户主目录".into());
+    }
     let relative = target.strip_prefix(&root).map_err(|_| "拒绝删除扫描范围外的目录".to_string())?;
     let parts: Vec<_> = relative.components().filter(|c| matches!(c, Component::Normal(_))).collect();
     let allowed = match level {
