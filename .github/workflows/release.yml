@@ -28,13 +28,25 @@ jobs:
           set -euo pipefail
           if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid release tag: $RELEASE_TAG"
-            echo "Expected format: vMAJOR.MINOR.PATCH (optionally with a prerelease suffix)"
+            echo "Expected format: vMAJOR.MINOR.PATCH"
             exit 1
           fi
 
+  test:
+    name: Test release source
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run tests
+        run: cargo test --all
+
   build:
     name: Build ${{ matrix.label }}
-    needs: validate
+    needs: [validate, test]
     strategy:
       fail-fast: false
       matrix:
@@ -63,28 +75,47 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist
+          package_name="mcap-time-rs-$RELEASE_TAG-linux-x86_64"
+          stage="$RUNNER_TEMP/$package_name"
+          mkdir -p "$stage/web" dist
+          install -m 755 "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$stage/${{ matrix.binary }}"
+          cp -a web/. "$stage/web/"
+          cp README.md "$stage/README.md"
+          cat > "$stage/run.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          exec ./mcap-time-rs "$@"
+          EOF
+          chmod +x "$stage/run.sh"
           archive="mcap-time-rs-$RELEASE_TAG-linux-x86_64.tar.gz"
-          tar -C "target/${{ matrix.target }}/release" -czf "dist/$archive" "${{ matrix.binary }}"
+          tar -C "$RUNNER_TEMP" -czf "dist/$archive" "$package_name"
+          tar -tzf "dist/$archive" | grep -Fx "$package_name/mcap-time-rs"
+          tar -tzf "dist/$archive" | grep -Fx "$package_name/web/index.html"
+          tar -tzf "dist/$archive" | grep -Fx "$package_name/run.sh"
           test -s "dist/$archive"
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force dist | Out-Null
+          $packageName = "mcap-time-rs-$env:RELEASE_TAG-windows-x86_64"
+          $stage = Join-Path $env:RUNNER_TEMP $packageName
+          $webStage = Join-Path $stage "web"
+          $dist = Join-Path $env:GITHUB_WORKSPACE "dist"
+          New-Item -ItemType Directory -Force $webStage, $dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" $stage
+          Copy-Item "web/*" $webStage -Recurse -Force
+          Copy-Item "README.md" $stage
+          Set-Content -Path (Join-Path $stage "run.bat") -Value "@echo off`r`ncd /d `"%~dp0`"`r
+mcap-time-rs.exe %*"
           $archive = "mcap-time-rs-$env:RELEASE_TAG-windows-x86_64.zip"
-          $sourceDir = Join-Path $env:GITHUB_WORKSPACE "target/${{ matrix.target }}/release"
-          Push-Location $sourceDir
-          try {
-            Compress-Archive -Path "${{ matrix.binary }}" -DestinationPath (Join-Path $env:GITHUB_WORKSPACE "dist/$archive") -CompressionLevel Optimal -Force
-          }
-          finally {
-            Pop-Location
-          }
-          if (!(Test-Path (Join-Path $env:GITHUB_WORKSPACE "dist/$archive"))) {
-            throw "Windows package was not created: $archive"
-          }
+          Compress-Archive -Path $stage -DestinationPath (Join-Path $dist $archive) -CompressionLevel Optimal -Force
+          $verify = Join-Path $env:RUNNER_TEMP "verify-release-package"
+          Expand-Archive -Path (Join-Path $dist $archive) -DestinationPath $verify -Force
+          if (!(Test-Path (Join-Path $verify "$packageName/mcap-time-rs.exe"))) { throw "Missing Windows executable in ZIP" }
+          if (!(Test-Path (Join-Path $verify "$packageName/web/index.html"))) { throw "Missing web/index.html in ZIP" }
+          if (!(Test-Path (Join-Path $verify "$packageName/run.bat"))) { throw "Missing run.bat in ZIP" }
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.label }}
@@ -94,7 +125,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [validate, build]
+    needs: [validate, test, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -102,21 +133,26 @@ jobs:
           pattern: release-*
           path: packages
           merge-multiple: false
-      - name: Verify packages and generate combined checksums
+      - name: Verify both platform packages
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -d '' archives < <(find packages -type f \( -name '*.tar.gz' -o -name '*.zip' \) -print0 | sort -z)
-          if [[ "${#archives[@]}" -ne 2 ]]; then
-            echo "Expected exactly two platform archives, found ${#archives[@]}"
-            find packages -maxdepth 3 -type f -print
-            exit 1
-          fi
-          : > packages/SHA256SUMS
-          for archive in "${archives[@]}"; do
-            hash="$(sha256sum "$archive" | awk '{print $1}')"
-            printf '%s  %s\n' "$hash" "$(basename "$archive")" >> packages/SHA256SUMS
-          done
+          linux_archive="$(find packages/release-linux-x86_64 -maxdepth 1 -type f -name '*.tar.gz' -print -quit)"
+          windows_archive="$(find packages/release-windows-x86_64 -maxdepth 1 -type f -name '*.zip' -print -quit)"
+          test -n "$linux_archive"
+          test -n "$windows_archive"
+          test "$(find packages/release-linux-x86_64 -maxdepth 1 -type f | wc -l)" -eq 1
+          test "$(find packages/release-windows-x86_64 -maxdepth 1 -type f | wc -l)" -eq 1
+          linux_name="$(basename "$linux_archive" .tar.gz)"
+          windows_name="$(basename "$windows_archive" .zip)"
+          tar -tzf "$linux_archive" | grep -Fx "$linux_name/mcap-time-rs"
+          tar -tzf "$linux_archive" | grep -Fx "$linux_name/web/index.html"
+          unzip -Z1 "$windows_archive" | grep -Fx "$windows_name/mcap-time-rs.exe"
+          unzip -Z1 "$windows_archive" | grep -Fx "$windows_name/web/index.html"
+          (
+            cd packages
+            sha256sum "release-linux-x86_64/$(basename "$linux_archive")" "release-windows-x86_64/$(basename "$windows_archive")" > SHA256SUMS
+          )
           cat packages/SHA256SUMS
       - name: Create release and upload packages
         uses: softprops/action-gh-release@v2
