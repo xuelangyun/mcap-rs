@@ -103,12 +103,15 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP $packageName
           $webStage = Join-Path $stage "web"
           $dist = Join-Path $env:GITHUB_WORKSPACE "dist"
-          New-Item -ItemType Directory -Force $webStage, $dist | Out-Null
+          New-Item -ItemType Directory -Force -Path $stage, $webStage, $dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" $stage
           Copy-Item "web/*" $webStage -Recurse -Force
           Copy-Item "README.md" $stage
-          Set-Content -Path (Join-Path $stage "run.bat") -Value "@echo off`r`ncd /d `"%~dp0`"`r
-mcap-time-rs.exe %*"
+          @'
+          @echo off
+          cd /d "%~dp0"
+          mcap-time-rs.exe %*
+          '@ | Set-Content -Path (Join-Path $stage "run.bat") -Encoding ascii
           $archive = "mcap-time-rs-$env:RELEASE_TAG-windows-x86_64.zip"
           Compress-Archive -Path $stage -DestinationPath (Join-Path $dist $archive) -CompressionLevel Optimal -Force
           $verify = Join-Path $env:RUNNER_TEMP "verify-release-package"
@@ -159,7 +162,7 @@ mcap-time-rs.exe %*"
           ) >> packages/SHA256SUMS
           cat packages/SHA256SUMS
       - name: Create release and upload packages
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ github.sha }}
