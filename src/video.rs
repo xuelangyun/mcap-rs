@@ -11,7 +11,7 @@ use memmap2::MmapOptions;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    io::{Read, SeekFrom},
+    io::{Read, SeekFrom, Write},
     process::Stdio,
     path::Path,
     process::Command,
