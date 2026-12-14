@@ -227,7 +227,7 @@ fn decode_media(data: &[u8], schema: &str, encoding: &str) -> anyhow::Result<Opt
 
 fn embedded_image_frame(data: &[u8]) -> Option<Frame> {
     let jpeg = data.windows(3).position(|w| w == [0xff, 0xd8, 0xff]);
-    let png = data.windows(8).position(|w| w == b"\\x89PNG\\r\\n\\x1a\\n");
+    let png = data.windows(8).position(|w| w == b"\x89PNG\r\n\x1a\n");
     let start = match (jpeg, png) {
         (Some(a), Some(b)) => a.min(b),
         (Some(a), None) => a,
