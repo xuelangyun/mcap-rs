@@ -340,6 +340,38 @@ mod tests {
     }
 
     #[test]
+    fn delete_directory_enforces_go_level_and_root_boundaries() {
+        let base = std::env::temp_dir().join(format!("mcap-rs-delete-{}", std::process::id()));
+        let root = base.join("scan-root");
+        let target = root.join("group").join("item");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(delete_data_directory(target.to_str().unwrap(), root.to_str().unwrap(), "root").is_ok());
+        assert!(!target.exists());
+        assert!(delete_data_directory(outside.to_str().unwrap(), root.to_str().unwrap(), "root").is_err());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_directory_rejects_symlink_targets() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("mcap-rs-delete-link-{}", std::process::id()));
+        let root = base.join("scan-root");
+        let outside = base.join("outside");
+        let link = root.join("group").join("link");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, &link).unwrap();
+        assert!(delete_data_directory(link.to_str().unwrap(), root.to_str().unwrap(), "root").is_err());
+        assert!(outside.exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn directory_browser_lists_only_directories() {
         let root = std::env::temp_dir().join(format!("mcap-rs-browser-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
