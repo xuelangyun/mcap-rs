@@ -145,7 +145,7 @@ async fn config(State(state): State<StateData>, headers: HeaderMap) -> Json<Conf
 
 async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) -> impl IntoResponse {
     let paths: Vec<PathBuf> = request.path
-        .split([';', '；', '\\n', '\\r'])
+        .split([';', '；', '\n', '\r'])
         .map(|part| PathBuf::from(part.trim().trim_matches('"').trim_matches('\\'').to_string()))
         .filter(|path| !path.as_os_str().is_empty())
         .collect();
