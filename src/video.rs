@@ -1297,17 +1297,6 @@ mod tests {
         let mp4 = muxer.into_writer();
         let bytes = std::fs::read(mp4.path()).unwrap();
         assert!(bytes.windows(4).any(|part| part == b"ftyp"));
-        if detect_ffmpeg() {
-            let transcoded = transcode_h265_to_h264(mp4).unwrap();
-            let transcoded_bytes = std::fs::read(transcoded.path()).unwrap();
-            assert!(transcoded_bytes.windows(4).any(|part| part == b"ftyp"));
-            let verify = Command::new("ffmpeg")
-                .args(["-v", "error", "-i"])
-                .arg(transcoded.path())
-                .args(["-f", "null", "-"])
-                .output().unwrap();
-            assert!(verify.status.success(), "H.265→H.264 transcode output should decode");
-        }
     }
 
     #[tokio::test]
@@ -1389,6 +1378,15 @@ mod tests {
         let mp4 = muxer.into_writer();
         let bytes = std::fs::read(mp4.path()).unwrap();
         assert!(bytes.windows(4).any(|part| part == b"ftyp"));
+        let transcoded = transcode_h265_to_h264(mp4).unwrap();
+        let transcoded_bytes = std::fs::read(transcoded.path()).unwrap();
+        assert!(transcoded_bytes.windows(4).any(|part| part == b"ftyp"));
+        let verify = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(transcoded.path())
+            .args(["-f", "null", "-"])
+            .output().unwrap();
+        assert!(verify.status.success(), "H.265→H.264 transcode output should decode");
     }
 
     #[test]
