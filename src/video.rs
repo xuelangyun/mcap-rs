@@ -15,8 +15,8 @@ use std::{
     process::Stdio,
     path::Path,
     process::Command,
-    sync::{Arc, Mutex, OnceLock},
-    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex, OnceLock},
+    collections::{HashSet, VecDeque},
     time::{Duration, UNIX_EPOCH},
 };
 use muxide::api::{MuxerBuilder, VideoCodec};
@@ -674,7 +674,13 @@ struct VideoCacheItem {
     size: u64,
 }
 
-static VIDEO_CACHE: OnceLock<Mutex<VecDeque<VideoCacheItem>>> = OnceLock::new();
+#[derive(Default)]
+struct VideoCacheState {
+    entries: VecDeque<VideoCacheItem>,
+    building: HashSet<String>,
+}
+
+static VIDEO_CACHE: OnceLock<(Mutex<VideoCacheState>, Condvar)> = OnceLock::new();
 
 fn get_cached_video_mp4(
     path: &str,
@@ -682,33 +688,56 @@ fn get_cached_video_mp4(
     transcode: &str,
 ) -> anyhow::Result<Arc<tempfile::NamedTempFile>> {
     let key = video_cache_key(path, topic, transcode)?;
-    let cache = VIDEO_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
-    let mut cache = cache.lock().map_err(|_| anyhow::anyhow!("视频缓存锁已损坏"))?;
-    if let Some(index) = cache.iter().position(|entry| entry.key == key) {
-        let item = cache.remove(index).expect("cache index was checked");
-        let file = item.file.clone();
-        cache.push_back(item);
-        return Ok(file);
+    let (lock, ready) = VIDEO_CACHE.get_or_init(|| {
+        (Mutex::new(VideoCacheState::default()), Condvar::new())
+    });
+
+    loop {
+        let mut state = lock.lock().map_err(|_| anyhow::anyhow!("视频缓存锁已损坏"))?;
+        if let Some(index) = state.entries.iter().position(|entry| entry.key == key) {
+            let item = state.entries.remove(index).expect("cache index was checked");
+            let file = item.file.clone();
+            state.entries.push_back(item);
+            return Ok(file);
+        }
+        if state.building.insert(key.clone()) {
+            break;
+        }
+        drop(ready.wait(state).map_err(|_| anyhow::anyhow!("视频缓存锁已损坏"))?);
     }
 
-    // Keep the cache lock through the build to deduplicate simultaneous range requests.
-    let (temp, codec) = build_video_mp4(path, topic)?;
-    let temp = if codec == "h265" && transcode.eq_ignore_ascii_case("h264") {
-        transcode_h265_to_h264(temp)?
-    } else {
-        temp
-    };
-    let size = temp.as_file().metadata()?.len();
-    let file = Arc::new(temp);
-    if size <= MAX_VIDEO_CACHE_ENTRY {
-        while cache.len() >= 4
-            || cache.iter().map(|entry| entry.size).sum::<u64>().saturating_add(size) > MAX_VIDEO_CACHE_BYTES
-        {
-            if cache.pop_front().is_none() { break; }
+    // Build outside the global cache lock: different MCAP files can be muxed concurrently.
+    // Requests for the same key wait above and reuse the single completed result.
+    let built = (|| -> anyhow::Result<Arc<tempfile::NamedTempFile>> {
+        let (temp, codec) = build_video_mp4(path, topic)?;
+        let temp = if codec == "h265" && transcode.eq_ignore_ascii_case("h264") {
+            transcode_h265_to_h264(temp)?
+        } else {
+            temp
+        };
+        Ok(Arc::new(temp))
+    })();
+
+    let mut state = lock.lock().map_err(|_| anyhow::anyhow!("视频缓存锁已损坏"))?;
+    state.building.remove(&key);
+    if let Ok(file) = &built {
+        let size = file.as_file().metadata()?.len();
+        if size <= MAX_VIDEO_CACHE_ENTRY {
+            while state.entries.len() >= 4
+                || state.entries.iter().map(|entry| entry.size).sum::<u64>()
+                    .saturating_add(size) > MAX_VIDEO_CACHE_BYTES
+            {
+                if state.entries.pop_front().is_none() { break; }
+            }
+            state.entries.push_back(VideoCacheItem {
+                key,
+                file: file.clone(),
+                size,
+            });
         }
-        cache.push_back(VideoCacheItem { key, file: file.clone(), size });
     }
-    Ok(file)
+    ready.notify_all();
+    built
 }
 
 fn video_cache_key(path: &str, topic: &str, transcode: &str) -> anyhow::Result<String> {
