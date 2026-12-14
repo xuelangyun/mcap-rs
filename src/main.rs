@@ -7,7 +7,7 @@ use tokio::sync::Notify;
 use tower_http::services::ServeDir;
 #[derive(Clone)] struct StateData{root:String,workers:usize,stop:Arc<Notify>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] struct Config{default_root:String,os:&'static str,default_workers:usize,can_shutdown:bool}
-#[derive(Deserialize)] struct ScanRequest{path:String}
+#[derive(Deserialize)] struct ScanRequest{path:String,workers:Option<usize>}
 #[derive(Serialize)] struct ApiError{error:String}
 #[tokio::main] async fn main()->anyhow::Result<()>{
  let mut addr="127.0.0.1:0".to_string();let mut root=String::new();let mut workers=1usize;let mut a=std::env::args().skip(1);
@@ -22,7 +22,8 @@ async fn config(State(s):State<StateData>,h:HeaderMap)->Json<Config>{Json(Config
 async fn scan(State(s):State<StateData>,Json(q):Json<ScanRequest>)->impl IntoResponse{
  let paths:Vec<PathBuf>=q.path.split([';','；','\n','\r']).map(|x|PathBuf::from(x.trim().trim_matches('"').trim_matches('\'').to_string())).filter(|p|!p.as_os_str().is_empty()).collect();
  if paths.is_empty(){return (StatusCode::BAD_REQUEST,Json(ApiError{error:"请填写有效目录".into()})).into_response()}
- match tokio::task::spawn_blocking(move||scanner::scan_many(&paths,s.workers)).await{Ok(Ok(v))=>(StatusCode::OK,Json(v)).into_response(),Ok(Err(e))=>(StatusCode::BAD_REQUEST,Json(ApiError{error:e.to_string()})).into_response(),Err(e)=>(StatusCode::INTERNAL_SERVER_ERROR,Json(ApiError{error:e.to_string()})).into_response()}
+ let workers=q.workers.unwrap_or(s.workers).clamp(1,32);
+ match tokio::task::spawn_blocking(move||scanner::scan_many(&paths,workers)).await{Ok(Ok(v))=>(StatusCode::OK,Json(v)).into_response(),Ok(Err(e))=>(StatusCode::BAD_REQUEST,Json(ApiError{error:e.to_string()})).into_response(),Err(e)=>(StatusCode::INTERNAL_SERVER_ERROR,Json(ApiError{error:e.to_string()})).into_response()}
 }
 async fn shutdown(State(s):State<StateData>,h:HeaderMap)->impl IntoResponse{if !loopback(&h)||!same_origin(&h){return (StatusCode::FORBIDDEN,Json(ApiError{error:"仅允许本机页面安全退出".into()})).into_response()}s.stop.notify_one();(StatusCode::OK,Json(serde_json::json!({"ok":true}))).into_response()}
 fn loopback(h: &HeaderMap) -> bool {
