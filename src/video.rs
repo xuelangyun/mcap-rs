@@ -1039,9 +1039,9 @@ fn parse_h264_dimensions(sps: &[u8]) -> anyhow::Result<(u32, u32)> {
         2 => crop_x = 2,
         _ => {}
     }
-    let width = width_mbs.saturating_mul(16).saturating_sub((left + right).saturating_mul(crop_x));
+    let width = width_mbs.saturating_mul(16).saturating_sub(left.saturating_add(right).saturating_mul(crop_x));
     let height = (2 - frame_only).saturating_mul(height_map).saturating_mul(16)
-        .saturating_sub((top + bottom).saturating_mul(crop_y));
+        .saturating_sub(top.saturating_add(bottom).saturating_mul(crop_y));
     if width == 0 || height == 0 || width > 65535 || height > 65535 {
         anyhow::bail!("H.264 分辨率异常: {width}x{height}");
     }
@@ -1084,8 +1084,8 @@ fn parse_h265_dimensions(sps: &[u8]) -> anyhow::Result<(u32, u32)> {
     }
     let sub_w = if chroma == 1 || chroma == 2 { 2 } else { 1 };
     let sub_h = if chroma == 1 { 2 } else { 1 };
-    let final_w = width.saturating_sub((left + right).saturating_mul(sub_w));
-    let final_h = height.saturating_sub((top + bottom).saturating_mul(sub_h));
+    let final_w = width.saturating_sub(left.saturating_add(right).saturating_mul(sub_w));
+    let final_h = height.saturating_sub(top.saturating_add(bottom).saturating_mul(sub_h));
     if final_w == 0 || final_h == 0 || final_w > 65535 || final_h > 65535 {
         anyhow::bail!("H.265 分辨率异常: {final_w}x{final_h}");
     }
@@ -1095,6 +1095,16 @@ fn parse_h265_dimensions(sps: &[u8]) -> anyhow::Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_single_and_suffix_byte_ranges() {
+        assert_eq!(parse_byte_range(None, 100).unwrap(), (0, 99, false));
+        assert_eq!(parse_byte_range(Some("bytes=10-19"), 100).unwrap(), (10, 19, true));
+        assert_eq!(parse_byte_range(Some("bytes=90-"), 100).unwrap(), (90, 99, true));
+        assert_eq!(parse_byte_range(Some("bytes=-10"), 100).unwrap(), (90, 99, true));
+        assert!(parse_byte_range(Some("bytes=100-"), 100).is_err());
+        assert!(parse_byte_range(Some("bytes=0-1,4-5"), 100).is_err());
+    }
 
     #[test]
     fn detects_embedded_jpeg_payload() {
