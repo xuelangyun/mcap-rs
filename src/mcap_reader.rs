@@ -503,6 +503,25 @@ mod tests {
     }
 
     #[test]
+    fn index_batch_rejects_non_message_index_opcode() {
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&[0x03, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let bytes = add_mcap_envelope(bytes[MAGIC.len()..].to_vec());
+        let tasks = [IndexTask { offset: 8, channel_id: 1 }];
+        assert!(plan_index_batches(&tasks, &bytes).is_err());
+    }
+
+    #[test]
+    fn index_batch_rejects_oversized_message_index_record() {
+        let mut bytes = MAGIC.to_vec();
+        bytes.push(0x07);
+        bytes.extend_from_slice(&(MAX_MESSAGE_INDEX_SIZE + 1).to_le_bytes());
+        let bytes = add_mcap_envelope(bytes[MAGIC.len()..].to_vec());
+        let tasks = [IndexTask { offset: 8, channel_id: 1 }];
+        assert!(plan_index_batches(&tasks, &bytes).is_err());
+    }
+
+    #[test]
     fn index_batches_split_when_gap_is_too_large() {
         let first = index_record(1, &[100]);
         let second_offset = 8 + MAX_INDEX_BATCH_GAP + first.len() as u64 + 1;
