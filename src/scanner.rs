@@ -14,9 +14,136 @@ fn plan(p:&Path)->anyhow::Result<(String,Vec<Group>)>{let(direct,children)=dirs(
  if has_fin||!deep{return Ok(("batch".into(),vec![Group{name,path:p.display().to_string(),root_path:p.display().to_string(),level:"batch".into(),is_empty:false,items:children.iter().map(|x|item(x)).collect()}]))}
  Ok(("root".into(),detail.into_iter().map(|(g,sub)|Group{name:base(&g),path:g.display().to_string(),root_path:p.display().to_string(),level:"root".into(),is_empty:sub.is_empty(),items:sub.iter().map(|x|item(x)).collect()}).collect()))
 }
-fn scan_item(mut i:Item)->Item{let mut fsx=Vec::new();if let Ok(rd)=fs::read_dir(&i.path){for e in rd.flatten(){if e.file_type().map(|t|t.is_file()).unwrap_or(false)&&fin(&e.file_name().to_string_lossy()){fsx.push(e.path())}}}fsx.sort();i.fin_files=fsx.iter().map(|p|base(p)).collect();if fsx.is_empty(){i.status="missing_fin".into();i.error_message="缺少 FIN.mcap".into();return i}if fsx.len()>1{i.status="multi_fin".into();i.error_message=format!("发现 {} 个 FIN.mcap，已累计统计",fsx.len())}
- for f in fsx{if let Ok(m)=fs::metadata(&f){i.file_size+=m.len()}match mcap_reader::inspect(&f){Ok(s)=>{i.global_duration_ns=i.global_duration_ns.max(s.global_duration_ns);i.video_topics.extend(s.video_topics)},Err(e)=>{i.status="invalid_mcap".into();i.error_message=format!("{}: {}",base(&f),e)}}}
- if i.video_topics.is_empty()&&i.status!="invalid_mcap"&&i.status!="multi_fin"{i.status="no_video_topic".into();i.error_message="未找到视频 Topic".into()}else if i.status.is_empty(){i.status="ok".into()}i}
+fn scan_item(mut i: Item) -> Item {
+    let mut files = Vec::new();
+    match fs::read_dir(&i.path) {
+        Ok(rd) => {
+            for entry in rd.flatten() {
+                if entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+                    && fin(&entry.file_name().to_string_lossy())
+                {
+                    files.push(entry.path());
+                }
+            }
+        }
+        Err(e) => {
+            i.status = "invalid_mcap".into();
+            i.error_message = format!("读取目录失败: {e}");
+            return i;
+        }
+    }
+    files.sort();
+    i.fin_files = files.iter().map(|p| base(p)).collect();
+
+    if files.is_empty() {
+        i.status = "missing_fin".into();
+        i.error_message = "未找到 *.FIN.mcap".into();
+        return i;
+    }
+
+    if files.len() == 1 {
+        let path = &files[0];
+        match mcap_reader::inspect(path) {
+            Err(e) => {
+                i.status = "invalid_mcap".into();
+                i.error_message = e.to_string();
+            }
+            Ok(stats) => {
+                if let Ok(meta) = fs::metadata(path) {
+                    i.file_size = meta.len();
+                }
+                i.global_duration_ns = stats.global_duration_ns;
+                i.video_topics = stats.video_topics;
+                if i.video_topics.is_empty() {
+                    i.status = "no_video_topic".into();
+                    i.error_message = "MCAP 中未识别到视频 topic".into();
+                } else {
+                    i.status = "ok".into();
+                }
+            }
+        }
+        return i;
+    }
+
+    // 与 Go scanMultipleFinFiles 一致：只累计成功解析文件，按 Topic 合并。
+    let mut merged = std::collections::HashMap::<String, TopicDuration>::new();
+    let mut total_size = 0u64;
+    let mut total_global_ns = 0u64;
+    let mut parsed_count = 0usize;
+    let mut failed = Vec::new();
+
+    for path in &files {
+        match mcap_reader::inspect(path) {
+            Err(e) => failed.push(format!("{}: {}", base(path), e)),
+            Ok(stats) => {
+                parsed_count += 1;
+                total_size = total_size.saturating_add(
+                    fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+                );
+                total_global_ns = total_global_ns.saturating_add(stats.global_duration_ns);
+
+                for topic in stats.video_topics {
+                    match merged.get_mut(&topic.topic) {
+                        None => {
+                            merged.insert(topic.topic.clone(), topic);
+                        }
+                        Some(current) => {
+                            if current.first_frame_ns == 0
+                                || (topic.first_frame_ns > 0
+                                    && topic.first_frame_ns < current.first_frame_ns)
+                            {
+                                current.first_frame_ns = topic.first_frame_ns;
+                            }
+                            current.end_frame_ns =
+                                current.end_frame_ns.max(topic.end_frame_ns);
+                            current.duration_ns =
+                                current.duration_ns.saturating_add(topic.duration_ns);
+                            current.frame_count =
+                                current.frame_count.saturating_add(topic.frame_count);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if parsed_count == 0 {
+        i.status = "invalid_mcap".into();
+        i.error_message = format!(
+            "全部 {} 个 FIN.mcap 解析失败（{}）",
+            files.len(),
+            failed.join("; ")
+        );
+        return i;
+    }
+
+    i.file_size = total_size;
+    i.global_duration_ns = total_global_ns;
+    i.video_topics = merged.into_values().collect();
+    i.video_topics.sort_by(|a, b| a.topic.cmp(&b.topic));
+    i.status = "multi_fin".into();
+    i.error_message = format!(
+        "存在 {} 个 FIN.mcap 文件，已累加时长{}",
+        files.len(),
+        if failed.is_empty() {
+            String::new()
+        } else {
+            format!("（部分失败: {}）", failed.join("; "))
+        }
+    );
+    i
+}
+fn pick_default_topic(topics: &[String]) -> String {
+    topics.iter()
+        .find(|t| {
+            let lower = t.to_ascii_lowercase();
+            lower.contains("/cam_head_f/") && lower.contains("/video")
+        })
+        .or_else(|| topics.iter().find(|t| t.to_ascii_lowercase().contains("/video")))
+        .or_else(|| topics.iter().find(|t| t.to_ascii_lowercase().contains("video")))
+        .cloned()
+        .unwrap_or_default()
+}
 pub fn scan_many(paths:&[PathBuf],workers:usize)->anyhow::Result<ResultData>{let start=Instant::now();let(mut groups,mut topics,mut level)=(Vec::new(),BTreeSet::new(),"multi".to_string());for p in paths{let root=p.canonicalize()?;if !root.is_dir(){anyhow::bail!("不是目录: {}",root.display())}let(l,mut gs)=plan(&root)?;if paths.len()==1{level=l.clone()}for g in &mut gs{let old=std::mem::take(&mut g.items);g.items=if workers>1{let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;pool.install(||old.into_par_iter().map(scan_item).collect())}else{old.into_iter().map(scan_item).collect()};for i in &g.items{for t in &i.video_topics{topics.insert(t.topic.clone());}}}groups.extend(gs)}
- let available_topics:Vec<String>=topics.into_iter().collect();let default_topic=available_topics.iter().find(|t|t.contains("cam_arm_l")).or(available_topics.first()).cloned().unwrap_or_default();Ok(ResultData{root_path:paths.iter().map(|p|p.display().to_string()).collect::<Vec<_>>().join("; "),level,elapsed_ms:start.elapsed().as_millis(),workers:workers.max(1),available_topics,default_topic,groups})}
+ let available_topics:Vec<String>=topics.into_iter().collect();let default_topic = pick_default_topic(&available_topics);Ok(ResultData{root_path:paths.iter().map(|p|p.display().to_string()).collect::<Vec<_>>().join("; "),level,elapsed_ms:start.elapsed().as_millis(),workers:workers.max(1),available_topics,default_topic,groups})}
 #[cfg(test)] mod tests{#[test]fn fin_names(){assert!("FIN.mcap".ends_with(".mcap"));}}
