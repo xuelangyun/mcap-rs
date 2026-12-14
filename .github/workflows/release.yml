@@ -2,12 +2,12 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, for example v0.1.0"
+        description: "Manual release tag, for example v0.1.0"
         required: true
         type: string
 
@@ -15,7 +15,8 @@ permissions:
   contents: write
 
 env:
-  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  # Every main commit gets a unique prerelease tag; manual runs use the supplied tag.
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('v0.1.0-build.{0}.{1}', github.run_number, github.sha) || github.event.inputs.tag || github.ref_name }}
 
 jobs:
   validate:
@@ -170,6 +171,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: MCAP Time Rust ${{ env.RELEASE_TAG }}
           generate_release_notes: true
+          prerelease: ${{ contains(env.RELEASE_TAG, '-build.') }}
           fail_on_unmatched_files: true
           files: |
             packages/release-linux-x86_64/*.tar.gz
