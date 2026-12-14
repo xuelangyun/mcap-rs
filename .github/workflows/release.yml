@@ -76,7 +76,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          package_name="mcap-time-rs-$RELEASE_TAG-linux-x86_64"
+          package_name="mcap-time-linux-x64"
           stage="$RUNNER_TEMP/$package_name"
           mkdir -p "$stage/web" dist
           install -m 755 "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$stage/${{ matrix.binary }}"
@@ -89,7 +89,7 @@ jobs:
           exec ./mcap-time-rs "$@"
           EOF
           chmod +x "$stage/run.sh"
-          archive="mcap-time-rs-$RELEASE_TAG-linux-x86_64.tar.gz"
+          archive="mcap-time-linux-x64.tar.gz"
           archive_path="$GITHUB_WORKSPACE/dist/$archive"
           tar -C "$RUNNER_TEMP" -czf "$archive_path" "$package_name"
           tar -tzf "$archive_path" | grep -Fx "$package_name/mcap-time-rs"
@@ -101,7 +101,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $packageName = "mcap-time-rs-$env:RELEASE_TAG-windows-x86_64"
+          $packageName = "mcap-time-windows-x64"
           $stage = Join-Path $env:RUNNER_TEMP $packageName
           $webStage = Join-Path $stage "web"
           $dist = Join-Path $env:GITHUB_WORKSPACE "dist"
@@ -115,7 +115,7 @@ jobs:
           mcap-time-rs.exe %*
           '@
           Set-Content -Path (Join-Path $stage "run.bat") -Value $batchScript -Encoding ascii
-          $archive = "mcap-time-rs-$env:RELEASE_TAG-windows-x86_64.zip"
+          $archive = "mcap-time-windows-x64.zip"
           Compress-Archive -Path $stage -DestinationPath (Join-Path $dist $archive) -CompressionLevel Optimal -Force
           $verify = Join-Path $env:RUNNER_TEMP "verify-release-package"
           Expand-Archive -Path (Join-Path $dist $archive) -DestinationPath $verify -Force
