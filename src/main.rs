@@ -22,10 +22,14 @@ async fn config(State(s):State<StateData>,h:HeaderMap)->Json<Config>{Json(Config
 async fn scan(State(s):State<StateData>,Json(q):Json<ScanRequest>)->impl IntoResponse{
  let paths:Vec<PathBuf>=q.path.split([';','；','\n','\r']).map(|x|PathBuf::from(x.trim().trim_matches('"').trim_matches('\'').to_string())).filter(|p|!p.as_os_str().is_empty()).collect();
  if paths.is_empty(){return (StatusCode::BAD_REQUEST,Json(ApiError{error:"请填写有效目录".into()})).into_response()}
- let workers=q.workers.unwrap_or(s.workers).clamp(1,32);
+ let workers=effective_scan_workers(q.workers,s.workers);
  match tokio::task::spawn_blocking(move||scanner::scan_many(&paths,workers)).await{Ok(Ok(v))=>(StatusCode::OK,Json(v)).into_response(),Ok(Err(e))=>(StatusCode::BAD_REQUEST,Json(ApiError{error:e.to_string()})).into_response(),Err(e)=>(StatusCode::INTERNAL_SERVER_ERROR,Json(ApiError{error:e.to_string()})).into_response()}
 }
 async fn shutdown(State(s):State<StateData>,h:HeaderMap)->impl IntoResponse{if !loopback(&h)||!same_origin(&h){return (StatusCode::FORBIDDEN,Json(ApiError{error:"仅允许本机页面安全退出".into()})).into_response()}s.stop.notify_one();(StatusCode::OK,Json(serde_json::json!({"ok":true}))).into_response()}
+fn effective_scan_workers(requested: Option<usize>, default: usize) -> usize {
+    requested.unwrap_or(default.max(1)).clamp(1, 32)
+}
+
 fn loopback(h: &HeaderMap) -> bool {
     let host = h.get("host").and_then(|value| value.to_str().ok()).unwrap_or("");
     // Host headers may contain a port. Handle bracketed IPv6 separately so
@@ -51,6 +55,15 @@ mod tests {
             headers.insert("host", HeaderValue::from_static(host));
             assert!(loopback(&headers), "expected loopback host: {host}");
         }
+    }
+
+    #[test]
+    fn scan_worker_count_is_bounded_and_uses_config_default() {
+        assert_eq!(effective_scan_workers(None, 4), 4);
+        assert_eq!(effective_scan_workers(Some(0), 4), 1);
+        assert_eq!(effective_scan_workers(Some(8), 4), 8);
+        assert_eq!(effective_scan_workers(Some(128), 4), 32);
+        assert_eq!(effective_scan_workers(None, 128), 32);
     }
 
     #[test]
