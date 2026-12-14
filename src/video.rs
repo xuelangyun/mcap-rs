@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     convert::Infallible,
     fs::File,
-    io::{SeekFrom, Write},
+    io::SeekFrom,
     process::Stdio,
     path::Path,
     process::Command,
