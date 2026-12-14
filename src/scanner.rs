@@ -147,8 +147,69 @@ fn pick_default_topic(topics: &[String]) -> String {
         .cloned()
         .unwrap_or_default()
 }
-pub fn scan_many(paths:&[PathBuf],workers:usize)->anyhow::Result<ResultData>{let start=Instant::now();let(mut groups,mut topics,mut level)=(Vec::new(),BTreeSet::new(),"multi".to_string());for p in paths{let root=p.canonicalize()?;if !root.is_dir(){anyhow::bail!("不是目录: {}",root.display())}let(l,mut gs)=plan(&root)?;if paths.len()==1{level=l.clone()}for g in &mut gs{let old=std::mem::take(&mut g.items);g.items=if workers>1{let pool=rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;pool.install(||old.into_par_iter().map(scan_item).collect())}else{old.into_iter().map(scan_item).collect()};for i in &g.items{for t in &i.video_topics{topics.insert(t.topic.clone());}}}groups.extend(gs)}
- let available_topics:Vec<String>=topics.into_iter().collect();let default_topic = pick_default_topic(&available_topics);Ok(ResultData{root_path:paths.iter().map(|p|p.display().to_string()).collect::<Vec<_>>().join("; "),level,elapsed_ms:start.elapsed().as_millis(),workers:workers.max(1),available_topics,default_topic,groups})}
+pub fn scan_many(paths: &[PathBuf], workers: usize) -> anyhow::Result<ResultData> {
+    let start = Instant::now();
+    let effective_workers = workers.max(1);
+    let mut groups = Vec::new();
+    let mut level = "multi".to_string();
+
+    for path in paths {
+        let root = path.canonicalize()?;
+        if !root.is_dir() {
+            anyhow::bail!("不是目录: {}", root.display());
+        }
+        let (detected_level, mut planned_groups) = plan(&root)?;
+        if paths.len() == 1 {
+            level = detected_level;
+        }
+        groups.append(&mut planned_groups);
+    }
+
+    // 与 Go 一致：先将所有分组中的条目展平，再由一个固定大小的 worker pool 扫描。
+    // 避免每个 group 单独创建线程池，导致多个小 group 无法充分并行。
+    let mut tasks = Vec::<(usize, usize, Item)>::new();
+    for (group_index, group) in groups.iter_mut().enumerate() {
+        for (item_index, item) in std::mem::take(&mut group.items).into_iter().enumerate() {
+            tasks.push((group_index, item_index, item));
+        }
+    }
+
+    let scanned: Vec<(usize, usize, Item)> = if effective_workers > 1 && !tasks.is_empty() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(effective_workers)
+            .build()?;
+        pool.install(|| {
+            tasks.into_par_iter()
+                .map(|(g, i, item)| (g, i, scan_item(item)))
+                .collect()
+        })
+    } else {
+        tasks.into_iter()
+            .map(|(g, i, item)| (g, i, scan_item(item)))
+            .collect()
+    };
+
+    let mut topics = BTreeSet::new();
+    for (group_index, item_index, item) in scanned {
+        for topic in &item.video_topics {
+            topics.insert(topic.topic.clone());
+        }
+        groups[group_index].items.resize_with(item_index + 1, || item.clone());
+        groups[group_index].items[item_index] = item;
+    }
+
+    let available_topics: Vec<String> = topics.into_iter().collect();
+    let default_topic = pick_default_topic(&available_topics);
+    Ok(ResultData {
+        root_path: paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("; "),
+        level,
+        elapsed_ms: start.elapsed().as_millis(),
+        workers: effective_workers,
+        available_topics,
+        default_topic,
+        groups,
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
