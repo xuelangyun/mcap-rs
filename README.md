@@ -42,7 +42,7 @@ cargo run --release -- -root /data/mcap -workers 1
 
 ## Release 包运行
 
-Release 压缩包包含可执行文件、`web/` 静态页面、README 和启动脚本。解压后从包目录运行，启动脚本会自动切换到自身目录，确保 Web 页面资源能被正确加载。
+Release 提供两个简化命名的压缩包：`mcap-time-linux-x64.tar.gz` 和 `mcap-time-windows-x64.zip`。压缩包包含可执行文件、`web/` 静态页面、README 和启动脚本。解压后从包目录运行，启动脚本会自动切换到自身目录，确保 Web 页面资源能被正确加载。
 
 Linux：
 
