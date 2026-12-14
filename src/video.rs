@@ -1171,6 +1171,54 @@ mod tests {
     }
 
     #[test]
+    fn cdr_raw_rgb_image_is_encoded_to_jpeg() {
+        let mut msg = vec![0x00, 0x01, 0x00, 0x00];
+        msg.extend_from_slice(&1u32.to_le_bytes());
+        msg.extend_from_slice(&2u32.to_le_bytes());
+        msg.extend_from_slice(&9u32.to_le_bytes());
+        msg.extend_from_slice(b"cam_head");
+        msg.push(0);
+        while msg.len() % 4 != 0 { msg.push(0); }
+        msg.extend_from_slice(&6u32.to_le_bytes()); // height
+        msg.extend_from_slice(&8u32.to_le_bytes()); // width
+        msg.extend_from_slice(&5u32.to_le_bytes()); // rgb8 plus NUL
+        msg.extend_from_slice(b"rgb8");
+        msg.push(0);
+        while msg.len() % 4 != 0 { msg.push(0); }
+        msg.push(0); // is_bigendian
+        while msg.len() % 4 != 0 { msg.push(0); }
+        let pixels: Vec<u8> = (0..8 * 6 * 3).map(|i| (i % 251) as u8).collect();
+        msg.extend_from_slice(&(8u32 * 3).to_le_bytes()); // step
+        msg.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
+        msg.extend_from_slice(&pixels);
+        let frame = decode_ros_raw_image(&msg, true).unwrap().unwrap();
+        assert_eq!(frame.codec, "jpeg");
+        assert!(frame.data.starts_with(&[0xff, 0xd8, 0xff]));
+    }
+
+    #[test]
+    fn real_h265_sps_dimensions_and_mp4_muxing_when_ffmpeg_available() {
+        if !detect_ffmpeg() { return; }
+        let output = Command::new("ffmpeg")
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "color=c=black:s=160x120:r=15", "-frames:v", "1", "-c:v", "libx265",
+                "-threads", "1", "-x265-params", "pools=1:frame-threads=1", "-f", "hevc", "pipe:1"])
+            .output().unwrap();
+        if !output.status.success() { return; }
+        let sps = split_annex_b(&output.stdout).into_iter()
+            .find(|nal| nal.len() >= 2 && ((nal[0] >> 1) & 0x3f) == 33).unwrap();
+        let (width, height) = parse_h265_dimensions(sps).unwrap();
+        assert_eq!((width, height), (160, 120));
+        let mut muxer = MuxerBuilder::new(Vec::new())
+            .video(VideoCodec::H265, width, height, 15.0)
+            .build().unwrap();
+        muxer.write_video(0.0, &output.stdout, true).unwrap();
+        muxer.finish_in_place().unwrap();
+        let mp4 = muxer.into_writer();
+        assert!(mp4.windows(4).any(|part| part == b"ftyp"));
+    }
+
+    #[test]
     fn parses_single_and_suffix_byte_ranges() {
         assert_eq!(parse_byte_range(None, 100).unwrap(), (0, 99, false));
         assert_eq!(parse_byte_range(Some("bytes=10-19"), 100).unwrap(), (10, 19, true));
