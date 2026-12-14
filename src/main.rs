@@ -1,5 +1,6 @@
 mod scanner;
 mod mcap_reader;
+mod video;
 
 use axum::{
     extract::{Query, State},
@@ -108,8 +109,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/fs/open", post(open_directory))
         .route("/api/fs/delete", post(delete_directory))
         .route("/api/shutdown", post(shutdown))
-        .route("/api/video/probe", get(video_unavailable))
-        .route("/api/video/play", get(video_unavailable))
+        .route("/api/video/probe", get(video::probe))
+        .route("/api/video/play", get(video::play))
         .fallback_service(ServeDir::new("web").append_index_html_on_directories(true))
         .with_state(state);
 
@@ -269,12 +270,6 @@ fn delete_data_directory(target: &str, root: &str, level: &str) -> Result<(), St
         return Err("目标目录层级与扫描结果不匹配，拒绝删除".into());
     }
     std::fs::remove_dir_all(&target).map_err(|e| format!("删除目录失败: {e}"))
-}
-
-async fn video_unavailable() -> impl IntoResponse {
-    (StatusCode::NOT_IMPLEMENTED, Json(ApiError {
-        error: "Rust 版视频播放接口尚未移植；当前可使用 MCAP 时长统计、分组筛选和目录操作。".into(),
-    }))
 }
 
 async fn shutdown(State(state): State<StateData>, headers: HeaderMap) -> impl IntoResponse {
