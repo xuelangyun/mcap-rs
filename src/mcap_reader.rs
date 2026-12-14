@@ -19,7 +19,7 @@ pub struct TopicDuration {
     pub frame_count: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct TimeRange {
     min: u64,
     max: u64,
