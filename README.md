@@ -15,6 +15,7 @@ Go 版 [mcap-time](https://github.com/xuelangyun/mcap-time) 的 Rust 跨平台�
 - MCAP 文件大小随解析结果返回，避免扫描结束后再次查询文件元数据。
 - 与 Go 版对齐的 Web 页面布局：多路径标签、目录浏览、分组汇总、Topic 选择、状态/时长过滤、排序及结果操作。
 - 目录浏览、打开目录、安全删除及安全退出 API；删除操作校验扫描根路径、层级和符号链接。
+- 图像 Topic 播放：识别 JPEG / PNG / WebP、Protobuf、ROS1/ROS2 压缩图像及 ROS 原始 RGB/BGR/RGBA/BGRA/Mono 图像，并输出 MJPEG multipart 流。
 
 ## MCAP 读取说明
 
@@ -24,7 +25,7 @@ Rust 版本当前使用 Foxglove `mcap` crate 读取 Summary，并使用 mmap �
 
 ## 尚未完成的 Go 版功能
 
-- MCAP 视频解码与实际播放：MP4 封装/转码、HTTP Range、MJPEG 流式播放。
+- H.264/H.265 视频播放：MP4 封装、HTTP Range、可选 H.265→H.264 转码及视频缓存。当前已识别编码格式，但这些播放功能仍待实现。
 - MP4 LRU 缓存和转码任务去重。
 - Linux 独立终端启动与关闭行为的完整对齐。
 
