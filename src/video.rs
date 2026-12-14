@@ -15,13 +15,17 @@ use std::{
     io::{SeekFrom, Write},
     path::Path,
     process::Command,
-    time::Duration,
+    sync::{Arc, Mutex, OnceLock},
+    collections::VecDeque,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use muxide::api::{MuxerBuilder, VideoCodec};
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PLAYBACK_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PROTO_DEPTH: usize = 4;
+const MAX_VIDEO_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_VIDEO_CACHE_ENTRY: u64 = 256 * 1024 * 1024;
 
 #[derive(Deserialize)]
 pub struct VideoQuery {
@@ -167,12 +171,7 @@ pub async fn play(Query(query): Query<VideoQuery>, headers: HeaderMap) -> Respon
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<PlaybackOutput> {
         let probe = probe_file(&file_path, &topic)?;
         if probe.mode == "mp4" {
-            let (temp, codec) = build_video_mp4(&file_path, &topic)?;
-            let temp = if codec == "h265" && transcode.eq_ignore_ascii_case("h264") {
-                transcode_h265_to_h264(temp)?
-            } else {
-                temp
-            };
+            let temp = get_cached_video_mp4(&file_path, &topic, &transcode)?;
             Ok(PlaybackOutput::Mp4 { temp })
         } else {
             Ok(PlaybackOutput::Mjpeg(collect_frames(&file_path, &topic)?))
@@ -224,10 +223,10 @@ pub async fn play(Query(query): Query<VideoQuery>, headers: HeaderMap) -> Respon
 
 enum PlaybackOutput {
     Mjpeg(Vec<Frame>),
-    Mp4 { temp: tempfile::NamedTempFile },
+    Mp4 { temp: Arc<tempfile::NamedTempFile> },
 }
 
-async fn serve_mp4_range(temp: tempfile::NamedTempFile, range: Option<String>) -> Response {
+async fn serve_mp4_range(temp: Arc<tempfile::NamedTempFile>, range: Option<String>) -> Response {
     let mut file = match temp.reopen() {
         Ok(file) => tokio::fs::File::from_std(file),
         Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
@@ -672,6 +671,66 @@ struct VideoSample {
     timestamp: u64,
     data: Vec<u8>,
     keyframe: bool,
+}
+
+
+struct VideoCacheItem {
+    key: String,
+    file: Arc<tempfile::NamedTempFile>,
+    size: u64,
+}
+
+static VIDEO_CACHE: OnceLock<Mutex<VecDeque<VideoCacheItem>>> = OnceLock::new();
+
+fn get_cached_video_mp4(
+    path: &str,
+    topic: &str,
+    transcode: &str,
+) -> anyhow::Result<Arc<tempfile::NamedTempFile>> {
+    let key = video_cache_key(path, topic, transcode)?;
+    let cache = VIDEO_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    let mut cache = cache.lock().map_err(|_| anyhow::anyhow!("视频缓存锁已损坏"))?;
+    if let Some(index) = cache.iter().position(|entry| entry.key == key) {
+        let item = cache.remove(index).expect("cache index was checked");
+        let file = item.file.clone();
+        cache.push_back(item);
+        return Ok(file);
+    }
+
+    // Keep the cache lock through the build to deduplicate simultaneous range requests.
+    let (temp, codec) = build_video_mp4(path, topic)?;
+    let temp = if codec == "h265" && transcode.eq_ignore_ascii_case("h264") {
+        transcode_h265_to_h264(temp)?
+    } else {
+        temp
+    };
+    let size = temp.as_file().metadata()?.len();
+    let file = Arc::new(temp);
+    if size <= MAX_VIDEO_CACHE_ENTRY {
+        while cache.len() >= 4
+            || cache.iter().map(|entry| entry.size).sum::<u64>().saturating_add(size) > MAX_VIDEO_CACHE_BYTES
+        {
+            if cache.pop_front().is_none() { break; }
+        }
+        cache.push_back(VideoCacheItem { key, file: file.clone(), size });
+    }
+    Ok(file)
+}
+
+fn video_cache_key(path: &str, topic: &str, transcode: &str) -> anyhow::Result<String> {
+    let metadata = std::fs::metadata(path)?;
+    let modified = metadata.modified().unwrap_or(UNIX_EPOCH)
+        .duration_since(UNIX_EPOCH).unwrap_or_default();
+    Ok(format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        path,
+        metadata.len(),
+        modified.as_secs(),
+        modified.subsec_nanos(),
+        topic,
+        transcode,
+        env!("CARGO_PKG_VERSION")
+    ))
 }
 
 fn collect_video_samples(path: &str, topic: &str) -> anyhow::Result<(&'static str, Vec<VideoSample>)> {
