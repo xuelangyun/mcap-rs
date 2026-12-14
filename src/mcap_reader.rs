@@ -45,6 +45,124 @@ impl TimeRange {
     }
 }
 
+const MAX_INDEX_BATCH_GAP: u64 = 256 * 1024;
+const MAX_INDEX_BATCH_SIZE: u64 = 8 * 1024 * 1024;
+const MAX_MESSAGE_INDEX_SIZE: u64 = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IndexTask {
+    offset: u64,
+    channel_id: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IndexBatch {
+    start: u64,
+    end: u64,
+    first_task: usize,
+    end_task: usize,
+}
+
+fn plan_index_batches(tasks: &[IndexTask], bytes: &[u8]) -> anyhow::Result<Vec<IndexBatch>> {
+    let mut batches = Vec::new();
+    let mut i = 0;
+
+    while i < tasks.len() {
+        let start = tasks[i].offset;
+        let mut j = i + 1;
+
+        while j < tasks.len() {
+            let previous = tasks[j - 1].offset;
+            let current = tasks[j].offset;
+            if current <= previous || current - previous > MAX_INDEX_BATCH_GAP
+                || current - start > MAX_INDEX_BATCH_SIZE
+            {
+                break;
+            }
+            j += 1;
+        }
+
+        let last_offset = tasks[j - 1].offset;
+        let last = usize::try_from(last_offset).context("MessageIndex 偏移超出平台范围")?;
+        let header_end = last.checked_add(9).ok_or_else(|| anyhow!("MessageIndex 偏移溢出"))?;
+        let header = bytes.get(last..header_end)
+            .ok_or_else(|| anyhow!("MessageIndex 记录头越界: {last_offset}"))?;
+        if header[0] != 0x07 {
+            return Err(anyhow!("偏移 {last_offset} 处不是 MessageIndex 记录"));
+        }
+        let record_len = u64::from_le_bytes(header[1..9].try_into().unwrap());
+        if record_len < 6 || record_len > MAX_MESSAGE_INDEX_SIZE {
+            return Err(anyhow!("MessageIndex 长度异常: {record_len}"));
+        }
+        let end = last_offset
+            .checked_add(9)
+            .and_then(|v| v.checked_add(record_len))
+            .ok_or_else(|| anyhow!("MessageIndex 结束偏移溢出"))?;
+
+        // If the last record makes the span exceed 8 MiB, keep this task
+        // separate; the next iteration will plan the remaining records.
+        if end - start > MAX_INDEX_BATCH_SIZE && j - i > 1 {
+            j = i + 1;
+        }
+        let actual_last = tasks[j - 1].offset;
+        let actual = usize::try_from(actual_last).context("MessageIndex 偏移超出平台范围")?;
+        let actual_header_end = actual.checked_add(9).ok_or_else(|| anyhow!("MessageIndex 偏移溢出"))?;
+        let actual_header = bytes.get(actual..actual_header_end)
+            .ok_or_else(|| anyhow!("MessageIndex 记录头越界: {actual_last}"))?;
+        let actual_len = u64::from_le_bytes(actual_header[1..9].try_into().unwrap());
+        if actual_header[0] != 0x07 || actual_len < 6 || actual_len > MAX_MESSAGE_INDEX_SIZE {
+            return Err(anyhow!("MessageIndex 记录头无效: {actual_last}"));
+        }
+        let batch_end = actual_last + 9 + actual_len;
+        if batch_end - start > MAX_INDEX_BATCH_SIZE && j - i > 1 {
+            return Err(anyhow!("MessageIndex 批次超过 8 MiB"));
+        }
+
+        batches.push(IndexBatch {
+            start,
+            end: batch_end,
+            first_task: i,
+            end_task: j,
+        });
+        i = j;
+    }
+
+    Ok(batches)
+}
+
+fn parse_index_record(
+    bytes: &[u8],
+    expected_channel_id: u16,
+    range: &mut TimeRange,
+) -> anyhow::Result<()> {
+    if bytes.len() < 9 || bytes[0] != 0x07 {
+        return Err(anyhow!("MessageIndex 记录头异常"));
+    }
+    let record_len = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
+    if record_len < 6 || record_len > MAX_MESSAGE_INDEX_SIZE
+        || record_len > (bytes.len() - 9) as u64
+    {
+        return Err(anyhow!("MessageIndex 记录长度异常: {record_len}"));
+    }
+    let body = &bytes[9..9 + record_len as usize];
+    let channel_id = u16::from_le_bytes(body[0..2].try_into().unwrap());
+    if channel_id != expected_channel_id {
+        return Err(anyhow!(
+            "MessageIndex channel 不匹配: expected={}, actual={}",
+            expected_channel_id,
+            channel_id
+        ));
+    }
+    let entries_len = u32::from_le_bytes(body[2..6].try_into().unwrap()) as usize;
+    if entries_len % 16 != 0 || entries_len > body.len() - 6 {
+        return Err(anyhow!("MessageIndex 数组长度异常: {entries_len}"));
+    }
+    for entry in body[6..6 + entries_len].chunks_exact(16) {
+        range.add(u64::from_le_bytes(entry[0..8].try_into().unwrap()));
+    }
+    Ok(())
+}
+
 struct VideoChannel {
     topic: String,
     schema_name: String,
@@ -156,35 +274,26 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
     }
 
     tasks.sort_unstable_by_key(|task| task.0);
-    tasks.dedup();
+    tasks.dedup_by_key(|task| task.0);
+    let index_tasks: Vec<IndexTask> = tasks
+        .into_iter()
+        .map(|(offset, channel_id)| IndexTask { offset, channel_id })
+        .collect();
+    let batches = plan_index_batches(&index_tasks, &mmap)?;
 
     let mut ranges = HashMap::<u16, TimeRange>::new();
-    for (offset, expected_channel_id) in tasks {
-        let offset = usize::try_from(offset).context("MessageIndex 偏移超出平台范围")?;
-        if offset >= mmap.len() {
-            return Err(anyhow!("MessageIndex 偏移越界: {offset}"));
-        }
+    for batch in batches {
+        let start = usize::try_from(batch.start).context("批次起始偏移超出平台范围")?;
+        let end = usize::try_from(batch.end).context("批次结束偏移超出平台范围")?;
+        let bytes = mmap.get(start..end)
+            .ok_or_else(|| anyhow!("MessageIndex 批次越界: {}..{}", batch.start, batch.end))?;
 
-        let mut reader = mcap::read::LinearReader::sans_magic(&mmap[offset..]);
-        let record = reader
-            .next()
-            .ok_or_else(|| anyhow!("MessageIndex 记录为空，偏移: {offset}"))??;
-        let index = match record {
-            mcap::records::Record::MessageIndex(index) => index,
-            _ => return Err(anyhow!("偏移 {offset} 处不是 MessageIndex 记录")),
-        };
-
-        if index.channel_id != expected_channel_id {
-            return Err(anyhow!(
-                "MessageIndex channel 不匹配: expected={}, actual={}",
-                expected_channel_id,
-                index.channel_id
-            ));
-        }
-
-        let range = ranges.entry(expected_channel_id).or_default();
-        for entry in index.records {
-            range.add(entry.log_time);
+        for task in &index_tasks[batch.first_task..batch.end_task] {
+            let relative = usize::try_from(task.offset - batch.start)
+                .context("MessageIndex 相对偏移超出平台范围")?;
+            let range = ranges.entry(task.channel_id).or_default();
+            parse_index_record(&bytes[relative..], task.channel_id, range)
+                .with_context(|| format!("解析 MessageIndex 失败，offset={}", task.offset))?;
         }
     }
 
@@ -238,4 +347,78 @@ fn is_video_channel(topic: &str, schema_name: &str) -> bool {
     schema.contains("compressedvideo")
         || schema.contains("compressedimage")
         || schema.contains("sensor_msgs/msg/image")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index_record(channel_id: u16, timestamps: &[u64]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&channel_id.to_le_bytes());
+        body.extend_from_slice(&((timestamps.len() * 16) as u32).to_le_bytes());
+        for (i, timestamp) in timestamps.iter().enumerate() {
+            body.extend_from_slice(&timestamp.to_le_bytes());
+            body.extend_from_slice(&((i as u64) * 100).to_le_bytes());
+        }
+        let mut record = vec![0x07];
+        record.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        record.extend_from_slice(&body);
+        record
+    }
+
+    #[test]
+    fn index_batches_merge_nearby_offsets() {
+        let first = index_record(1, &[100, 200]);
+        let second = index_record(1, &[300, 500]);
+        let mut bytes = first.clone();
+        let second_offset = bytes.len() as u64 + 32;
+        bytes.resize(second_offset as usize, 0);
+        bytes.extend_from_slice(&second);
+
+        let tasks = [
+            IndexTask { offset: 0, channel_id: 1 },
+            IndexTask { offset: second_offset, channel_id: 1 },
+        ];
+        let batches = plan_index_batches(&tasks, &bytes).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].first_task, 0);
+        assert_eq!(batches[0].end_task, 2);
+    }
+
+    #[test]
+    fn index_batches_split_when_gap_is_too_large() {
+        let first = index_record(1, &[100]);
+        let second_offset = MAX_INDEX_BATCH_GAP + first.len() as u64 + 1;
+        let mut bytes = first;
+        bytes.resize(second_offset as usize, 0);
+        bytes.extend_from_slice(&index_record(1, &[200]));
+
+        let tasks = [
+            IndexTask { offset: 0, channel_id: 1 },
+            IndexTask { offset: second_offset, channel_id: 1 },
+        ];
+        let batches = plan_index_batches(&tasks, &bytes).unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].end_task, 1);
+        assert_eq!(batches[1].first_task, 1);
+    }
+
+    #[test]
+    fn parse_index_collects_exact_min_max_and_count() {
+        let record = index_record(7, &[900, 100, 500]);
+        let mut range = TimeRange::default();
+        parse_index_record(&record, 7, &mut range).unwrap();
+        assert_eq!(range.min, 100);
+        assert_eq!(range.max, 900);
+        assert_eq!(range.count, 3);
+    }
+
+    #[test]
+    fn video_topic_detection_matches_go_rules() {
+        assert!(is_video_channel("/cam_arm_l/color/video", ""));
+        assert!(is_video_channel("/camera/image", "sensor_msgs/msg/Image"));
+        assert!(is_video_channel("/compressed", "CompressedImage"));
+        assert!(!is_video_channel("/cam_arm_l/meta", "std_msgs/String"));
+    }
 }
