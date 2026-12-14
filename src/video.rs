@@ -51,7 +51,6 @@ struct ApiError {
 }
 
 struct Frame {
-    timestamp: u64,
     mime: &'static str,
     codec: &'static str,
     data: Vec<u8>,
@@ -109,6 +108,111 @@ fn probe_file(path: &str, topic: &str) -> anyhow::Result<ProbeResponse> {
         }
     }
     anyhow::bail!("Topic {topic} 中未找到可识别的图像或视频消息")
+}
+
+pub async fn probe(Query(query): Query<VideoQuery>) -> Response {
+    let result = tokio::task::spawn_blocking(move || probe_file(&query.file, &query.topic)).await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(ApiError { error: error.to_string() }),
+        ).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: error.to_string() }),
+        ).into_response(),
+    }
+}
+
+pub async fn play(Query(query): Query<VideoQuery>, headers: HeaderMap) -> Response {
+    let file_path = query.file.clone();
+    let topic = query.topic.clone();
+    let transcode = query.transcode.clone().unwrap_or_default();
+    let range = headers.get(header::RANGE).and_then(|value| value.to_str().ok()).map(str::to_owned);
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<PlaybackOutput> {
+        let probe = probe_file(&file_path, &topic)?;
+        if probe.mode == "mp4" {
+            let temp = get_cached_video_mp4(&file_path, &topic, &transcode)?;
+            Ok(PlaybackOutput::Mp4 { temp })
+        } else {
+            Ok(PlaybackOutput::Mjpeg(collect_mjpeg_spool(&file_path, &topic)?))
+        }
+    }).await;
+
+    let output = match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(ApiError { error: error.to_string() })).into_response();
+        }
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response();
+        }
+    };
+
+    match output {
+        PlaybackOutput::Mjpeg(temp) => serve_mjpeg_spool(temp).await,
+        PlaybackOutput::Mp4 { temp } => serve_mp4_range(temp, range).await,
+    }
+}
+
+enum PlaybackOutput {
+    Mjpeg(tempfile::NamedTempFile),
+    Mp4 { temp: Arc<tempfile::NamedTempFile> },
+}
+
+async fn serve_mp4_range(temp: Arc<tempfile::NamedTempFile>, range: Option<String>) -> Response {
+    let mut file = match temp.reopen() {
+        Ok(file) => tokio::fs::File::from_std(file),
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    };
+    let len = match file.metadata().await {
+        Ok(metadata) => metadata.len(),
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    };
+    if len == 0 {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(ApiError { error: "生成的 MP4 文件为空".into() })).into_response();
+    }
+    let (start, end, partial) = match parse_byte_range(range.as_deref(), len) {
+        Ok(value) => value,
+        Err(()) => {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{len}"))
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    };
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    if let Err(error) = file.seek(SeekFrom::Start(start)).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response();
+    }
+    let remaining = end - start + 1;
+    let body_stream = stream::try_unfold((temp, file, remaining), |(temp, mut file, remaining)| async move {
+        if remaining == 0 {
+            return Ok::<_, std::io::Error>(None);
+        }
+        let chunk_size = remaining.min(64 * 1024) as usize;
+        let mut buffer = vec![0; chunk_size];
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        buffer.truncate(read);
+        Ok(Some((buffer, (temp, file, remaining - read as u64))))
+    });
+    let status = if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, remaining.to_string())
+        .header(header::CACHE_CONTROL, "no-store");
+    if partial {
+        builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"));
+    }
+    builder.body(Body::from_stream(body_stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn collect_mjpeg_spool(path: &str, topic: &str) -> anyhow::Result<tempfile::NamedTempFile> {
@@ -191,12 +295,12 @@ async fn serve_mjpeg_spool(temp: tempfile::NamedTempFile) -> Response {
             }
         }
         let part_header = format!(
-            "--mcapframe\\r\\nContent-Type: {mime}\\r\\nContent-Length: {len}\\r\\n\\r\\n"
+            "--mcapframe\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\n\r\n"
         );
         let mut bytes = Vec::with_capacity(part_header.len() + data.len() + 2);
         bytes.extend_from_slice(part_header.as_bytes());
         bytes.extend_from_slice(&data);
-        bytes.extend_from_slice(b"\\r\\n");
+        bytes.extend_from_slice(b"\r\n");
         Ok(Some((bytes, (temp, file, Some(timestamp)))))
     });
     Response::builder()
@@ -284,7 +388,7 @@ fn image_frame(data: &[u8]) -> Option<Frame> {
     } else {
         return None;
     };
-    Some(Frame { timestamp: 0, mime, codec, data: data.to_vec() })
+    Some(Frame { mime, codec, data: data.to_vec() })
 }
 
 fn decode_protobuf(data: &[u8], schema: &str, depth: usize) -> anyhow::Result<Option<Media>> {
@@ -456,7 +560,7 @@ fn decode_ros_raw_image(data: &[u8], cdr: bool) -> anyhow::Result<Option<Frame>>
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85)
         .write_image(&rgb, width as u32, height as u32, image::ExtendedColorType::Rgb8)?;
-    Ok(Some(Frame { timestamp: 0, mime: "image/jpeg", codec: "jpeg", data: jpeg }))
+    Ok(Some(Frame { mime: "image/jpeg", codec: "jpeg", data: jpeg }))
 }
 
 fn parse_codec_hint(raw: &str) -> Option<&'static str> {
