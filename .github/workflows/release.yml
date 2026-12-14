@@ -107,11 +107,12 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" $stage
           Copy-Item "web/*" $webStage -Recurse -Force
           Copy-Item "README.md" $stage
-          @'
+          $batchScript = @'
           @echo off
           cd /d "%~dp0"
           mcap-time-rs.exe %*
-          '@ | Set-Content -Path (Join-Path $stage "run.bat") -Encoding ascii
+          '@
+          Set-Content -Path (Join-Path $stage "run.bat") -Value $batchScript -Encoding ascii
           $archive = "mcap-time-rs-$env:RELEASE_TAG-windows-x86_64.zip"
           Compress-Archive -Path $stage -DestinationPath (Join-Path $dist $archive) -CompressionLevel Optimal -Force
           $verify = Join-Path $env:RUNNER_TEMP "verify-release-package"
