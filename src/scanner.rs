@@ -237,9 +237,13 @@ pub fn scan_many(paths: &[PathBuf], workers: usize) -> anyhow::Result<ResultData
         tasks.append(&mut group.items);
     }
 
-    let scanned: Vec<Item> = if effective_workers > 1 && !tasks.is_empty() {
+    // Never create more worker threads than there are independent task folders.
+    // This also prevents an accidental very large -workers value from exhausting
+    // process resources on a small scan.
+    let pool_workers = effective_workers.min(tasks.len());
+    let scanned: Vec<Item> = if pool_workers > 1 {
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(effective_workers)
+            .num_threads(pool_workers)
             .build()?;
         pool.install(|| tasks.into_par_iter().map(scan_item).collect())
     } else {
