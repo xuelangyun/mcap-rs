@@ -51,7 +51,7 @@ struct Frame {
 
 enum Media {
     Image(Frame),
-    Video { codec: &'static str },
+    Video { codec: &'static str, data: Vec<u8> },
 }
 
 fn open_messages(path: &str) -> anyhow::Result<(File, memmap2::Mmap)> {
@@ -89,7 +89,7 @@ fn probe_file(path: &str, topic: &str) -> anyhow::Result<ProbeResponse> {
         if let Some(media) = decode_media(&message.data, schema, &message.channel.message_encoding)? {
             let (mode, codec) = match media {
                 Media::Image(frame) => ("mjpeg", frame.codec),
-                Media::Video { codec } => ("mp4", codec),
+                Media::Video { codec, .. } => ("mp4", codec),
             };
             return Ok(ProbeResponse {
                 mode: mode.into(),
@@ -124,7 +124,7 @@ fn collect_frames(path: &str, topic: &str) -> anyhow::Result<Vec<Frame>> {
                 }
                 frames.push(frame_with_time(frame, message.log_time));
             }
-            Some(Media::Video { codec }) => {
+            Some(Media::Video { codec, .. }) => {
                 anyhow::bail!("{codec} 视频已识别，但 MP4 封装模块尚未移植；当前播放接口支持图像/MJPEG Topic");
             }
             None => {}
@@ -225,7 +225,7 @@ fn decode_media(data: &[u8], schema: &str, encoding: &str) -> anyhow::Result<Opt
     }
     if has_annex_b(data) {
         if let Some(codec) = infer_h26x(data) {
-            return Ok(Some(Media::Video { codec }));
+            return Ok(Some(Media::Video { codec, data: payload.to_vec() }));
         }
     }
     Ok(None)
@@ -296,7 +296,7 @@ fn decode_protobuf(data: &[u8], schema: &str, depth: usize) -> anyhow::Result<Op
                     }
                 }
                 if let Some(codec) = classify_video_payload(payload, &format_hint, schema) {
-                    return Ok(Some(Media::Video { codec }));
+                    return Ok(Some(Media::Video { codec, data: data.to_vec() }));
                 }
                 payloads.push(payload);
             }
