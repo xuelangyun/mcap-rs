@@ -1097,6 +1097,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn protobuf_compressed_video_keeps_h264_access_unit() {
+        let sample = [
+            0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x41, 0xfa, 0x10,
+            0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+        ];
+        let mut message = vec![0x12, 0x04, b'h', b'2', b'6', b'4'];
+        message.extend_from_slice(&[0x1a, sample.len() as u8]);
+        message.extend_from_slice(&sample);
+        let media = decode_media(&message, "foxglove.CompressedVideo", "protobuf").unwrap();
+        match media {
+            Some(Media::Video { codec, data }) => {
+                assert_eq!(codec, "h264");
+                assert_eq!(data, sample);
+            }
+            _ => panic!("expected H.264 video media"),
+        }
+    }
+
+    #[test]
+    fn cdr_compressed_video_keeps_h265_access_unit() {
+        let sample = [
+            0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01,
+            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01,
+            0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x73,
+            0, 0, 0, 1, 0x26, 0x01, 0xaf, 0x09,
+        ];
+        let mut msg = vec![0x00, 0x01, 0x00, 0x00];
+        msg.extend_from_slice(&10u32.to_le_bytes());
+        msg.extend_from_slice(&20u32.to_le_bytes());
+        msg.extend_from_slice(&7u32.to_le_bytes());
+        msg.extend_from_slice(b"stereo_l");
+        msg.push(0);
+        while msg.len() % 4 != 0 { msg.push(0); }
+        msg.extend_from_slice(&(sample.len() as u32).to_le_bytes());
+        msg.extend_from_slice(&sample);
+        while msg.len() % 4 != 0 { msg.push(0); }
+        msg.extend_from_slice(&5u32.to_le_bytes());
+        msg.extend_from_slice(b"h265");
+        msg.push(0);
+        while msg.len() % 4 != 0 { msg.push(0); }
+        let media = decode_media(&msg, "foxglove_msgs/msg/CompressedVideo", "cdr").unwrap();
+        match media {
+            Some(Media::Video { codec, data }) => {
+                assert_eq!(codec, "h265");
+                assert_eq!(data, sample);
+            }
+            _ => panic!("expected H.265 video media"),
+        }
+    }
+
+    #[test]
+    fn real_h264_sps_dimensions_and_mp4_muxing_when_ffmpeg_available() {
+        if !detect_ffmpeg() { return; }
+        let output = Command::new("ffmpeg")
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "color=c=black:s=160x120:r=15", "-frames:v", "1", "-c:v", "libx264",
+                "-threads", "1", "-preset", "ultrafast", "-tune", "zerolatency", "-f", "h264", "pipe:1"])
+            .output().unwrap();
+        if !output.status.success() { return; }
+        let sps = split_annex_b(&output.stdout).into_iter()
+            .find(|nal| !nal.is_empty() && nal[0] & 0x1f == 7).unwrap();
+        let (width, height) = parse_h264_dimensions(sps).unwrap();
+        assert_eq!((width, height), (160, 120));
+        let mut muxer = MuxerBuilder::new(Vec::new())
+            .video(VideoCodec::H264, width, height, 15.0)
+            .build().unwrap();
+        muxer.write_video(0.0, &output.stdout, true).unwrap();
+        muxer.finish_in_place().unwrap();
+        let mp4 = muxer.into_writer();
+        assert!(mp4.windows(4).any(|part| part == b"ftyp"));
+    }
+
+    #[test]
     fn parses_single_and_suffix_byte_ranges() {
         assert_eq!(parse_byte_range(None, 100).unwrap(), (0, 99, false));
         assert_eq!(parse_byte_range(Some("bytes=10-19"), 100).unwrap(), (10, 19, true));
