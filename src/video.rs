@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     convert::Infallible,
     fs::File,
-    io::SeekFrom,
+    io::{Read, SeekFrom},
     process::Stdio,
     path::Path,
     process::Command,
@@ -891,12 +891,19 @@ fn transcode_h265_to_h264(input: tempfile::NamedTempFile) -> anyhow::Result<temp
         .stderr(Stdio::piped())
         .spawn()?;
     let mut stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("FFmpeg stdout 不可用"))?;
+    let mut stderr = child.stderr.take().ok_or_else(|| anyhow::anyhow!("FFmpeg stderr 不可用"))?;
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
     let mut output = tempfile::Builder::new().suffix(".mp4").tempfile()?;
     let copied = std::io::copy(&mut stdout, output.as_file_mut())?;
     drop(stdout);
-    let result = child.wait_with_output()?;
-    if !result.status.success() {
-        let detail = String::from_utf8_lossy(&result.stderr);
+    let status = child.wait()?;
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr);
         anyhow::bail!("FFmpeg H.265→H.264 转码失败: {}", detail.trim());
     }
     if copied == 0 {
