@@ -1127,7 +1127,7 @@ mod tests {
         let mut msg = vec![0x00, 0x01, 0x00, 0x00];
         msg.extend_from_slice(&10u32.to_le_bytes());
         msg.extend_from_slice(&20u32.to_le_bytes());
-        msg.extend_from_slice(&7u32.to_le_bytes());
+        msg.extend_from_slice(&9u32.to_le_bytes());
         msg.extend_from_slice(b"stereo_l");
         msg.push(0);
         while msg.len() % 4 != 0 { msg.push(0); }
