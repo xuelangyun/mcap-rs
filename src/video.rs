@@ -1173,13 +1173,16 @@ mod tests {
             .find(|nal| !nal.is_empty() && nal[0] & 0x1f == 7).unwrap();
         let (width, height) = parse_h264_dimensions(sps).unwrap();
         assert_eq!((width, height), (160, 120));
-        let mut muxer = MuxerBuilder::new(Vec::new())
+        let temp = tempfile::Builder::new().suffix(".mp4").tempfile().unwrap();
+        let mut muxer = MuxerBuilder::new(temp)
             .video(VideoCodec::H264, width, height, 15.0)
-            .build().unwrap();
+            .with_fast_start(false)
+            .build_streaming().unwrap();
         muxer.write_video(0.0, &output.stdout, true).unwrap();
         muxer.finish_in_place().unwrap();
         let mp4 = muxer.into_writer();
-        assert!(mp4.windows(4).any(|part| part == b"ftyp"));
+        let bytes = std::fs::read(mp4.path()).unwrap();
+        assert!(bytes.windows(4).any(|part| part == b"ftyp"));
     }
 
     #[test]
@@ -1221,13 +1224,16 @@ mod tests {
             .find(|nal| nal.len() >= 2 && ((nal[0] >> 1) & 0x3f) == 33).unwrap();
         let (width, height) = parse_h265_dimensions(sps).unwrap();
         assert_eq!((width, height), (160, 120));
-        let mut muxer = MuxerBuilder::new(Vec::new())
+        let temp = tempfile::Builder::new().suffix(".mp4").tempfile().unwrap();
+        let mut muxer = MuxerBuilder::new(temp)
             .video(VideoCodec::H265, width, height, 15.0)
-            .build().unwrap();
+            .with_fast_start(false)
+            .build_streaming().unwrap();
         muxer.write_video(0.0, &output.stdout, true).unwrap();
         muxer.finish_in_place().unwrap();
         let mp4 = muxer.into_writer();
-        assert!(mp4.windows(4).any(|part| part == b"ftyp"));
+        let bytes = std::fs::read(mp4.path()).unwrap();
+        assert!(bytes.windows(4).any(|part| part == b"ftyp"));
     }
 
     #[test]
