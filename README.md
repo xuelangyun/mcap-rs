@@ -4,7 +4,7 @@ Go 版 [mcap-time](https://github.com/xuelangyun/mcap-time) 的 Rust 跨平台�
 
 ## 已实现
 
-- Linux / Windows x86_64 构建与本地 Web 服务。
+- Linux / Windows x86_64 构建与本地 Web 服务；Linux 图形桌面双击启动时自动尝试打开独立终端，终端内启动不会重复拉起终端。
 - 自动识别 root / batch / item 目录层级，支持多个扫描根目录。
 - 每个任务目录只识别一个 `*.FIN.mcap`，规划阶段记录文件路径，扫描阶段不再重复遍历目录。
 - 单文件直接解析并生成统计结果；不执行多 FIN 聚合和重复 Topic 合并。
@@ -14,7 +14,7 @@ Go 版 [mcap-time](https://github.com/xuelangyun/mcap-time) 的 Rust 跨平台�
 - 默认单 worker 顺序扫描；启用多 worker 时使用统一线程池处理所有分组，并按原始目录顺序还原结果。
 - MCAP 文件大小随解析结果返回，避免扫描结束后再次查询文件元数据。
 - 与 Go 版对齐的 Web 页面布局：多路径标签、目录浏览、分组汇总、Topic 选择、状态/时长过滤、排序及结果操作。
-- 目录浏览、打开目录、安全删除及安全退出 API；删除操作校验扫描根路径、层级和符号链接。
+- 目录浏览、打开目录、安全删除及安全退出 API；删除操作校验扫描根路径、层级和符号链接。支持 Ctrl+C、SIGTERM 及 Linux SIGHUP 优雅关闭。
 - 图像 Topic 播放：识别 JPEG / PNG / WebP、Protobuf、ROS1/ROS2 压缩图像及 ROS 原始 RGB/BGR/RGBA/BGRA/Mono 图像，并输出 MJPEG multipart 流。
 - H.264/H.265 视频 Topic：解析 Annex-B / 4 字节长度前缀 NALU，提取 SPS/PPS/VPS 与分辨率；两遍扫描 MCAP，第一遍仅保留编码参数和有界帧间隔样本，第二遍逐帧写入纯 Rust `muxide` 流式 MP4，不缓存完整视频样本；采用 `mdat` 在前、`moov` 在尾的布局，由 HTTP Range 支持浏览器读取索引和视频数据。
 - MP4 支持 HTTP Range（206 / Content-Range）；临时文件 LRU 最多缓存 4 项、单项不超过 256 MiB、总计 512 MiB；相同视频请求共享一次构建，不同视频可并行封装，避免浏览器分段请求重复解析 MCAP 和封装。
@@ -30,7 +30,6 @@ Rust 版本当前使用 Foxglove `mcap` crate 读取 Summary，并使用 mmap �
 
 - 完整 B 帧 PTS/DTS 对齐（当前以 MCAP LogTime 构造单调时间轴，异常/重复时间戳按中位帧间隔修正）。
 - 音频轨道封装、音视频同步及多音轨支持。
-- Linux 独立终端启动与关闭行为的完整对齐。
 
 当前版本不应视为 Go 版全部功能的完整替代品。
 
