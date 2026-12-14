@@ -132,9 +132,11 @@ async fn main() -> anyhow::Result<()> {
     println!("MCAP Time Rust 已启动: {url}");
     let _ = webbrowser::open(&url);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-        let _ = shutdown_rx.await;
-    });
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        }),
+    );
     tokio::pin!(server);
     tokio::select! {
         result = &mut server => result?,
