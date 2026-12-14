@@ -12,10 +12,12 @@ use serde::{Deserialize, Serialize};
 use std::{
     convert::Infallible,
     fs::File,
+    io::{Read, Seek, SeekFrom},
     path::Path,
     process::Command,
     time::Duration,
 };
+use muxide::api::{MuxerBuilder, VideoCodec};
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PLAYBACK_BYTES: usize = 128 * 1024 * 1024;
@@ -25,6 +27,7 @@ const MAX_PROTO_DEPTH: usize = 4;
 pub struct VideoQuery {
     file: String,
     topic: String,
+    transcode: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -157,10 +160,24 @@ pub async fn probe(Query(query): Query<VideoQuery>) -> Response {
 }
 
 pub async fn play(Query(query): Query<VideoQuery>) -> Response {
-    let result = tokio::task::spawn_blocking(move || collect_frames(&query.file, &query.topic)).await;
+    let file_path = query.file.clone();
+    let topic = query.topic.clone();
+    let transcode = query.transcode.clone().unwrap_or_default();
+    let result = tokio::task::spawn_blocking(move || {
+        let probe = probe_file(&file_path, &topic)?;
+        if probe.mode == "mp4" {
+            let (temp, codec) = build_video_mp4(&file_path, &topic)?;
+            if codec == "h265" && transcode.eq_ignore_ascii_case("h264") {
+                anyhow::bail!("H.265→H.264 转码尚未接入；当前已支持 H.264/H.265 原始 MP4 封装");
+            }
+            Ok(PlaybackOutput::Mp4 { temp })
+        } else {
+            Ok(PlaybackOutput::Mjpeg(collect_frames(&file_path, &topic)?))
+        }
+    }).await;
 
-        let frames = match result {
-        Ok(Ok(frames)) => frames,
+    let output = match result {
+        Ok(Ok(value)) => value,
         Ok(Err(error)) => {
             return (StatusCode::UNPROCESSABLE_ENTITY, Json(ApiError { error: error.to_string() })).into_response();
         }
@@ -169,32 +186,113 @@ pub async fn play(Query(query): Query<VideoQuery>) -> Response {
         }
     };
 
-    let parts = stream::unfold((frames.into_iter(), None::<u64>), |(mut iter, previous)| async move {
-        let frame = iter.next()?;
-        if let Some(last) = previous {
-            if frame.timestamp > last {
-                let delay = (frame.timestamp - last).min(2_000_000_000);
-                tokio::time::sleep(Duration::from_nanos(delay)).await;
-            }
+    match output {
+        PlaybackOutput::Mjpeg(frames) => {
+            let parts = stream::unfold((frames.into_iter(), None::<u64>), |(mut iter, previous)| async move {
+                let frame = iter.next()?;
+                if let Some(last) = previous {
+                    if frame.timestamp > last {
+                        let delay = (frame.timestamp - last).min(2_000_000_000);
+                        tokio::time::sleep(Duration::from_nanos(delay)).await;
+                    }
+                }
+                let header = format!(
+                    "--mcapframe\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
+                    frame.mime,
+                    frame.data.len()
+                );
+                let mut bytes = Vec::with_capacity(header.len() + frame.data.len() + 2);
+                bytes.extend_from_slice(header.as_bytes());
+                bytes.extend_from_slice(&frame.data);
+                bytes.extend_from_slice(b"\r\n");
+                Some((Ok::<_, Infallible>(bytes), (iter, Some(frame.timestamp))))
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "multipart/x-mixed-replace; boundary=mcapframe")
+                .header(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")
+                .header("x-accel-buffering", "no")
+                .body(Body::from_stream(parts))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        let header = format!(
-            "--mcapframe\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
-            frame.mime,
-            frame.data.len()
-        );
-        let mut bytes = Vec::with_capacity(header.len() + frame.data.len() + 2);
-        bytes.extend_from_slice(header.as_bytes());
-        bytes.extend_from_slice(&frame.data);
-        bytes.extend_from_slice(b"\r\n");
-        Some((Ok::<_, Infallible>(bytes), (iter, Some(frame.timestamp))))
+        PlaybackOutput::Mp4 { temp } => serve_mp4_range(temp, None).await,
+    }
+}
+
+enum PlaybackOutput {
+    Mjpeg(Vec<Frame>),
+    Mp4 { temp: tempfile::NamedTempFile },
+}
+
+async fn serve_mp4_range(temp: tempfile::NamedTempFile, range: Option<String>) -> Response {
+    let mut file = match temp.reopen() {
+        Ok(file) => tokio::fs::File::from_std(file),
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    };
+    let len = match file.metadata().await {
+        Ok(metadata) => metadata.len(),
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    };
+    if len == 0 {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(ApiError { error: "生成的 MP4 文件为空".into() })).into_response();
+    }
+    let (start, end, partial) = match parse_byte_range(range.as_deref(), len) {
+        Ok(value) => value,
+        Err(()) => {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{len}"))
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    };
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    if let Err(error) = file.seek(SeekFrom::Start(start)).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response();
+    }
+    let remaining = end - start + 1;
+    let body_stream = stream::try_unfold((temp, file, remaining), |(temp, mut file, remaining)| async move {
+        if remaining == 0 {
+            return Ok::<_, std::io::Error>(None);
+        }
+        let chunk_size = remaining.min(64 * 1024) as usize;
+        let mut buffer = vec![0; chunk_size];
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        buffer.truncate(read);
+        Ok(Some((buffer, (temp, file, remaining - read as u64))))
     });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "multipart/x-mixed-replace; boundary=mcapframe")
-        .header(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")
-        .header("x-accel-buffering", "no")
-        .body(Body::from_stream(parts))
+    let status = if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, remaining.to_string())
+        .header(header::CACHE_CONTROL, "no-store");
+    if partial {
+        builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"));
+    }
+    builder.body(Body::from_stream(body_stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn parse_byte_range(range: Option<&str>, len: u64) -> Result<(u64, u64, bool), ()> {
+    let Some(range) = range else { return Ok((0, len - 1, false)); };
+    let value = range.strip_prefix("bytes=").ok_or(())?;
+    if value.contains(',') { return Err(()); }
+    let (start, end) = value.split_once('-').ok_or(())?;
+    if start.is_empty() {
+        let suffix: u64 = end.parse().map_err(|_| ())?;
+        if suffix == 0 { return Err(()); }
+        let count = suffix.min(len);
+        return Ok((len - count, len - 1, true));
+    }
+    let start: u64 = start.parse().map_err(|_| ())?;
+    let end = if end.is_empty() { len - 1 } else { end.parse::<u64>().map_err(|_| ())?.min(len - 1) };
+    if start >= len || end < start { return Err(()); }
+    Ok((start, end, true))
 }
 
 fn decode_media(data: &[u8], schema: &str, encoding: &str) -> anyhow::Result<Option<Media>> {
