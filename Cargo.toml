@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+chrono = { version = "0.4", features = ["clock"] }
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 muxide = { git = "https://github.com/Michael-A-Kuykendall/muxide", rev = "d3085971e1cb32cdcc21790f6f33e01f96825946", default-features = false }
