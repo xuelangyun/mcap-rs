@@ -39,6 +39,7 @@ Rust 版本当前使用 Foxglove `mcap` crate 读取 Summary，并使用 mmap �
 - 操作时间、人员归属、命中规则及未覆盖告警同时保存在扫描响应和 SQLite 独立字段中；扫描明细显示操作时间与归属人员。
 - 旧版 SQLite 首次升级时，会从已保存的 `metadata_json` 回填任务、质检、上传、人员和操作时间统计字段；只在检测到统计字段缺失时执行，不会每次启动都扫描全部历史记录。
 - `GET /api/stats/summary` 提供 KPI、按人员统计、筛选选项；`GET /api/stats/daily` 提供人员 × 操作日期的二维时长汇总；`GET /api/stats/episodes` 提供筛选、排序和分页明细。
+- `GET /api/stats/episodes/{episode_id}` 提供单条数据详情，包括 SQLite 已保存的扫描/文件/任务/人员/质检/上传字段、完整元数据 JSON，以及全部视频 Topic 的 Channel、Schema、首末帧时间、时长和帧数；不存在的记录返回 404。
 - 新增「人员时长统计」页，支持日期、人员、任务、质检状态、扫描状态、上传状态、关键词及排班未覆盖筛选；人员汇总行可直接筛选明细。
 - 每日趋势图按日期合计合格、不合格及待质检时长；每日人员表展示各人员每天的条数、时长和合格率。
 - `GET /api/stats/export/report.xlsx` 按当前统计筛选条件导出四个工作表：人员汇总、每日人员统计、每日时长柱状图、数据明细。当前导出字段以 Rust SQLite 已持久化的数据为准。
