@@ -300,6 +300,7 @@ impl Store {
             )?;
         }
         // Add assignment columns to databases created by earlier Rust versions.
+        let mut needs_stats_backfill = false;
         for (name, definition) in [
             ("task_dir", "TEXT NOT NULL DEFAULT ''"),
             ("task_code", "TEXT NOT NULL DEFAULT ''"),
@@ -325,6 +326,9 @@ impl Store {
                 |row| row.get(0),
             )?;
             if exists == 0 {
+                if matches!(name, "task_dir" | "task_code" | "qc_status" | "uploaded" | "primary_frame_count") {
+                    needs_stats_backfill = true;
+                }
                 connection.execute_batch(&format!(
                     "ALTER TABLE episodes ADD COLUMN {name} {definition}"
                 ))?;
@@ -337,7 +341,9 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_episodes_qc_status ON episodes(qc_status);
              CREATE INDEX IF NOT EXISTS idx_episodes_schedule_uncovered ON episodes(schedule_uncovered);"
         )?;
-        backfill_stats_columns(&connection)?;
+        if needs_stats_backfill {
+            backfill_stats_columns(&connection)?;
+        }
 
         Ok(Self {
             connection: Mutex::new(connection),
