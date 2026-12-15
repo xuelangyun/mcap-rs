@@ -52,6 +52,7 @@ impl Store {
                global_duration_ns INTEGER NOT NULL DEFAULT 0,
                primary_topic TEXT NOT NULL DEFAULT '',
                primary_duration_ns INTEGER NOT NULL DEFAULT 0,
+               metadata_json TEXT NOT NULL DEFAULT '{}',
                first_seen_at INTEGER NOT NULL,
                last_seen_at INTEGER NOT NULL
              );
@@ -70,6 +71,17 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_video_topics_topic ON episode_video_topics(topic);"
         ).context("初始化 SQLite 数据表失败")?;
+        let has_metadata_column: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name='metadata_json'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_metadata_column == 0 {
+            connection.execute(
+                "ALTER TABLE episodes ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'",
+                [],
+            )?;
+        }
 
         Ok(Self {
             connection: Mutex::new(connection),
@@ -106,14 +118,14 @@ impl Store {
             let mut episode_stmt = tx.prepare(
                 "INSERT INTO episodes(
                    episode_id,path,group_name,scan_status,fin_file,file_size,
-                   global_duration_ns,primary_topic,primary_duration_ns,first_seen_at,last_seen_at
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)
+                   global_duration_ns,primary_topic,primary_duration_ns,metadata_json,first_seen_at,last_seen_at
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)
                  ON CONFLICT(episode_id) DO UPDATE SET
                    path=excluded.path,group_name=excluded.group_name,
                    scan_status=excluded.scan_status,fin_file=excluded.fin_file,
                    file_size=excluded.file_size,global_duration_ns=excluded.global_duration_ns,
                    primary_topic=excluded.primary_topic,primary_duration_ns=excluded.primary_duration_ns,
-                   last_seen_at=excluded.last_seen_at"
+                   metadata_json=excluded.metadata_json,last_seen_at=excluded.last_seen_at"
             )?;
             let mut topic_stmt = tx.prepare(
                 "INSERT INTO episode_video_topics(
@@ -135,6 +147,7 @@ impl Store {
                         item.global_duration_ns.min(i64::MAX as u64) as i64,
                         primary_topic,
                         primary_duration.min(i64::MAX as u64) as i64,
+                        serde_json::to_string(&item.qc_metadata)?,
                         now
                     ])?;
                     tx.execute(
