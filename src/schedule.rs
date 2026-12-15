@@ -243,11 +243,22 @@ fn assign_operator(
     dir_suffix: &str,
     rules: &[Rule],
 ) -> MatchResult {
+    assign_operator_with_source(operate_date, second_of_day, has_operate_time, dir_suffix, rules, "disk_schedule")
+}
+
+fn assign_operator_with_source(
+    operate_date: &str,
+    second_of_day: u32,
+    has_operate_time: bool,
+    dir_suffix: &str,
+    rules: &[Rule],
+    source: &str,
+) -> MatchResult {
     if has_operate_time && !rules.is_empty() {
         if let Some(rule) = match_rule_set(rules, operate_date, second_of_day) {
             return MatchResult {
                 operator_code: rule.operator_code.clone(),
-                source: "disk_schedule".into(),
+                source: source.into(),
                 matched_rule: format_matched_rule(rule),
                 ..Default::default()
             };
@@ -421,12 +432,14 @@ pub fn apply_to_result_with_db(result: &mut crate::scanner::ResultData, db_rules
                 .and_then(|value| value.get("operatorSuffix"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let matched = assign_operator(
+            let active_source = if !loaded.rules.is_empty() { "disk_schedule" } else { "db_schedule" };
+            let matched = assign_operator_with_source(
                 operate_date,
                 second_of_day,
                 has_operate_time,
                 suffix,
-                &active_rules,
+                active_rules,
+                active_source,
             );
 
             if !item.qc_metadata.is_object() {
@@ -486,6 +499,14 @@ mod tests {
         let fallback = assign_operator("2026-12-11", 10 * 3600, true, "op02", &rules);
         assert_eq!(fallback.operator_code, "op01");
         assert_eq!(fallback.source, "disk_schedule");
+    }
+
+    #[test]
+    fn database_schedule_is_used_after_disk_schedule_and_before_directory_suffix() {
+        let (rules, _) = parse_text("op03 08:00-12:00\n", "manual").unwrap();
+        let result = assign_operator_with_source("2026-12-15", 9 * 3600, true, "op02", &rules, "db_schedule");
+        assert_eq!(result.operator_code, "op03");
+        assert_eq!(result.source, "db_schedule");
     }
 
     #[test]
