@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use chrono::{Local, TimeZone, Timelike};
 use std::{fs, path::Path};
 
 fn read_json(path: &Path, errors: &mut Vec<String>) -> Option<Value> {
@@ -65,6 +66,9 @@ pub fn inspect(directory: &Path) -> Value {
     if pass && fail {
         warnings.push("同时存在 .qc_pass 与 .qc_fail，按不合格优先处理".into());
     }
+    let qc_start_ns = record.as_ref().and_then(|v| v.get("start_time_ns"))
+        .map(|v| match v { Value::String(s) => s.clone(), other => other.to_string() })
+        .unwrap_or_default();
     let upload_status = receipt.as_ref()
         .and_then(|v| v.get("status"))
         .and_then(Value::as_str)
@@ -99,6 +103,7 @@ pub fn inspect(directory: &Path) -> Value {
             .or_else(|| record.as_ref().and_then(|v| v.get("source_recording_id"))).cloned().unwrap_or(Value::Null),
         "inspectionStartedAt": record.as_ref().and_then(|v| v.get("inspection_started_at")).cloned().unwrap_or(Value::Null),
         "inspectionEndedAt": record.as_ref().and_then(|v| v.get("inspection_ended_at")).cloned().unwrap_or(Value::Null),
+        "qcStartTimeNs": qc_start_ns,
         "qcRecord": record.unwrap_or(Value::Null),
         "meta": meta.unwrap_or(Value::Null),
         "uploadReceipt": receipt.unwrap_or(Value::Null),
@@ -132,4 +137,112 @@ mod tests {
         assert_eq!(value["qcStatus"], "pending");
         assert_eq!(value["metadataParseError"], "");
     }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedOperateTime {
+    pub operate_time: String,
+    pub operate_unix_ns: i64,
+    pub operate_date: String,
+    pub second_of_day: u32,
+    pub time_source: String,
+    pub valid: bool,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDirInfo {
+    pub task_code: String,
+    pub site_code: String,
+    pub operator_suffix: String,
+}
+
+fn parsed_time(ns: i64, source: &str) -> ParsedOperateTime {
+    let Some(dt) = Local.timestamp_nanos_opt(ns).single() else {
+        return ParsedOperateTime { time_source: "unknown".into(), ..Default::default() };
+    };
+    ParsedOperateTime {
+        operate_time: dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+        operate_unix_ns: ns,
+        operate_date: dt.format("%Y-%m-%d").to_string(),
+        second_of_day: dt.hour() * 3600 + dt.minute() * 60 + dt.second(),
+        time_source: source.into(),
+        valid: true,
+    }
+}
+
+pub fn parse_operate_time(episode_id: &str, first_frame_ns: u64, global_start_ns: u64, qc_start_ns: &str) -> ParsedOperateTime {
+    let id = episode_id.trim();
+    let b = id.as_bytes();
+    if b.len() >= 15 && b.get(8) == Some(&b'_') {
+        let nums = [(0,4),(4,6),(6,8),(9,11),(11,13),(13,15)];
+        let parsed: Option<Vec<u32>> = nums.iter().map(|(a,z)| id.get(*a..*z)?.parse().ok()).collect();
+        if let Some(v) = parsed {
+            let ms = if b.get(15) == Some(&b'_') { id.get(16..19).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) } else { 0 };
+            if let Some(dt) = Local.with_ymd_and_hms(v[0] as i32, v[1], v[2], v[3], v[4], v[5]).single() {
+                if v[1] >= 1 && v[1] <= 12 && v[2] >= 1 && v[2] <= 31 && v[3] <= 23 && v[4] <= 59 && v[5] <= 59 {
+                    let dt = dt + chrono::Duration::milliseconds(ms as i64);
+                    return parsed_time(dt.timestamp_nanos_opt().unwrap_or(0), "folder_name");
+                }
+            }
+        }
+    }
+    if first_frame_ns > 0 && first_frame_ns <= i64::MAX as u64 {
+        return parsed_time(first_frame_ns as i64, "mcap_first_frame");
+    }
+    if global_start_ns > 0 && global_start_ns <= i64::MAX as u64 {
+        return parsed_time(global_start_ns as i64, "mcap_global_start");
+    }
+    if let Ok(ns) = qc_start_ns.trim().parse::<i64>() {
+        if ns > 0 { return parsed_time(ns, "qc_record"); }
+    }
+    ParsedOperateTime { time_source: "unknown".into(), ..Default::default() }
+}
+
+fn token_after_marker<'a>(value: &'a str, marker: &str) -> Option<&'a str> {
+    let lower = value.to_ascii_lowercase();
+    let idx = lower.find(marker)?;
+    let tail = &value[idx + marker.len()..];
+    let digits: String = tail.trim_start_matches(['_', '-']).chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() { None } else { Some(&tail[tail.len() - digits.len()..]) }
+}
+
+pub fn parse_task_dir(task_dir: &str) -> TaskDirInfo {
+    let clean = task_dir.trim();
+    if clean.is_empty() { return TaskDirInfo::default(); }
+    let lower = clean.to_ascii_lowercase();
+    let mut out = TaskDirInfo::default();
+    if let Some(raw) = token_after_marker(clean, "prt") {
+        if let Ok(number) = raw.parse::<u64>() {
+            out.task_code = format!("PRT-{number:03}");
+        } else { out.task_code = format!("PRT-{raw}"); }
+    }
+    if let Some(raw) = token_after_marker(clean, "site").or_else(|| token_after_marker(clean, "siet")) {
+        out.site_code = format!("site_{raw}");
+    }
+    let suffix = clean.rsplit(['_', '-']).next().unwrap_or("");
+    let lower_suffix = suffix.to_ascii_lowercase();
+    if ["op", "operator", "collector"].iter().any(|p| lower_suffix.starts_with(p)) &&
+        lower_suffix[prefix_len(&lower_suffix)..].chars().all(|c| c.is_ascii_digit()) &&
+        lower_suffix[prefix_len(&lower_suffix)..].len() > 0 {
+        out.operator_suffix = lower_suffix;
+    }
+    let _ = lower;
+    out
+}
+
+fn prefix_len(value: &str) -> usize {
+    ["operator", "collector", "op"].iter().find(|p| value.starts_with(**p)).map(|p| p.len()).unwrap_or(value.len())
+}
+
+pub fn enrich(episode_id: &str, directory: &Path, topics: &[crate::mcap_reader::TopicDuration]) -> Value {
+    let mut metadata = inspect(directory);
+    let first = topics.iter().map(|t| t.first_frame_ns).filter(|v| *v > 0).min().unwrap_or(0);
+    let qc_start = metadata.get("qcStartTimeNs").and_then(Value::as_str).unwrap_or("");
+    let operate = parse_operate_time(episode_id, first, 0, qc_start);
+    let task = parse_task_dir(episode_id);
+    metadata["operateTime"] = serde_json::to_value(operate).unwrap_or(Value::Null);
+    metadata["taskDir"] = serde_json::to_value(task).unwrap_or(Value::Null);
+    metadata
 }
