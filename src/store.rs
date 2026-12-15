@@ -1042,8 +1042,25 @@ mod tests {
     fn returns_episode_detail_with_metadata_and_video_topics() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("detail.sqlite")).unwrap();
-        let result = sample_result_for_detail();
-        store.save_scan_result(&result).unwrap();
+        {
+            let connection = store.connection.lock().unwrap();
+            connection.execute(
+                "INSERT INTO episodes(
+                    episode_id,path,group_name,scan_status,fin_file,file_size,
+                    global_duration_ns,primary_topic,primary_duration_ns,metadata_json,
+                    first_seen_at,last_seen_at
+                 ) VALUES('episode-detail','/data/task/episode-detail','task','ok','FIN.mcap',
+                          4096,5_000_000_000,'/cam_arm_l/color/video',5_000_000_000,
+                          '{\"qcStatus\":\"pass\",\"collector\":{\"username\":\"operator-a\"}}',100,200)",
+                [],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO episode_video_topics(
+                    episode_id,topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count
+                 ) VALUES('episode-detail','/cam_arm_l/color/video',1,'schema',1000,5000001000,5000000000,12)",
+                [],
+            ).unwrap();
+        }
         let detail = store.query_episode_detail("episode-detail").unwrap().unwrap();
         assert_eq!(detail["episodeId"], "episode-detail");
         assert_eq!(detail["metadata"]["qcStatus"], "pass");
