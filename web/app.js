@@ -361,6 +361,12 @@
 
       populateTopicSelect(data.availableTopics || [], state.selectedTopic);
       renderResults();
+      const scheduleNotice = [];
+      if (data.scheduleInfo) scheduleNotice.push(data.scheduleInfo);
+      if (Number(data.scheduleUncoveredCount) > 0) {
+        scheduleNotice.push(`有 ${data.scheduleUncoveredCount} 条数据未命中排班时段，已回退目录人员后缀或标记为未分配`);
+      }
+      showNotice(scheduleNotice.join("；"));
     } catch (err) {
       showError(err.message || "扫描失败");
     } finally {
@@ -831,6 +837,16 @@
       topicLine.textContent = topicSummary || "-";
       topicLine.title = topicSummary;
       noteCell.appendChild(topicLine);
+
+      const qcMetadata = item.qcMetadata || {};
+      const operate = qcMetadata.operateTime || {};
+      const operateText = operate.operateTime || "操作时间未知";
+      const operatorText = qcMetadata.operatorCode || "未分配";
+      const assignmentLine = document.createElement("span");
+      assignmentLine.className = "single-line file-line";
+      assignmentLine.textContent = `${operateText} · 人员 ${operatorText}${qcMetadata.scheduleUncovered ? " · 排班未覆盖" : ""}`;
+      assignmentLine.title = qcMetadata.scheduleWarning || `${qcMetadata.operatorSource || "unassigned"} · ${qcMetadata.matchedScheduleRule || ""}`;
+      noteCell.appendChild(assignmentLine);
 
       const topicActions = document.createElement("div");
       topicActions.className = "topic-play-actions";
