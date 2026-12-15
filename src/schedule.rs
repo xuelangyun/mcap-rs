@@ -124,9 +124,9 @@ fn normalize_date_token(token: &str) -> Option<String> {
 }
 
 fn parse_digits(bytes: &[u8], pos: &mut usize, count: usize) -> Option<u32> {
-    let end = pos.checked_add(count)?;
+    let end = (*pos).checked_add(count)?;
     let part = bytes.get(*pos..end)?;
-    if !part.iter().all(u8::is_ascii_digit) {
+    if !part.iter().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     *pos = end;
@@ -277,7 +277,7 @@ fn assign_operator(
     result
 }
 
-fn match_rule_set(rules: &[Rule], operate_date: &str, second_of_day: u32) -> Option<&Rule> {
+fn match_rule_set<'a>(rules: &'a [Rule], operate_date: &str, second_of_day: u32) -> Option<&'a Rule> {
     let date_rules: Vec<&Rule> = rules
         .iter()
         .filter(|rule| !rule.work_date.is_empty() && rule.work_date == operate_date)
@@ -290,7 +290,7 @@ fn match_rule_set(rules: &[Rule], operate_date: &str, second_of_day: u32) -> Opt
     match_by_second(&default_rules, second_of_day)
 }
 
-fn match_by_second(rules: &[&Rule], second_of_day: u32) -> Option<&Rule> {
+fn match_by_second<'a>(rules: &[&'a Rule], second_of_day: u32) -> Option<&'a Rule> {
     rules
         .iter()
         .find(|rule| in_time_interval(second_of_day, rule.start_minute as u32 * 60, rule.end_minute as u32 * 60, false))
