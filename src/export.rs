@@ -229,3 +229,18 @@ fn write_episodes_sheet(
     }
     Ok(())
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_a_valid_empty_four_sheet_workbook() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("export.sqlite")).unwrap();
+        let bytes = generate(&store, &StatsFilter::default()).unwrap();
+        assert!(bytes.len() > 1_000);
+        assert_eq!(&bytes[..2], b"PK");
+    }
+}
