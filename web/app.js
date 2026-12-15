@@ -163,6 +163,10 @@
 
     el.detailStatusFilter.addEventListener("change", () => {
       state.detailStatusFilter = el.detailStatusFilter.value;
+      state.filterMode = "all";
+      for (const b of [el.filterAllBtn, el.filterOkBtn, el.filterErrBtn]) {
+        b.classList.toggle("is-active", b === el.filterAllBtn);
+      }
       renderResults();
     });
 
