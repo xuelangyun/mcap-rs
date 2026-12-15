@@ -5,7 +5,7 @@ Go 版 [mcap-time](https://github.com/xuelangyun/mcap-time) 的 Rust 跨平台�
 ## 已实现
 
 - Linux / Windows x86_64 构建与本地 Web 服务；Linux 图形桌面双击启动时自动尝试打开独立终端，终端内启动不会重复拉起终端。
-- 自动识别 root / batch / item 目录层级，支持多个扫描根目录。
+- 自动识别 root / batch / item 目录层级，支持多个扫描根目录；扫描 storage 根目录或 `data_original` 子树时可自动联动同级 `fail_data`，并可关闭联动，扫描结果保留来源桶标记。
 - 每个任务目录只识别一个 `*.FIN.mcap`，规划阶段记录文件路径，扫描阶段不再重复遍历目录。
 - 单文件直接解析并生成统计结果；不执行多 FIN 聚合和重复 Topic 合并。
 - 读取 MCAP Header / Footer / Summary，筛选视频 Channel。
