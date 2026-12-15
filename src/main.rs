@@ -10,7 +10,7 @@ use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, StatusCode, Uri},
     response::IntoResponse,
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -73,6 +73,28 @@ struct DeleteRequest {
     level: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleImportRequest {
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleReplaceRequest {
+    rules: Vec<ScheduleEditItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleEditItem {
+    work_date: String,
+    operator_code: String,
+    start_text: String,
+    end_text: String,
+    note: String,
+}
+
 #[derive(Serialize)]
 struct ApiError {
     error: String,
@@ -130,6 +152,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/config", get(config))
         .route("/api/scan", post(scan))
         .route("/api/stats/overview", get(stats_overview))
+        .route("/api/stats/schedules", get(stats_schedules).put(put_stats_schedules))
+        .route("/api/stats/schedules/import", post(import_stats_schedules))
         .route("/api/stats/summary", get(stats_summary))
         .route("/api/stats/daily", get(stats_daily))
         .route("/api/stats/episodes", get(stats_episodes))
@@ -319,12 +343,73 @@ async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) 
     let store = state.store.clone();
     match tokio::task::spawn_blocking(move || {
         let mut result = scanner::scan_many(&paths, workers)?;
-        schedule::apply_to_result(&mut result);
+        let db_rules = store.list_schedules()?;
+        schedule::apply_to_result_with_db(&mut result, &db_rules);
         store.save_scan_result(&result)?;
         Ok::<_, anyhow::Error>(result)
     }).await {
         Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
         Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn stats_schedules(State(state): State<StateData>) -> impl IntoResponse {
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.list_schedules()).await {
+        Ok(Ok(rules)) => (StatusCode::OK, Json(serde_json::json!({ "rules": rules }))).into_response(),
+        Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn import_stats_schedules(
+    State(state): State<StateData>,
+    Json(request): Json<ScheduleImportRequest>,
+) -> impl IntoResponse {
+    let content = request.content;
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || {
+        let (mut rules, warnings) = schedule::parse_text(&content, "import_text")?;
+        store.replace_schedules(&rules)?;
+        rules = store.list_schedules()?;
+        Ok::<_, anyhow::Error>((rules, warnings))
+    }).await {
+        Ok(Ok((rules, warnings))) => (StatusCode::OK, Json(serde_json::json!({ "rules": rules, "warnings": warnings }))).into_response(),
+        Ok(Err(error)) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn put_stats_schedules(
+    State(state): State<StateData>,
+    Json(request): Json<ScheduleReplaceRequest>,
+) -> impl IntoResponse {
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || {
+        let mut rules = Vec::with_capacity(request.rules.len());
+        for (index, item) in request.rules.into_iter().enumerate() {
+            let operator = item.operator_code.trim();
+            if operator.is_empty() {
+                anyhow::bail!("第 {} 条规则缺少人员编号", index + 1);
+            }
+            let mut line = format!("{} {}-{}", operator, item.start_text.trim(), item.end_text.trim());
+            if !item.work_date.trim().is_empty() {
+                line = format!("{} {}", item.work_date.trim(), line);
+            }
+            let (mut parsed, _) = schedule::parse_text(&line, "manual")
+                .map_err(|error| anyhow::anyhow!("第 {} 条排班格式无效: {}", index + 1, error))?;
+            if parsed.len() != 1 {
+                anyhow::bail!("第 {} 条规则必须是一个时间段", index + 1);
+            }
+            parsed[0].note = item.note.trim().to_string();
+            rules.push(parsed.remove(0));
+        }
+        store.replace_schedules(&rules)?;
+        store.list_schedules()
+    }).await {
+        Ok(Ok(rules)) => (StatusCode::OK, Json(serde_json::json!({ "rules": rules }))).into_response(),
+        Ok(Err(error)) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
     }
 }
