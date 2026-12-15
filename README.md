@@ -31,7 +31,7 @@ Rust 版本当前使用 Foxglove `mcap` crate 读取 Summary，并使用 mmap �
 当前 Rust 版主要覆盖 MCAP 扫描、索引读取、目录操作与视频播放，尚未移植 Go 版新增的人员统计与持续入库链路：
 
 - SQLite 持久化：扫描批次、单条数据全局去重、跨磁盘持续累计、MCAP 解析缓存及状态变更记录。
-- 数据发现与质检元数据：`data_original` / `fail_data` 自动联动、忽略无关目录，以及 `.qc_pass`、`.qc_fail`、`qc_record.json`、`meta.json`、`.qc_upload.json` 解析。
+- 质检元数据：忽略无关目录，以及 `.qc_pass`、`.qc_fail`、`qc_record.json`、`meta.json`、`.qc_upload.json` 解析；`data_original` / `fail_data` 目录自动联动已移植到扫描入口。
 - 人员工时：`人员.txt` 与数据库排班规则导入/维护、操作时间匹配、目录人员后缀回退及排班未覆盖提醒。
 - 人员时长统计页：KPI、按人员汇总、按日期统计、人员下钻、日期/任务/质检状态/MCAP 状态/上传状态/关键字筛选、单条记录完整详情。
 - Excel 多 Sheet 报表导出，包括人员汇总、每日统计、每日时长图表和数据明细。
