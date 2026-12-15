@@ -583,22 +583,23 @@ fn percentage(numerator: i64, denominator: i64) -> f64 {
     if denominator <= 0 { 0.0 } else { numerator as f64 * 100.0 / denominator as f64 }
 }
 
+fn push_text_filter(conditions: &mut Vec<String>, args: &mut Vec<SqlValue>, condition: &str, value: &str) {
+    conditions.push(condition.to_string());
+    args.push(SqlValue::Text(value.to_string()));
+}
+
 fn build_stats_where(filter: &StatsFilter) -> (String, Vec<SqlValue>) {
     let mut conditions = Vec::new();
     let mut args = Vec::new();
-    let mut add_text = |condition: &str, value: &str| {
-        conditions.push(condition.to_string());
-        args.push(SqlValue::Text(value.to_string()));
-    };
 
     if !filter.date_from.trim().is_empty() {
-        add_text("operate_date >= ?", filter.date_from.trim());
+        push_text_filter(&mut conditions, &mut args, "operate_date >= ?", filter.date_from.trim());
     }
     if !filter.date_to.trim().is_empty() {
-        add_text("operate_date <= ?", filter.date_to.trim());
+        push_text_filter(&mut conditions, &mut args, "operate_date <= ?", filter.date_to.trim());
     }
     if !filter.operator_code.trim().is_empty() {
-        add_text("operator_code = ?", filter.operator_code.trim());
+        push_text_filter(&mut conditions, &mut args, "operator_code = ?", filter.operator_code.trim());
     }
     if !filter.task_code.trim().is_empty() {
         conditions.push("(task_code = ? OR task_dir = ?)".into());
@@ -606,7 +607,7 @@ fn build_stats_where(filter: &StatsFilter) -> (String, Vec<SqlValue>) {
         args.push(SqlValue::Text(filter.task_code.trim().to_string()));
     }
     if !filter.qc_status.trim().is_empty() && filter.qc_status != "all" {
-        add_text("qc_status = ?", filter.qc_status.trim());
+        push_text_filter(&mut conditions, &mut args, "qc_status = ?", filter.qc_status.trim());
     }
     match filter.scan_status.trim() {
         "ok" => conditions.push("scan_status = 'ok'".into()),
@@ -628,8 +629,6 @@ fn build_stats_where(filter: &StatsFilter) -> (String, Vec<SqlValue>) {
             args.push(SqlValue::Text(like.clone()));
         }
     }
-    drop(add_text);
-
     if conditions.is_empty() {
         (String::new(), args)
     } else {
