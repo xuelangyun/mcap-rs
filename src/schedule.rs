@@ -12,6 +12,8 @@ pub const UNASSIGNED_OPERATOR: &str = "未分配";
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rule {
+    #[serde(default)]
+    pub id: i64,
     pub work_date: String,
     pub operator_code: String,
     pub start_minute: u16,
@@ -20,6 +22,8 @@ pub struct Rule {
     pub end_text: String,
     pub source: String,
     pub note: String,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -88,6 +92,7 @@ pub fn parse_text(content: &str, source: &str) -> Result<(Vec<Rule>, Vec<String>
                     end_text,
                     source: source.to_string(),
                     note: String::new(),
+                    updated_at: String::new(),
                 }),
                 Err(error) => warnings.push(format!(
                     "第 {line_number} 行时段 \"{range}\" 无效（{error}），已跳过"
@@ -377,6 +382,10 @@ fn summarize_effective_rules(rules: &[Rule], operate_date: &str) -> String {
 }
 
 pub fn apply_to_result(result: &mut crate::scanner::ResultData) {
+    apply_to_result_with_db(result, &[]);
+}
+
+pub fn apply_to_result_with_db(result: &mut crate::scanner::ResultData, db_rules: &[Rule]) {
     let mut schedules: HashMap<String, LoadedSchedule> = HashMap::new();
     let mut labels = Vec::new();
     let mut seen_labels = HashSet::new();
@@ -388,12 +397,13 @@ pub fn apply_to_result(result: &mut crate::scanner::ResultData) {
             .entry(group.root_path.clone())
             .or_insert_with(|| load_disk_schedule(Path::new(&group.root_path)))
             .clone();
-        let label = if loaded.found {
-            if loaded.error.is_empty() {
-                format!("磁盘排班: {}", loaded.path)
-            } else {
-                format!("磁盘排班解析异常({}): {}", loaded.path, loaded.error)
-            }
+        let active_rules = if !loaded.rules.is_empty() { loaded.rules.as_slice() } else { db_rules };
+        let label = if !loaded.rules.is_empty() {
+            format!("磁盘排班: {}", loaded.path)
+        } else if !db_rules.is_empty() {
+            "数据库排班规则".into()
+        } else if loaded.found {
+            format!("磁盘排班解析异常({}): {}", loaded.path, loaded.error)
         } else {
             "目录后缀/未分配".into()
         };
@@ -416,7 +426,7 @@ pub fn apply_to_result(result: &mut crate::scanner::ResultData) {
                 second_of_day,
                 has_operate_time,
                 suffix,
-                &loaded.rules,
+                &active_rules,
             );
 
             if !item.qc_metadata.is_object() {
