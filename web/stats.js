@@ -14,6 +14,8 @@
     uncovered: $("statsOnlyUncovered"), refresh: $("statsRefreshBtn"), reset: $("statsResetBtn"),
     error: $("statsErrorBanner"), schedule: $("statsScheduleBanner"), operators: $("statsOperatorsContainer"),
     episodes: $("statsEpisodesContainer"), heading: $("statsEpisodesHeading"), sort: $("statsSortSelect"),
+    export: $("statsExportBtn"), dailyChart: $("statsDailyChart"),
+    dailyContainer: $("statsDailyContainer"), dailyCount: $("statsDailyCount"),
     pageInfo: $("statsPageInfo"), prev: $("statsPrevBtn"), next: $("statsNextBtn"),
     totalDuration: $("statsTotalDuration"), totalMeta: $("statsTotalMeta"), passDuration: $("statsPassDuration"),
     passMeta: $("statsPassMeta"), failDuration: $("statsFailDuration"), failMeta: $("statsFailMeta"),
@@ -78,10 +80,12 @@
       const ep = query(true);
       const results = await Promise.all([
         getJson("/api/stats/summary?" + q, controller.signal),
-        getJson("/api/stats/episodes?" + ep, controller.signal)
+        getJson("/api/stats/episodes?" + ep, controller.signal),
+        getJson("/api/stats/daily?" + q, controller.signal)
       ]);
       renderSummary(results[0]);
       renderEpisodes(results[1]);
+      renderDaily(results[2]);
       state.loaded = true;
     } catch (error) {
       if (error.name !== "AbortError") banner(error.message || "加载人员统计失败");
@@ -143,6 +147,120 @@
     if (title) td.title = title;
     row.append(td); return td;
   }
+  function renderDaily(data) {
+    const rows = data.rows || [];
+    el.dailyCount.textContent = rows.length.toLocaleString() + " 条";
+    el.dailyChart.replaceChildren();
+    el.dailyContainer.replaceChildren();
+    if (!rows.length) {
+      const emptyChart = document.createElement("p");
+      emptyChart.className = "results-empty-note";
+      emptyChart.textContent = "当前筛选条件下暂无每日统计数据。";
+      el.dailyChart.append(emptyChart);
+      const emptyTable = document.createElement("p");
+      emptyTable.className = "results-empty-note";
+      emptyTable.textContent = "暂无每日人员明细。";
+      el.dailyContainer.append(emptyTable);
+      return;
+    }
+
+    const byDate = new Map();
+    for (const row of rows) {
+      const key = row.operateDate || "未知日期";
+      let aggregate = byDate.get(key);
+      if (!aggregate) {
+        aggregate = { date: key, pass: 0, fail: 0, pending: 0, total: 0 };
+        byDate.set(key, aggregate);
+      }
+      aggregate.pass += Number(row.passDurationNs || 0);
+      aggregate.fail += Number(row.failDurationNs || 0);
+      aggregate.pending += Number(row.pendingDurationNs || 0);
+      aggregate.total += Number(row.totalDurationNs || 0);
+    }
+    const dates = [...byDate.values()].sort((a, b) => {
+      if (a.date === "未知日期") return 1;
+      if (b.date === "未知日期") return -1;
+      return a.date.localeCompare(b.date);
+    });
+    const visibleDates = dates.slice(-60);
+    const maxDuration = Math.max(1, ...visibleDates.map((item) => item.total));
+    const legend = document.createElement("div");
+    legend.className = "stats-chart-legend";
+    for (const [key, label] of [["pass", "合格"], ["fail", "不合格"], ["pending", "待质检"]]) {
+      const item = document.createElement("span");
+      item.className = "stats-legend-item";
+      const swatch = document.createElement("i");
+      swatch.className = "stats-legend-swatch " + key;
+      item.append(swatch, document.createTextNode(label));
+      legend.append(item);
+    }
+    el.dailyChart.append(legend);
+
+    const plot = document.createElement("div");
+    plot.className = "stats-daily-plot";
+    for (const item of visibleDates) {
+      const line = document.createElement("div");
+      line.className = "stats-daily-bar-row";
+      const label = document.createElement("span");
+      label.className = "stats-daily-date";
+      label.textContent = item.date;
+      const track = document.createElement("div");
+      track.className = "stats-daily-track";
+      const stack = document.createElement("div");
+      stack.className = "stats-daily-stack";
+      for (const key of ["pass", "fail", "pending"]) {
+        const amount = item[key];
+        if (amount <= 0) continue;
+        const segment = document.createElement("span");
+        segment.className = "stats-daily-segment " + key;
+        segment.style.width = (amount / maxDuration * 100) + "%";
+        segment.title = key + ": " + hms(amount);
+        stack.append(segment);
+      }
+      track.append(stack);
+      const value = document.createElement("span");
+      value.className = "stats-daily-total";
+      value.textContent = hms(item.total);
+      line.append(label, track, value);
+      plot.append(line);
+    }
+    el.dailyChart.append(plot);
+    if (dates.length > visibleDates.length) {
+      const note = document.createElement("p");
+      note.className = "stats-chart-note";
+      note.textContent = "图表显示最近 " + visibleDates.length + " 个操作日期；完整每日数据见下表和 Excel。";
+      el.dailyChart.append(note);
+    }
+
+    const t = table([
+      "采集人员", "操作日期", "总时长", "合格时长", "不合格时长", "待质检时长",
+      "总条数", "合格条数", "不合格条数", "待质检条数", "已质检合格率"
+    ]);
+    const displayRows = rows.slice(0, 1000);
+    for (const row of displayRows) {
+      const tr = document.createElement("tr");
+      cell(tr, row.operatorCode || "未分配");
+      cell(tr, row.operateDate || "未知日期");
+      cell(tr, hms(row.totalDurationNs), true);
+      cell(tr, hms(row.passDurationNs), true);
+      cell(tr, hms(row.failDurationNs), true);
+      cell(tr, hms(row.pendingDurationNs), true);
+      cell(tr, Number(row.totalCount || 0).toLocaleString(), true);
+      cell(tr, Number(row.passCount || 0).toLocaleString(), true);
+      cell(tr, Number(row.failCount || 0).toLocaleString(), true);
+      cell(tr, Number(row.pendingCount || 0).toLocaleString(), true);
+      cell(tr, Number(row.inspectedPassRate || 0).toFixed(1) + "%", true);
+      t.tBodies[0].append(tr);
+    }
+    el.dailyContainer.append(t);
+    if (rows.length > displayRows.length) {
+      const note = document.createElement("p");
+      note.className = "stats-chart-note";
+      note.textContent = "页面为避免一次渲染过多行，仅显示前 " + displayRows.length + " 条；Excel 导出包含全部 " + rows.length + " 条每日统计。";
+      el.dailyContainer.append(note);
+    }
+  }
+
   function renderOperators(rows) {
     el.operators.replaceChildren();
     if (!rows.length) {
@@ -228,6 +346,10 @@
     el.statsTab.addEventListener("click", () => switchTab(true));
     el.form.addEventListener("submit", (event) => { event.preventDefault(); state.page = 1; load(); });
     el.refresh.addEventListener("click", load);
+    el.export.addEventListener("click", () => {
+      readInputs();
+      window.location.href = "/api/stats/export/report.xlsx?" + query(false);
+    });
     el.reset.addEventListener("click", () => {
       Object.keys(state.filter).forEach((key) => { state.filter[key] = key === "onlyUncovered" ? false : ""; });
       state.page = 1;
