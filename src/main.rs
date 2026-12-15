@@ -1,4 +1,5 @@
 mod scanner;
+mod discover;
 mod mcap_reader;
 mod video;
 
@@ -43,6 +44,7 @@ struct Config {
 struct ScanRequest {
     path: String,
     workers: Option<usize>,
+    auto_include_fail: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -285,16 +287,37 @@ async fn config(State(state): State<StateData>, headers: HeaderMap) -> Json<Conf
 }
 
 async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) -> impl IntoResponse {
-    let paths: Vec<PathBuf> = request.path
+    let raw_paths: Vec<String> = request.path
         .split([';', '；', '\n', '\r'])
-        .map(|part| PathBuf::from(part.trim().trim_matches('"').trim_matches(char::from(39)).to_string()))
-        .filter(|path| !path.as_os_str().is_empty())
+        .map(|part| part.trim().trim_matches('"').trim_matches(char::from(39)).trim().to_string())
+        .filter(|path| !path.is_empty())
         .collect();
-    if paths.is_empty() {
+    if raw_paths.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(ApiError { error: "请填写有效目录路径".into() })).into_response();
     }
     let workers = effective_scan_workers(request.workers, state.workers);
-    match tokio::task::spawn_blocking(move || scanner::scan_many(&paths, workers)).await {
+    let auto_include_fail = request.auto_include_fail.unwrap_or(true);
+    match tokio::task::spawn_blocking(move || {
+        let targets = discover::discover_scan_targets(&raw_paths, auto_include_fail)?;
+        let paths: Vec<PathBuf> = targets.iter().map(|target| target.path.clone()).collect();
+        let mut result = scanner::scan_many(&paths, workers)?;
+
+        for group in &mut result.groups {
+            let group_path = Path::new(&group.path);
+            if let Some(target) = targets.iter().find(|target| group_path.starts_with(&target.path)) {
+                group.source_bucket = target.source_bucket.clone();
+            }
+            for item in &mut group.items {
+                let item_path = Path::new(&item.path);
+                item.source_bucket = targets
+                    .iter()
+                    .find(|target| item_path.starts_with(&target.path))
+                    .map(|target| target.source_bucket.clone())
+                    .unwrap_or_else(|| discover::BUCKET_CUSTOM.to_owned());
+            }
+        }
+        Ok::<_, anyhow::Error>(result)
+    }).await {
         Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
         Ok(Err(error)) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
