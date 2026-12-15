@@ -230,6 +230,27 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+
+    #[test]
+    fn selecting_data_original_item_links_matching_fail_item() {
+        let root = temp_root("item-link");
+        let original_item = root.join(BUCKET_DATA_ORIGINAL).join("task-1").join("item-1");
+        let fail_item = root.join(BUCKET_FAIL_DATA).join("task-1").join("item-1");
+        fs::create_dir_all(&original_item).unwrap();
+        fs::create_dir_all(&fail_item).unwrap();
+
+        let targets = discover_scan_targets(
+            &[original_item.to_string_lossy().into_owned()],
+            true,
+        )
+        .unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].source_bucket, BUCKET_DATA_ORIGINAL);
+        assert_eq!(targets[1].source_bucket, BUCKET_FAIL_DATA);
+        assert_eq!(targets[1].path, fail_item.canonicalize().unwrap());
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn selecting_fail_bucket_does_not_add_data_original() {
         let root = temp_root("fail-only");
