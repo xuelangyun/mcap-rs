@@ -10,6 +10,11 @@
 </head>
 <body>
   <main class="container">
+    <nav class="main-tabs" role="tablist" aria-label="功能视图">
+      <button type="button" id="tabScanBtn" class="main-tab-btn is-active" role="tab" aria-selected="true">目录扫描</button>
+      <button type="button" id="tabStatsBtn" class="main-tab-btn" role="tab" aria-selected="false">人员时长统计</button>
+    </nav>
+    <div id="scanPanel" role="tabpanel" aria-labelledby="tabScanBtn">
     <section class="toolbar-card" aria-label="扫描与筛选控制">
       <search>
         <form id="scanForm" class="scan-form">
@@ -97,6 +102,130 @@
         <p id="sortStatus" role="status" class="visually-hidden"></p>
         <div id="detailTableContainer"></div>
       </div>
+    </section>
+    </div>
+
+    <section id="statsPanel" class="stats-panel" role="tabpanel" aria-labelledby="tabStatsBtn" hidden>
+      <section class="toolbar-card stats-toolbar" aria-label="人员时长统计筛选">
+        <div class="stats-toolbar-head">
+          <div>
+            <strong>人员时长统计</strong>
+            <span class="stats-subtitle">按主视频 Topic 精确时长汇总，数据来自 SQLite</span>
+          </div>
+          <button type="button" id="statsRefreshBtn" class="btn btn-primary btn-sm">刷新统计</button>
+        </div>
+        <form id="statsFilterForm" class="stats-filter-grid">
+          <label>开始日期<input type="date" id="statsDateFrom"></label>
+          <label>结束日期<input type="date" id="statsDateTo"></label>
+          <label>采集人员<select id="statsOperatorSelect"><option value="">全部人员</option></select></label>
+          <label>任务<select id="statsTaskSelect"><option value="">全部任务</option></select></label>
+          <label>质检状态
+            <select id="statsQcSelect">
+              <option value="">全部状态</option>
+              <option value="pass">合格</option>
+              <option value="fail">不合格</option>
+              <option value="pending">待质检</option>
+            </select>
+          </label>
+          <label>扫描状态
+            <select id="statsScanSelect">
+              <option value="">全部</option>
+              <option value="ok">正常</option>
+              <option value="error">异常</option>
+            </select>
+          </label>
+          <label>上传状态
+            <select id="statsUploadSelect">
+              <option value="">全部</option>
+              <option value="yes">已上传</option>
+              <option value="no">未上传</option>
+            </select>
+          </label>
+          <label class="stats-keyword">关键字
+            <input type="search" id="statsKeywordInput" placeholder="文件夹 / 任务 / 质检员 / 设备 SN">
+          </label>
+          <label class="stats-only-uncovered">
+            <input type="checkbox" id="statsOnlyUncovered">
+            仅看排班未覆盖
+          </label>
+          <div class="stats-filter-actions">
+            <button type="submit" class="btn btn-primary btn-sm">应用筛选</button>
+            <button type="button" id="statsResetBtn" class="btn btn-secondary btn-sm">重置</button>
+          </div>
+        </form>
+        <p class="error-banner" id="statsErrorBanner" role="alert" hidden></p>
+        <p class="status-notice" id="statsNoticeBanner" aria-live="polite" hidden></p>
+        <div class="warning-banner" id="statsScheduleBanner" role="status" hidden></div>
+      </section>
+
+      <section class="stats-kpi-grid" aria-label="统计指标">
+        <article class="stats-kpi-card is-primary">
+          <span>累计总时长</span>
+          <strong id="statsTotalDuration">00:00:00</strong>
+          <small id="statsTotalMeta">0 条数据</small>
+        </article>
+        <article class="stats-kpi-card">
+          <span>合格时长</span>
+          <strong id="statsPassDuration">00:00:00</strong>
+          <small id="statsPassMeta">0 条</small>
+        </article>
+        <article class="stats-kpi-card">
+          <span>不合格时长</span>
+          <strong id="statsFailDuration">00:00:00</strong>
+          <small id="statsFailMeta">0 条</small>
+        </article>
+        <article class="stats-kpi-card">
+          <span>待质检时长</span>
+          <strong id="statsPendingDuration">00:00:00</strong>
+          <small id="statsPendingMeta">0 条</small>
+        </article>
+        <article class="stats-kpi-card">
+          <span>已上传时长</span>
+          <strong id="statsUploadedDuration">00:00:00</strong>
+          <small id="statsUploadedMeta">0 条</small>
+        </article>
+        <article class="stats-kpi-card">
+          <span>人员 / 任务</span>
+          <strong id="statsOperatorTaskCount">0 / 0</strong>
+          <small id="statsPassRateMeta">已质检合格率 0%</small>
+        </article>
+      </section>
+
+      <section class="stats-section-card">
+        <header class="stats-section-head">
+          <h2>按人员时长汇总</h2>
+          <span>点击人员行可筛选下方明细</span>
+        </header>
+        <div id="statsOperatorsContainer" class="stats-table-wrap">
+          <p class="results-empty-note">暂无统计数据</p>
+        </div>
+      </section>
+
+      <section class="stats-section-card">
+        <header class="stats-section-head stats-detail-head">
+          <h2 id="statsEpisodesHeading">单条数据明细</h2>
+          <label>排序
+            <select id="statsSortSelect">
+              <option value="operateTime:desc">操作时间 · 新到旧</option>
+              <option value="operateTime:asc">操作时间 · 旧到新</option>
+              <option value="primaryDurationNs:desc">时长 · 从长到短</option>
+              <option value="primaryDurationNs:asc">时长 · 从短到长</option>
+              <option value="operatorCode:asc">人员 · 升序</option>
+              <option value="qcStatus:asc">质检状态 · 升序</option>
+            </select>
+          </label>
+        </header>
+        <div id="statsEpisodesContainer" class="stats-table-wrap">
+          <p class="results-empty-note">暂无明细数据</p>
+        </div>
+        <footer class="stats-pagination">
+          <span id="statsPageInfo">第 1 页</span>
+          <div>
+            <button type="button" id="statsPrevBtn" class="btn btn-secondary btn-sm" disabled>上一页</button>
+            <button type="button" id="statsNextBtn" class="btn btn-secondary btn-sm" disabled>下一页</button>
+          </div>
+        </footer>
+      </section>
     </section>
   </main>
 
@@ -219,6 +348,7 @@
     </div>
   </div>
 
+  <script src="/stats.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
