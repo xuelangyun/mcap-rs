@@ -211,7 +211,6 @@ fn token_after_marker<'a>(value: &'a str, marker: &str) -> Option<&'a str> {
 pub fn parse_task_dir(task_dir: &str) -> TaskDirInfo {
     let clean = task_dir.trim();
     if clean.is_empty() { return TaskDirInfo::default(); }
-    let lower = clean.to_ascii_lowercase();
     let mut out = TaskDirInfo::default();
     if let Some(raw) = token_after_marker(clean, "prt") {
         if let Ok(number) = raw.parse::<u64>() {
@@ -228,7 +227,6 @@ pub fn parse_task_dir(task_dir: &str) -> TaskDirInfo {
         lower_suffix[prefix_len(&lower_suffix)..].len() > 0 {
         out.operator_suffix = lower_suffix;
     }
-    let _ = lower;
     out
 }
 
@@ -245,4 +243,41 @@ pub fn enrich(episode_id: &str, directory: &Path, topics: &[crate::mcap_reader::
     metadata["operateTime"] = serde_json::to_value(operate).unwrap_or(Value::Null);
     metadata["taskDir"] = serde_json::to_value(task).unwrap_or(Value::Null);
     metadata
+}
+
+#[cfg(test)]
+mod parsing_tests {
+    use super::*;
+
+    #[test]
+    fn parses_folder_timestamp_before_mcap_timestamp() {
+        let parsed = parse_operate_time("20261203_142530_123_PRT-001", 1_700_000_000_000_000_000, 0, "");
+        assert!(parsed.valid);
+        assert_eq!(parsed.time_source, "folder_name");
+        assert_eq!(parsed.operate_time, "2026-12-03 14:25:30.123");
+    }
+
+    #[test]
+    fn falls_back_to_mcap_then_qc_record_time() {
+        let mcap = parse_operate_time("episode_without_time", 1_700_000_000_000_000_000, 0, "1800000000000000000");
+        assert_eq!(mcap.time_source, "mcap_first_frame");
+        let qc = parse_operate_time("episode_without_time", 0, 0, "1800000000000000000");
+        assert_eq!(qc.time_source, "qc_record");
+    }
+
+    #[test]
+    fn extracts_task_site_and_operator_suffix() {
+        let parsed = parse_task_dir("20261203_PRT544_site_001_room_op02");
+        assert_eq!(parsed.task_code, "PRT-544");
+        assert_eq!(parsed.site_code, "site_001");
+        assert_eq!(parsed.operator_suffix, "op02");
+    }
+
+    #[test]
+    fn rejects_invalid_folder_dates_and_unrelated_suffixes() {
+        let parsed = parse_operate_time("20260230_142530_bad", 0, 0, "");
+        assert!(!parsed.valid);
+        let task = parse_task_dir("session_PRT-12_site-2_misc");
+        assert_eq!(task.operator_suffix, "");
+    }
 }
