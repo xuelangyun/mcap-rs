@@ -241,7 +241,13 @@ pub fn enrich(episode_id: &str, directory: &Path, topics: &[crate::mcap_reader::
     let first = topics.iter().map(|t| t.first_frame_ns).filter(|v| *v > 0).min().unwrap_or(0);
     let qc_start = metadata.get("qcStartTimeNs").and_then(Value::as_str).unwrap_or("");
     let operate = parse_operate_time(episode_id, first, 0, qc_start);
-    let task = parse_task_dir(episode_id);
+    // Go derives task metadata from the parent task directory, while the
+    // operation timestamp is derived from the episode directory name.
+    let task_dir = directory.parent()
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let task = parse_task_dir(&task_dir);
     metadata["operateTime"] = serde_json::to_value(operate).unwrap_or(Value::Null);
     metadata["taskDir"] = serde_json::to_value(task).unwrap_or(Value::Null);
     metadata
@@ -281,5 +287,17 @@ mod parsing_tests {
         assert!(!parsed.valid);
         let task = parse_task_dir("session_PRT-12_site-2_misc");
         assert_eq!(task.operator_suffix, "");
+    }
+
+    #[test]
+    fn enriches_task_metadata_from_parent_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let task_dir = root.path().join("PRT-544_site_001_room_op02");
+        let episode_dir = task_dir.join("20261203_142530_123");
+        fs::create_dir_all(&episode_dir).unwrap();
+        let metadata = enrich("20261203_142530_123", &episode_dir, &[]);
+        assert_eq!(metadata["taskDir"]["taskCode"], "PRT-544");
+        assert_eq!(metadata["taskDir"]["siteCode"], "site_001");
+        assert_eq!(metadata["taskDir"]["operatorSuffix"], "op02");
     }
 }
