@@ -490,13 +490,19 @@ mod tests {
 
     #[test]
     fn supports_cross_midnight_and_24_hour_end() {
-        let (rules, _) = parse_text("op01 22:00-02:00\nop02 20:00-24:00\n", "disk_txt").unwrap();
+        let (overnight, _) = parse_text("op01 22:00-02:00\n", "disk_txt").unwrap();
         assert_eq!(
-            assign_operator("", 1 * 3600, true, "", &rules).operator_code,
+            assign_operator("", 1 * 3600, true, "", &overnight).operator_code,
             "op01"
         );
         assert_eq!(
-            assign_operator("", 23 * 3600, true, "", &rules).operator_code,
+            assign_operator("", 23 * 3600, true, "", &overnight).operator_code,
+            "op01"
+        );
+
+        let (end_at_midnight, _) = parse_text("op02 20:00-24:00\n", "disk_txt").unwrap();
+        assert_eq!(
+            assign_operator("", 23 * 3600, true, "", &end_at_midnight).operator_code,
             "op02"
         );
     }
