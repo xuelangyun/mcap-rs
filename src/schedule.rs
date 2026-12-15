@@ -84,6 +84,7 @@ pub fn parse_text(content: &str, source: &str) -> Result<(Vec<Rule>, Vec<String>
         for range in split_range_list(&range_expr) {
             match parse_time_range(&range) {
                 Ok((start_minute, end_minute, start_text, end_text)) => rules.push(Rule {
+                    id: 0,
                     work_date: work_date.clone(),
                     operator_code: operator_code.to_string(),
                     start_minute,
