@@ -21,6 +21,7 @@
     paths: [],
     selectedTopic: "",
     filterMode: "all", // all | ok | error
+    detailStatusFilter: "", // 精确筛选 MCAP 扫描状态
     detailDurationSort: "", // "" | "ascending" | "descending"
     overviewDurationSort: "", // "" | "ascending" | "descending"
     durationMinSeconds: "",
@@ -47,8 +48,7 @@
     addPathBtn: document.getElementById("addPathBtn"),
     browseBtn: document.getElementById("browseBtn"),
     scanBtn: document.getElementById("scanBtn"),
-    controlsRow: document.getElementById("controlsRow"),
-    topicSelect: document.getElementById("topicSelect"),
+    detailStatusFilter: document.getElementById("detailStatusFilter"),
     minDurationInput: document.getElementById("minDurationInput"),
     maxDurationInput: document.getElementById("maxDurationInput"),
     clearDurationFilterBtn: document.getElementById("clearDurationFilterBtn"),
@@ -153,11 +153,6 @@
       renderResults();
     });
 
-    el.topicSelect.addEventListener("change", () => {
-      state.selectedTopic = el.topicSelect.value;
-      renderResults();
-    });
-
     for (const input of [el.minDurationInput, el.maxDurationInput]) {
       input.addEventListener("input", () => {
         state.durationMinSeconds = el.minDurationInput.value;
@@ -165,6 +160,11 @@
         renderResults();
       });
     }
+
+    el.detailStatusFilter.addEventListener("change", () => {
+      state.detailStatusFilter = el.detailStatusFilter.value;
+      renderResults();
+    });
 
     el.clearDurationFilterBtn.addEventListener("click", () => {
       state.filterMode = "all";
@@ -182,6 +182,8 @@
     for (const btn of [el.filterAllBtn, el.filterOkBtn, el.filterErrBtn]) {
       btn.addEventListener("click", () => {
         state.filterMode = btn.dataset.filter;
+        state.detailStatusFilter = "";
+        el.detailStatusFilter.value = "";
         for (const b of [el.filterAllBtn, el.filterOkBtn, el.filterErrBtn]) {
           b.classList.toggle("is-active", b === btn);
         }
@@ -347,6 +349,8 @@
       state.scanResult = data;
       state.selectedTopic = data.defaultTopic || (data.availableTopics && data.availableTopics[0]) || "";
       state.filterMode = "all";
+      state.detailStatusFilter = "";
+      el.detailStatusFilter.value = "";
       state.detailDurationSort = "";
       state.overviewDurationSort = "";
       state.durationMinSeconds = "";
@@ -359,7 +363,6 @@
         b.classList.toggle("is-active", b.dataset.filter === "all");
       }
 
-      populateTopicSelect(data.availableTopics || [], state.selectedTopic);
       renderResults();
     } catch (err) {
       showError(err.message || "扫描失败");
@@ -367,27 +370,6 @@
       el.scanBtn.disabled = false;
       el.scanBtn.textContent = "开始统计";
       el.browseBtn.disabled = false;
-    }
-  }
-
-  function populateTopicSelect(topics, selected) {
-    el.topicSelect.replaceChildren();
-    if (topics.length === 0) {
-      const opt = document.createElement("option");
-      opt.value = "";
-      opt.textContent = "未发现视频 Topic";
-      el.topicSelect.appendChild(opt);
-      el.topicSelect.disabled = true;
-      return;
-    }
-
-    el.topicSelect.disabled = false;
-    for (const topic of topics) {
-      const opt = document.createElement("option");
-      opt.value = topic;
-      opt.textContent = topic;
-      opt.selected = topic === selected;
-      el.topicSelect.appendChild(opt);
     }
   }
 
@@ -516,6 +498,7 @@
     }
 
     const filteredEntries = allEntries.filter((entry) => {
+      if (state.detailStatusFilter && entry.item.status !== state.detailStatusFilter) return false;
       if (state.filterMode === "ok" && entry.anomaly) return false;
       if (state.filterMode === "error" && !entry.anomaly) return false;
 
