@@ -1,4 +1,5 @@
 mod scanner;
+mod store;
 mod mcap_reader;
 mod video;
 
@@ -27,6 +28,7 @@ struct StateData {
     root: String,
     workers: usize,
     stop: Arc<Notify>,
+    store: Arc<store::Store>,
 }
 
 #[derive(Serialize)]
@@ -36,6 +38,9 @@ struct Config {
     os: &'static str,
     default_workers: usize,
     can_shutdown: bool,
+    db_enabled: bool,
+    db_path: String,
+    total_saved_episodes: i64,
 }
 
 #[derive(Deserialize)]
@@ -97,25 +102,30 @@ async fn main() -> anyhow::Result<()> {
     let mut addr = "127.0.0.1:0".to_string();
     let mut root = String::new();
     let mut workers = 1usize;
+    let mut db_path = "mcap-time.sqlite".to_string();
     let mut args = std::env::args().skip(1);
     while let Some(value) = args.next() {
         match value.as_str() {
             "-addr" => addr = args.next().unwrap_or(addr),
             "-root" => root = args.next().unwrap_or_default(),
             "-workers" => workers = args.next().and_then(|v| v.parse().ok()).unwrap_or(1),
+            "-db" => db_path = args.next().unwrap_or(db_path),
             "--help" => {
-                println!("mcap-time-rs [-addr ADDRESS] [-root PATH] [-workers N]");
+                println!("mcap-time-rs [-addr ADDRESS] [-root PATH] [-workers N] [-db PATH]");
                 return Ok(());
             }
             _ => {}
         }
     }
 
+    let store = Arc::new(store::Store::open(&db_path)?);
+    eprintln!("SQLite 统计数据库: {}", store.path());
     let stop = Arc::new(Notify::new());
-    let state = StateData { root, workers: workers.max(1), stop: stop.clone() };
+    let state = StateData { root, workers: workers.max(1), stop: stop.clone(), store };
     let app = Router::new()
         .route("/api/config", get(config))
         .route("/api/scan", post(scan))
+        .route("/api/stats/overview", get(stats_overview))
         .route("/api/fs/list", get(list_directories))
         .route("/api/fs/open", post(open_directory))
         .route("/api/fs/delete", post(delete_directory))
@@ -281,6 +291,9 @@ async fn config(State(state): State<StateData>, headers: HeaderMap) -> Json<Conf
         os: std::env::consts::OS,
         default_workers: state.workers,
         can_shutdown: loopback(&headers),
+        db_enabled: true,
+        db_path: state.store.path().to_string(),
+        total_saved_episodes: state.store.count_episodes().unwrap_or(0),
     })
 }
 
@@ -294,9 +307,23 @@ async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) 
         return (StatusCode::BAD_REQUEST, Json(ApiError { error: "请填写有效目录路径".into() })).into_response();
     }
     let workers = effective_scan_workers(request.workers, state.workers);
-    match tokio::task::spawn_blocking(move || scanner::scan_many(&paths, workers)).await {
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || {
+        let result = scanner::scan_many(&paths, workers)?;
+        store.save_scan_result(&result)?;
+        Ok::<_, anyhow::Error>(result)
+    }).await {
         Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
-        Ok(Err(error)) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
+        Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn stats_overview(State(state): State<StateData>) -> impl IntoResponse {
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.overview()).await {
+        Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
     }
 }

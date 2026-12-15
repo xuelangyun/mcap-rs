@@ -26,6 +26,13 @@ Rust 版本当前使用 Foxglove `mcap` crate 读取 Summary，并使用 mmap �
 
 这与 Go 版的 `ReadAt + readBuf/msgIdxBuf` 复用缓冲区实现不同：Rust 版本依赖操作系统 mmap / page cache 管理文件页和预读。是否在特定 SSD、文件规模和访问模式下更快，需要用同一批真实 MCAP 文件实测，不能仅凭实现方式推断。
 
+## SQLite 持久化（第一阶段）
+
+- 默认在当前工作目录创建 `mcap-time.sqlite`，可通过 `-db PATH` 指定数据库文件。
+- 扫描完成后在单个事务中保存扫描批次、单条数据摘要及全部视频 Topic 明细；按数据文件夹名 `episode_id` 增量 Upsert。
+- `GET /api/stats/overview` 提供数据库条数、正常/异常条数、主视频 Topic 累计时长和扫描批次数。
+- SQLite 使用 WAL、外键约束及 5 秒 busy timeout；扫描结果只有在数据库事务提交成功后才返回成功。
+
 ## 尚未完成的 Go 版功能
 
 - 完整 B 帧 PTS/DTS 对齐（当前以 MCAP LogTime 构造单调时间轴，异常/重复时间戳按中位帧间隔修正）。
