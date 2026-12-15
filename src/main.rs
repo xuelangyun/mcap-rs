@@ -7,7 +7,7 @@ mod export;
 mod video;
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, StatusCode, Uri},
     response::IntoResponse,
     routing::{get, post},
@@ -156,6 +156,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/stats/schedules/import", post(import_stats_schedules))
         .route("/api/stats/summary", get(stats_summary))
         .route("/api/stats/daily", get(stats_daily))
+        .route("/api/stats/episodes/{episode_id}", get(stats_episode_detail))
         .route("/api/stats/episodes", get(stats_episodes))
         .route("/api/stats/export/report.xlsx", get(stats_export))
         .route("/api/fs/list", get(list_directories))
@@ -457,6 +458,28 @@ async fn stats_episodes(
         Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
         Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn stats_episode_detail(
+    State(state): State<StateData>,
+    AxumPath(episode_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.query_episode_detail(&episode_id)).await {
+        Ok(Ok(Some(detail))) => (StatusCode::OK, Json(detail)).into_response(),
+        Ok(Ok(None)) => (
+            StatusCode::NOT_FOUND,
+            Json(ApiError { error: "未找到对应的数据记录".into() }),
+        ).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: error.to_string() }),
+        ).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: error.to_string() }),
+        ).into_response(),
     }
 }
 
