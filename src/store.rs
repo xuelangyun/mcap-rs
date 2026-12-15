@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection};
+use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Mutex, time::{SystemTime, UNIX_EPOCH}};
 
@@ -723,6 +723,82 @@ impl Store {
         })
     }
 
+    pub fn query_episode_detail(&self, episode_id: &str) -> Result<Option<serde_json::Value>> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let mut detail = connection.query_row(
+            "SELECT episode_id,path,group_name,scan_status,fin_file,file_size,
+                    global_duration_ns,primary_topic,primary_duration_ns,metadata_json,
+                    task_dir,task_code,task_name,qc_status,uploaded,inspector_username,device_sn,
+                    operate_time,operate_unix_ns,operate_date,operate_time_source,
+                    operator_code,operator_source,matched_schedule_rule,schedule_uncovered,
+                    schedule_warning,primary_frame_count,first_seen_at,last_seen_at
+             FROM episodes WHERE episode_id=?1",
+            [episode_id],
+            |row| {
+                let metadata_raw: String = row.get(9)?;
+                let metadata = serde_json::from_str::<serde_json::Value>(&metadata_raw)
+                    .unwrap_or_else(|_| serde_json::json!({ "raw": metadata_raw }));
+                let first_seen: i64 = row.get(27)?;
+                let last_seen: i64 = row.get(28)?;
+                let to_iso = |value: i64| chrono::DateTime::from_timestamp(value, 0)
+                    .map(|time| time.to_rfc3339()).unwrap_or_default();
+                Ok(serde_json::json!({
+                    "episodeId": row.get::<_, String>(0)?,
+                    "relativePath": row.get::<_, String>(1)?,
+                    "groupName": row.get::<_, String>(2)?,
+                    "scanStatus": row.get::<_, String>(3)?,
+                    "finFile": row.get::<_, String>(4)?,
+                    "finFileSize": row.get::<_, i64>(5)?,
+                    "globalDurationNs": row.get::<_, i64>(6)?,
+                    "primaryTopic": row.get::<_, String>(7)?,
+                    "primaryDurationNs": row.get::<_, i64>(8)?,
+                    "metadata": metadata,
+                    "metadataRaw": metadata_raw,
+                    "taskDir": row.get::<_, String>(10)?,
+                    "taskCode": row.get::<_, String>(11)?,
+                    "taskName": row.get::<_, String>(12)?,
+                    "qcStatus": row.get::<_, String>(13)?,
+                    "uploaded": row.get::<_, i64>(14)? == 1,
+                    "inspectorUsername": row.get::<_, String>(15)?,
+                    "deviceSn": row.get::<_, String>(16)?,
+                    "operateTime": row.get::<_, String>(17)?,
+                    "operateUnixNs": row.get::<_, i64>(18)?,
+                    "operateDate": row.get::<_, String>(19)?,
+                    "operateTimeSource": row.get::<_, String>(20)?,
+                    "operatorCode": row.get::<_, String>(21)?,
+                    "operatorSource": row.get::<_, String>(22)?,
+                    "matchedScheduleRule": row.get::<_, String>(23)?,
+                    "scheduleUncovered": row.get::<_, i64>(24)? == 1,
+                    "scheduleWarning": row.get::<_, String>(25)?,
+                    "primaryFrameCount": row.get::<_, i64>(26)?,
+                    "firstSeenAt": to_iso(first_seen),
+                    "lastSeenAt": to_iso(last_seen)
+                }))
+            },
+        ).optional()?;
+        let Some(ref mut value) = detail else { return Ok(None); };
+        let mut statement = connection.prepare(
+            "SELECT topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count
+             FROM episode_video_topics WHERE episode_id=?1
+             ORDER BY CASE WHEN topic=?2 THEN 0 ELSE 1 END, topic ASC"
+        )?;
+        let topics = statement.query_map(params![episode_id, value["primaryTopic"].as_str().unwrap_or("")], |row| {
+            Ok(serde_json::json!({
+                "topic": row.get::<_, String>(0)?,
+                "channelId": row.get::<_, i64>(1)?,
+                "schemaName": row.get::<_, String>(2)?,
+                "firstFrameNs": row.get::<_, i64>(3)?,
+                "endFrameNs": row.get::<_, i64>(4)?,
+                "durationNs": row.get::<_, i64>(5)?,
+                "frameCount": row.get::<_, i64>(6)?,
+                "isPrimary": row.get::<_, String>(0)? == value["primaryTopic"].as_str().unwrap_or("")
+            }))
+        })?;
+        let video_topics = topics.collect::<std::result::Result<Vec<_>, _>>()?;
+        value["videoTopics"] = serde_json::Value::Array(video_topics);
+        Ok(detail)
+    }
+
     pub fn query_stats_episodes(&self, filter: &StatsFilter) -> Result<StatsEpisodeResponse> {
         let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
         let (where_sql, args) = build_stats_where(filter);
@@ -960,6 +1036,21 @@ mod tests {
             assert_eq!(values.7, "op02");
             assert_eq!(values.8, 1_700_000_000);
         }
+    }
+
+    #[test]
+    fn returns_episode_detail_with_metadata_and_video_topics() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("detail.sqlite")).unwrap();
+        let result = sample_result_for_detail();
+        store.save_scan_result(&result).unwrap();
+        let detail = store.query_episode_detail("episode-detail").unwrap().unwrap();
+        assert_eq!(detail["episodeId"], "episode-detail");
+        assert_eq!(detail["metadata"]["qcStatus"], "pass");
+        assert_eq!(detail["videoTopics"][0]["topic"], "/cam_arm_l/color/video");
+        assert_eq!(detail["videoTopics"][0]["frameCount"], 12);
+        assert_eq!(detail["videoTopics"][0]["isPrimary"], true);
+        assert!(store.query_episode_detail("missing").unwrap().is_none());
     }
 
     #[test]
