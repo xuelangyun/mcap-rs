@@ -10,7 +10,7 @@ use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, StatusCode, Uri},
     response::IntoResponse,
-    routing::{get, post, put},
+    routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
