@@ -4,7 +4,7 @@
   const state = {
     page: 1, pageSize: 50, total: 0, loaded: false, controller: null,
     filter: { dateFrom: "", dateTo: "", operatorCode: "", taskCode: "", qcStatus: "", scanStatus: "", uploaded: "", keyword: "", onlyUncovered: false },
-    sortBy: "operateTime", sortOrder: "desc"
+    sortBy: "operateTime", sortOrder: "desc", scheduleRows: []
   };
   const el = {
     scanPanel: $("scanPanel"), statsPanel: $("statsPanel"), scanTab: $("tabScanBtn"), statsTab: $("tabStatsBtn"),
@@ -14,7 +14,13 @@
     uncovered: $("statsOnlyUncovered"), refresh: $("statsRefreshBtn"), reset: $("statsResetBtn"),
     error: $("statsErrorBanner"), schedule: $("statsScheduleBanner"), operators: $("statsOperatorsContainer"),
     episodes: $("statsEpisodesContainer"), heading: $("statsEpisodesHeading"), sort: $("statsSortSelect"),
-    export: $("statsExportBtn"), dailyChart: $("statsDailyChart"),
+    export: $("statsExportBtn"), scheduleManage: $("scheduleManageBtn"),
+    scheduleDialog: $("scheduleDialog"), scheduleClose: $("scheduleCloseBtn"),
+    scheduleImportText: $("scheduleImportText"), scheduleImportFile: $("scheduleImportFile"),
+    scheduleImportFileName: $("scheduleImportFileName"), scheduleImport: $("scheduleImportBtn"),
+    scheduleAdd: $("scheduleAddRowBtn"), scheduleSave: $("scheduleSaveBtn"),
+    scheduleRowsBody: $("scheduleRowsBody"), scheduleError: $("scheduleError"),
+    scheduleRuleCount: $("scheduleRuleCount"), dailyChart: $("statsDailyChart"),
     dailyContainer: $("statsDailyContainer"), dailyCount: $("statsDailyCount"),
     pageInfo: $("statsPageInfo"), prev: $("statsPrevBtn"), next: $("statsNextBtn"),
     totalDuration: $("statsTotalDuration"), totalMeta: $("statsTotalMeta"), passDuration: $("statsPassDuration"),
@@ -341,7 +347,145 @@
     el.statsTab.setAttribute("aria-selected", String(showStats));
     if (showStats && !state.loaded) load();
   }
+  async function openScheduleDialog() {
+    el.scheduleError.hidden = true;
+    el.scheduleDialog.showModal();
+    try {
+      const data = await getJson("/api/stats/schedules");
+      state.scheduleRows = (data.rules || []).map((rule) => ({
+        workDate: rule.workDate || "",
+        operatorCode: rule.operatorCode || "",
+        startText: rule.startText || "",
+        endText: rule.endText || "",
+        note: rule.note || ""
+      }));
+      renderScheduleRows();
+    } catch (error) {
+      el.scheduleError.textContent = error.message || "加载排班规则失败";
+      el.scheduleError.hidden = false;
+    }
+  }
+
+  function renderScheduleRows() {
+    el.scheduleRowsBody.replaceChildren();
+    state.scheduleRows.forEach((rule, index) => {
+      const row = document.createElement("tr");
+      const fields = [
+        ["workDate", "YYYY-MM-DD（默认留空）"],
+        ["operatorCode", "op01"],
+        ["startText", "08:00"],
+        ["endText", "12:00"],
+        ["note", "备注"]
+      ];
+      for (const [field, placeholder] of fields) {
+        const td = document.createElement("td");
+        const input = document.createElement("input");
+        input.type = "text";
+        input.value = rule[field] || "";
+        input.placeholder = placeholder;
+        input.setAttribute("aria-label", field);
+        input.addEventListener("input", () => { state.scheduleRows[index][field] = input.value; });
+        td.append(input);
+        row.append(td);
+      }
+      const action = document.createElement("td");
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "btn btn-ghost btn-sm";
+      remove.textContent = "删除";
+      remove.addEventListener("click", () => {
+        state.scheduleRows.splice(index, 1);
+        renderScheduleRows();
+      });
+      action.append(remove);
+      row.append(action);
+      el.scheduleRowsBody.append(row);
+    });
+    if (!state.scheduleRows.length) {
+      const row = document.createElement("tr");
+      const cell = document.createElement("td");
+      cell.colSpan = 6;
+      cell.className = "muted-text";
+      cell.textContent = "暂无数据库排班规则。";
+      row.append(cell);
+      el.scheduleRowsBody.append(row);
+    }
+    el.scheduleRuleCount.textContent = state.scheduleRows.length.toLocaleString() + " 条规则";
+  }
+
+  async function importScheduleText() {
+    el.scheduleError.hidden = true;
+    try {
+      const file = el.scheduleImportFile.files && el.scheduleImportFile.files[0];
+      const content = file ? await file.text() : el.scheduleImportText.value;
+      if (!content.trim()) throw new Error("请粘贴排班内容或选择 人员.txt 文件。");
+      const response = await fetch("/api/stats/schedules/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "导入排班失败");
+      state.scheduleRows = (data.rules || []).map((rule) => ({
+        workDate: rule.workDate || "",
+        operatorCode: rule.operatorCode || "",
+        startText: rule.startText || "",
+        endText: rule.endText || "",
+        note: rule.note || ""
+      }));
+      renderScheduleRows();
+      const warnings = data.warnings || [];
+      el.scheduleError.hidden = warnings.length === 0;
+      el.scheduleError.textContent = warnings.length
+        ? "已导入有效规则，但存在格式告警：" + warnings.join("；")
+        : "";
+      el.scheduleImportText.value = "";
+      el.scheduleImportFile.value = "";
+      el.scheduleImportFileName.textContent = "未选择文件";
+    } catch (error) {
+      el.scheduleError.textContent = error.message || "导入排班失败";
+      el.scheduleError.hidden = false;
+    }
+  }
+
+  async function saveScheduleRows() {
+    el.scheduleError.hidden = true;
+    try {
+      const response = await fetch("/api/stats/schedules", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rules: state.scheduleRows })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "保存排班规则失败");
+      state.scheduleRows = (data.rules || []).map((rule) => ({
+        workDate: rule.workDate || "",
+        operatorCode: rule.operatorCode || "",
+        startText: rule.startText || "",
+        endText: rule.endText || "",
+        note: rule.note || ""
+      }));
+      renderScheduleRows();
+      el.scheduleDialog.close();
+    } catch (error) {
+      el.scheduleError.textContent = error.message || "保存排班规则失败";
+      el.scheduleError.hidden = false;
+    }
+  }
+
   function init() {
+    el.scheduleManage.addEventListener("click", openScheduleDialog);
+    el.scheduleClose.addEventListener("click", () => el.scheduleDialog.close());
+    el.scheduleAdd.addEventListener("click", () => {
+      state.scheduleRows.push({ workDate: "", operatorCode: "", startText: "", endText: "", note: "" });
+      renderScheduleRows();
+    });
+    el.scheduleImport.addEventListener("click", importScheduleText);
+    el.scheduleImportFile.addEventListener("change", () => {
+      const file = el.scheduleImportFile.files && el.scheduleImportFile.files[0];
+      el.scheduleImportFileName.textContent = file ? file.name : "未选择文件";
+    });
+    el.scheduleSave.addEventListener("click", saveScheduleRows);
     el.scanTab.addEventListener("click", () => switchTab(false));
     el.statsTab.addEventListener("click", () => switchTab(true));
     el.form.addEventListener("submit", (event) => { event.preventDefault(); state.page = 1; load(); });
