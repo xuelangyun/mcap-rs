@@ -4,7 +4,7 @@ mod video;
 
 use axum::{
     extract::{Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode, Uri},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
@@ -16,7 +16,11 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::Notify;
-use tower_http::services::ServeDir;
+
+const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
+const APP_JS: &[u8] = include_bytes!("../web/app.js");
+const STYLE_CSS: &[u8] = include_bytes!("../web/style.css");
+const ICON_SVG: &[u8] = include_bytes!("../web/icon.svg");
 
 #[derive(Clone)]
 struct StateData {
@@ -118,7 +122,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/shutdown", post(shutdown))
         .route("/api/video/probe", get(video::probe))
         .route("/api/video/play", get(video::play))
-        .fallback_service(ServeDir::new("web").append_index_html_on_directories(true))
+        .fallback(serve_embedded)
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -151,6 +155,27 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+
+async fn serve_embedded(uri: Uri) -> impl IntoResponse {
+    let requested = uri.path().trim_start_matches('/');
+    let path = if requested.is_empty() { "index.html" } else { requested };
+    let asset: Option<(&'static [u8], &'static str)> = match path {
+        "index.html" => Some((INDEX_HTML, "text/html; charset=utf-8")),
+        "app.js" => Some((APP_JS, "text/javascript; charset=utf-8")),
+        "style.css" => Some((STYLE_CSS, "text/css; charset=utf-8")),
+        "icon.svg" => Some((ICON_SVG, "image/svg+xml")),
+        _ => None,
+    };
+
+    match asset {
+        Some((body, content_type)) => (
+            [(header::CONTENT_TYPE, content_type)],
+            body,
+        ).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn shutdown_signal(stop: Arc<Notify>) {
