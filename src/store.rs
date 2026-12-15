@@ -53,6 +53,14 @@ impl Store {
                primary_topic TEXT NOT NULL DEFAULT '',
                primary_duration_ns INTEGER NOT NULL DEFAULT 0,
                metadata_json TEXT NOT NULL DEFAULT '{}',
+               operate_time TEXT NOT NULL DEFAULT '',
+               operate_date TEXT NOT NULL DEFAULT '',
+               operate_time_source TEXT NOT NULL DEFAULT '',
+               operator_code TEXT NOT NULL DEFAULT '',
+               operator_source TEXT NOT NULL DEFAULT '',
+               matched_schedule_rule TEXT NOT NULL DEFAULT '',
+               schedule_uncovered INTEGER NOT NULL DEFAULT 0,
+               schedule_warning TEXT NOT NULL DEFAULT '',
                first_seen_at INTEGER NOT NULL,
                last_seen_at INTEGER NOT NULL
              );
@@ -82,6 +90,33 @@ impl Store {
                 [],
             )?;
         }
+        // Add assignment columns to databases created by earlier Rust versions.
+        for (name, definition) in [
+            ("operate_time", "TEXT NOT NULL DEFAULT ''"),
+            ("operate_date", "TEXT NOT NULL DEFAULT ''"),
+            ("operate_time_source", "TEXT NOT NULL DEFAULT ''"),
+            ("operator_code", "TEXT NOT NULL DEFAULT ''"),
+            ("operator_source", "TEXT NOT NULL DEFAULT ''"),
+            ("matched_schedule_rule", "TEXT NOT NULL DEFAULT ''"),
+            ("schedule_uncovered", "INTEGER NOT NULL DEFAULT 0"),
+            ("schedule_warning", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            let exists: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name=?1",
+                [name],
+                |row| row.get(0),
+            )?;
+            if exists == 0 {
+                connection.execute_batch(&format!(
+                    "ALTER TABLE episodes ADD COLUMN {name} {definition}"
+                ))?;
+            }
+        }
+        connection.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_episodes_operator ON episodes(operator_code);
+             CREATE INDEX IF NOT EXISTS idx_episodes_operate_date ON episodes(operate_date);
+             CREATE INDEX IF NOT EXISTS idx_episodes_schedule_uncovered ON episodes(schedule_uncovered);"
+        )?;
 
         Ok(Self {
             connection: Mutex::new(connection),
@@ -118,14 +153,21 @@ impl Store {
             let mut episode_stmt = tx.prepare(
                 "INSERT INTO episodes(
                    episode_id,path,group_name,scan_status,fin_file,file_size,
-                   global_duration_ns,primary_topic,primary_duration_ns,metadata_json,first_seen_at,last_seen_at
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)
+                   global_duration_ns,primary_topic,primary_duration_ns,metadata_json,
+                   operate_time,operate_date,operate_time_source,operator_code,operator_source,
+                   matched_schedule_rule,schedule_uncovered,schedule_warning,first_seen_at,last_seen_at
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?19)
                  ON CONFLICT(episode_id) DO UPDATE SET
                    path=excluded.path,group_name=excluded.group_name,
                    scan_status=excluded.scan_status,fin_file=excluded.fin_file,
                    file_size=excluded.file_size,global_duration_ns=excluded.global_duration_ns,
                    primary_topic=excluded.primary_topic,primary_duration_ns=excluded.primary_duration_ns,
-                   metadata_json=excluded.metadata_json,last_seen_at=excluded.last_seen_at"
+                   metadata_json=excluded.metadata_json,
+                   operate_time=excluded.operate_time,operate_date=excluded.operate_date,
+                   operate_time_source=excluded.operate_time_source,operator_code=excluded.operator_code,
+                   operator_source=excluded.operator_source,matched_schedule_rule=excluded.matched_schedule_rule,
+                   schedule_uncovered=excluded.schedule_uncovered,schedule_warning=excluded.schedule_warning,
+                   last_seen_at=excluded.last_seen_at"
             )?;
             let mut topic_stmt = tx.prepare(
                 "INSERT INTO episode_video_topics(
@@ -140,6 +182,15 @@ impl Store {
                         .or_else(|| item.video_topics.first());
                     let primary_topic = primary.map(|topic| topic.topic.as_str()).unwrap_or("");
                     let primary_duration = primary.map(|topic| topic.duration_ns).unwrap_or(0);
+                    let operate = item.qc_metadata.get("operateTime");
+                    let operate_time = operate.and_then(|v| v.get("operateTime")).and_then(|v| v.as_str()).unwrap_or("");
+                    let operate_date = operate.and_then(|v| v.get("operateDate")).and_then(|v| v.as_str()).unwrap_or("");
+                    let operate_time_source = operate.and_then(|v| v.get("timeSource")).and_then(|v| v.as_str()).unwrap_or("");
+                    let operator_code = item.qc_metadata.get("operatorCode").and_then(|v| v.as_str()).unwrap_or("");
+                    let operator_source = item.qc_metadata.get("operatorSource").and_then(|v| v.as_str()).unwrap_or("");
+                    let matched_schedule_rule = item.qc_metadata.get("matchedScheduleRule").and_then(|v| v.as_str()).unwrap_or("");
+                    let schedule_uncovered = item.qc_metadata.get("scheduleUncovered").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let schedule_warning = item.qc_metadata.get("scheduleWarning").and_then(|v| v.as_str()).unwrap_or("");
                     episode_stmt.execute(params![
                         item.name, item.path, group.name, item.status,
                         item.fin_files.first().map(String::as_str).unwrap_or(""),
@@ -148,7 +199,9 @@ impl Store {
                         primary_topic,
                         primary_duration.min(i64::MAX as u64) as i64,
                         serde_json::to_string(&item.qc_metadata)?,
-                        now
+                        operate_time, operate_date, operate_time_source,
+                        operator_code, operator_source, matched_schedule_rule,
+                        i64::from(schedule_uncovered), schedule_warning, now
                     ])?;
                     tx.execute(
                         "DELETE FROM episode_video_topics WHERE episode_id=?1",
