@@ -201,7 +201,7 @@ impl Store {
                         serde_json::to_string(&item.qc_metadata)?,
                         operate_time, operate_date, operate_time_source,
                         operator_code, operator_source, matched_schedule_rule,
-                        i64::from(schedule_uncovered), schedule_warning, now
+                        if schedule_uncovered { 1i64 } else { 0i64 }, schedule_warning, now
                     ])?;
                     tx.execute(
                         "DELETE FROM episode_video_topics WHERE episode_id=?1",
