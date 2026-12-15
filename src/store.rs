@@ -126,6 +126,100 @@ pub struct StatsEpisodeResponse {
     pub items: Vec<StatsEpisodeItem>,
 }
 
+fn json_text<'a>(value: &'a serde_json::Value, path: &[&str]) -> &'a str {
+    let mut current = value;
+    for key in path {
+        let Some(next) = current.get(*key) else { return ""; };
+        current = next;
+    }
+    current.as_str().unwrap_or("")
+}
+
+fn backfill_stats_columns(connection: &Connection) -> Result<()> {
+    let records = {
+        let mut statement = connection.prepare(
+            "SELECT episode_id,path,metadata_json,primary_topic FROM episodes"
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+
+    let mut update = connection.prepare(
+        "UPDATE episodes SET
+            task_dir=CASE WHEN task_dir='' THEN ?2 ELSE task_dir END,
+            task_code=CASE WHEN task_code='' THEN ?3 ELSE task_code END,
+            task_name=CASE WHEN task_name='' THEN ?4 ELSE task_name END,
+            qc_status=CASE WHEN qc_status='pending' THEN ?5 ELSE qc_status END,
+            uploaded=CASE WHEN uploaded=0 THEN ?6 ELSE uploaded END,
+            inspector_username=CASE WHEN inspector_username='' THEN ?7 ELSE inspector_username END,
+            device_sn=CASE WHEN device_sn='' THEN ?8 ELSE device_sn END,
+            operate_time=CASE WHEN operate_time='' THEN ?9 ELSE operate_time END,
+            operate_unix_ns=CASE WHEN operate_unix_ns=0 THEN ?10 ELSE operate_unix_ns END,
+            operate_date=CASE WHEN operate_date='' THEN ?11 ELSE operate_date END,
+            operate_time_source=CASE WHEN operate_time_source='' THEN ?12 ELSE operate_time_source END,
+            operator_code=CASE WHEN operator_code='' THEN ?13 ELSE operator_code END,
+            operator_source=CASE WHEN operator_source='' THEN ?14 ELSE operator_source END,
+            matched_schedule_rule=CASE WHEN matched_schedule_rule='' THEN ?15 ELSE matched_schedule_rule END,
+            schedule_uncovered=CASE WHEN schedule_uncovered=0 THEN ?16 ELSE schedule_uncovered END,
+            schedule_warning=CASE WHEN schedule_warning='' THEN ?17 ELSE schedule_warning END,
+            primary_frame_count=CASE WHEN primary_frame_count=0 THEN
+                COALESCE((SELECT frame_count FROM episode_video_topics
+                          WHERE episode_id=?1 AND topic=?18),0)
+                ELSE primary_frame_count END
+         WHERE episode_id=?1"
+    )?;
+
+    for (episode_id, path, metadata_json, primary_topic) in records {
+        let metadata: serde_json::Value = serde_json::from_str(&metadata_json).unwrap_or_default();
+        let operate = metadata.get("operateTime").cloned().unwrap_or_default();
+        let task_dir = Path::new(&path).parent()
+            .and_then(Path::file_name)
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let task_code = json_text(&metadata, &["taskDir", "taskCode"]);
+        let task_code = if task_code.is_empty() {
+            json_text(&metadata, &["taskId"])
+        } else { task_code };
+        let qc_status = {
+            let value = json_text(&metadata, &["qcStatus"]);
+            if value.is_empty() { "pending" } else { value }
+        };
+        let uploaded = metadata.get("uploaded").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let schedule_uncovered = metadata.get("scheduleUncovered")
+            .and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let operate_unix_ns = operate.get("operateUnixNs")
+            .and_then(serde_json::Value::as_i64).unwrap_or(0);
+        update.execute(params![
+            episode_id,
+            task_dir,
+            task_code,
+            json_text(&metadata, &["taskName"]),
+            qc_status,
+            if uploaded { 1i64 } else { 0i64 },
+            json_text(&metadata, &["inspector", "username"]),
+            json_text(&metadata, &["meta", "device_sn"]),
+            json_text(&operate, &["operateTime"]),
+            operate_unix_ns,
+            json_text(&operate, &["operateDate"]),
+            json_text(&operate, &["timeSource"]),
+            json_text(&metadata, &["operatorCode"]),
+            json_text(&metadata, &["operatorSource"]),
+            json_text(&metadata, &["matchedScheduleRule"]),
+            if schedule_uncovered { 1i64 } else { 0i64 },
+            json_text(&metadata, &["scheduleWarning"]),
+            primary_topic
+        ])?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -243,6 +337,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_episodes_qc_status ON episodes(qc_status);
              CREATE INDEX IF NOT EXISTS idx_episodes_schedule_uncovered ON episodes(schedule_uncovered);"
         )?;
+        backfill_stats_columns(&connection)?;
 
         Ok(Self {
             connection: Mutex::new(connection),
@@ -648,6 +743,68 @@ mod tests {
         assert_eq!(store.count_episodes().unwrap(), 0);
         assert_eq!(store.overview().unwrap(), Overview::default());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn backfills_legacy_metadata_into_statistics_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("stats.sqlite")).unwrap();
+        {
+            let connection = store.connection.lock().unwrap();
+            connection.execute(
+                "INSERT INTO episodes(
+                    episode_id,path,group_name,scan_status,primary_topic,metadata_json,
+                    first_seen_at,last_seen_at
+                ) VALUES(?1,?2,'group','ok','/cam/video',?3,1,1)",
+                params![
+                    "episode-legacy",
+                    "/data/data_original/PRT-544_site_001_op02/episode-legacy",
+                    serde_json::json!({
+                        "qcStatus": "pass",
+                        "uploaded": true,
+                        "taskName": "整理任务",
+                        "taskDir": {"taskCode":"PRT-544"},
+                        "inspector": {"username":"qc-user"},
+                        "meta": {"device_sn":"SN-01"},
+                        "operateTime": {
+                            "operateTime":"2026-12-01 08:00:00.000",
+                            "operateUnixNs": 1_700_000_000_i64,
+                            "operateDate":"2026-12-01",
+                            "timeSource":"folder_name"
+                        },
+                        "operatorCode":"op02",
+                        "operatorSource":"disk_schedule",
+                        "matchedScheduleRule":"op02 08:00-12:00",
+                        "scheduleUncovered":false,
+                        "scheduleWarning":""
+                    }).to_string()
+                ],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO episode_video_topics(
+                    episode_id,topic,channel_id,frame_count
+                ) VALUES('episode-legacy','/cam/video',1,99)",
+                [],
+            ).unwrap();
+            backfill_stats_columns(&connection).unwrap();
+            let values: (String,String,String,i64,i64,String,String,String,i64) = connection.query_row(
+                "SELECT task_dir,task_code,task_name,uploaded,primary_frame_count,
+                        inspector_username,device_sn,operator_code,operate_unix_ns
+                 FROM episodes WHERE episode_id='episode-legacy'",
+                [],
+                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,
+                          row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?))
+            ).unwrap();
+            assert_eq!(values.0, "PRT-544_site_001_op02");
+            assert_eq!(values.1, "PRT-544");
+            assert_eq!(values.2, "整理任务");
+            assert_eq!(values.3, 1);
+            assert_eq!(values.4, 99);
+            assert_eq!(values.5, "qc-user");
+            assert_eq!(values.6, "SN-01");
+            assert_eq!(values.7, "op02");
+            assert_eq!(values.8, 1_700_000_000);
+        }
     }
 
     #[test]
