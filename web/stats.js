@@ -2,7 +2,7 @@
   "use strict";
   const $ = (id) => document.getElementById(id);
   const state = {
-    page: 1, pageSize: 50, total: 0, loaded: false, controller: null,
+    page: 1, pageSize: 50, total: 0, loaded: false, controller: null, detailController: null,
     filter: { dateFrom: "", dateTo: "", operatorCode: "", taskCode: "", qcStatus: "", scanStatus: "", uploaded: "", keyword: "", onlyUncovered: false },
     sortBy: "operateTime", sortOrder: "desc", scheduleRows: []
   };
@@ -22,6 +22,9 @@
     scheduleRowsBody: $("scheduleRowsBody"), scheduleError: $("scheduleError"),
     scheduleRuleCount: $("scheduleRuleCount"), dailyChart: $("statsDailyChart"),
     dailyContainer: $("statsDailyContainer"), dailyCount: $("statsDailyCount"),
+    detailDialog: $("episodeDetailDialog"), detailTitle: $("episodeDetailTitle"),
+    detailPath: $("episodeDetailPath"), detailBody: $("episodeDetailBody"),
+    detailClose: $("episodeDetailClose"),
     pageInfo: $("statsPageInfo"), prev: $("statsPrevBtn"), next: $("statsNextBtn"),
     totalDuration: $("statsTotalDuration"), totalMeta: $("statsTotalMeta"), passDuration: $("statsPassDuration"),
     passMeta: $("statsPassMeta"), failDuration: $("statsFailDuration"), failMeta: $("statsFailMeta"),
@@ -318,7 +321,7 @@
       const p = document.createElement("p"); p.className = "results-empty-note"; p.textContent = "当前筛选条件下没有数据。";
       el.episodes.append(p); return;
     }
-    const t = table(["操作时间", "采集人员", "任务", "质检状态", "扫描状态", "主视频时长", "帧数", "上传", "文件大小", "排班提醒"]);
+    const t = table(["操作时间", "采集人员", "任务", "质检状态", "扫描状态", "主视频时长", "帧数", "上传", "文件大小", "排班提醒", "详情"]);
     items.forEach((item) => {
       const tr = document.createElement("tr");
       cell(tr, item.operateTime || item.operateDate || "-");
@@ -333,11 +336,157 @@
       cell(tr, bytes(item.finFileSize), true);
       const warn = cell(tr, item.scheduleWarning || "-", false, item.scheduleWarning || "");
       if (item.scheduleWarning) warn.classList.add("stats-warning-text");
+      const action = document.createElement("td");
+      const detailButton = document.createElement("button");
+      detailButton.type = "button";
+      detailButton.className = "btn btn-secondary btn-sm";
+      detailButton.textContent = "详情";
+      detailButton.addEventListener("click", () => openEpisodeDetail(item.episodeId));
+      action.append(detailButton);
+      tr.append(action);
       tr.title = item.relativePath || "";
       t.tBodies[0].append(tr);
     });
     el.episodes.append(t);
   }
+  function detailField(label, value) {
+    const item = document.createElement("div");
+    item.className = "episode-detail-field";
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    dd.textContent = value === null || value === undefined || value === "" ? "-" : String(value);
+    item.append(dt, dd);
+    return item;
+  }
+
+  function renderEpisodeDetail(detail) {
+    el.detailBody.replaceChildren();
+    const metadata = detail.metadata || {};
+    const sections = [
+      ["基本信息", [
+        ["数据 ID", detail.episodeId], ["目录路径", detail.relativePath],
+        ["所属分组", detail.groupName], ["FIN 文件", detail.finFile],
+        ["文件大小", bytes(detail.finFileSize)], ["扫描状态", detail.scanStatus],
+        ["全局时长", hms(detail.globalDurationNs)], ["主视频 Topic", detail.primaryTopic],
+        ["主视频时长", hms(detail.primaryDurationNs)],
+        ["主视频帧数", Number(detail.primaryFrameCount || 0).toLocaleString()]
+      ]],
+      ["人员与任务", [
+        ["操作时间", detail.operateTime || detail.operateDate],
+        ["操作时间来源", detail.operateTimeSource],
+        ["采集人员", detail.operatorCode], ["人员归属来源", detail.operatorSource],
+        ["匹配排班规则", detail.matchedScheduleRule],
+        ["排班未覆盖", detail.scheduleUncovered ? "是" : "否"],
+        ["排班提醒", detail.scheduleWarning],
+        ["任务目录", detail.taskDir], ["任务编号", detail.taskCode],
+        ["任务名称", detail.taskName], ["质检员", detail.inspectorUsername],
+        ["设备 SN", detail.deviceSn]
+      ]],
+      ["质检与上传", [
+        ["质检状态", detail.qcStatus],
+        ["上传状态", detail.uploaded ? "已上传" : "未上传"],
+        ["质检状态来源", metadata.qcStatusSource],
+        ["存在 .qc_pass", metadata.hasPassMarker ? "是" : "否"],
+        ["存在 .qc_fail", metadata.hasFailMarker ? "是" : "否"],
+        ["存在 qc_record.json", metadata.hasQcRecord ? "是" : "否"],
+        ["存在 meta.json", metadata.hasMetaJson ? "是" : "否"],
+        ["存在 meta.before-qc.json", metadata.hasMetaBeforeQc ? "是" : "否"],
+        ["存在 metadata.yaml", metadata.hasMetadataYaml ? "是" : "否"],
+        ["存在上传回执", metadata.hasUploadReceipt ? "是" : "否"]
+      ]],
+      ["扫描记录", [
+        ["首次入库", detail.firstSeenAt], ["最近扫描", detail.lastSeenAt],
+        ["扫描路径", detail.relativePath]
+      ]]
+    ];
+    for (const [title, fields] of sections) {
+      const section = document.createElement("section");
+      section.className = "episode-detail-card";
+      const heading = document.createElement("h3");
+      heading.textContent = title;
+      const list = document.createElement("dl");
+      list.className = "episode-detail-grid";
+      for (const [label, value] of fields) list.append(detailField(label, value));
+      section.append(heading, list);
+      el.detailBody.append(section);
+    }
+
+    const topics = document.createElement("section");
+    topics.className = "episode-detail-card";
+    const topicHeading = document.createElement("h3");
+    topicHeading.textContent = "视频 Topic 明细";
+    topics.append(topicHeading);
+    const topicRows = detail.videoTopics || [];
+    if (topicRows.length) {
+      const wrapper = document.createElement("div");
+      wrapper.className = "episode-detail-topic-wrap";
+      const tableEl = document.createElement("table");
+      tableEl.className = "episode-detail-topic-table";
+      const thead = document.createElement("thead");
+      const headRow = document.createElement("tr");
+      for (const label of ["Topic", "Channel ID", "Schema", "首帧时间(ns)", "末帧时间(ns)", "时长", "帧数", "主视频"]) {
+        const th = document.createElement("th"); th.textContent = label; headRow.append(th);
+      }
+      thead.append(headRow);
+      const tbody = document.createElement("tbody");
+      for (const topic of topicRows) {
+        const row = document.createElement("tr");
+        const values = [
+          topic.topic, topic.channelId, topic.schemaName, topic.firstFrameNs,
+          topic.endFrameNs, hms(topic.durationNs), Number(topic.frameCount || 0).toLocaleString(),
+          topic.isPrimary ? "是" : "否"
+        ];
+        for (const value of values) {
+          const td = document.createElement("td"); td.textContent = value === undefined ? "-" : String(value);
+          row.append(td);
+        }
+        tbody.append(row);
+      }
+      tableEl.append(thead, tbody); wrapper.append(tableEl); topics.append(wrapper);
+    } else {
+      const empty = document.createElement("p"); empty.className = "muted-text";
+      empty.textContent = "没有保存视频 Topic 信息。"; topics.append(empty);
+    }
+    el.detailBody.append(topics);
+
+    const raw = document.createElement("details");
+    raw.className = "episode-detail-card episode-detail-raw";
+    const summary = document.createElement("summary");
+    summary.textContent = "完整原始元数据 JSON";
+    const pre = document.createElement("pre");
+    pre.textContent = JSON.stringify(metadata, null, 2);
+    raw.append(summary, pre);
+    el.detailBody.append(raw);
+  }
+
+  async function openEpisodeDetail(episodeId) {
+    if (state.detailController) state.detailController.abort();
+    const controller = new AbortController();
+    state.detailController = controller;
+    el.detailTitle.textContent = "单条数据完整详情 · " + episodeId;
+    el.detailPath.textContent = "正在加载…";
+    el.detailBody.replaceChildren();
+    const loading = document.createElement("p");
+    loading.className = "muted-text"; loading.textContent = "正在读取 SQLite 记录…";
+    el.detailBody.append(loading);
+    if (!el.detailDialog.open) el.detailDialog.showModal();
+    try {
+      const detail = await getJson("/api/stats/episodes/" + encodeURIComponent(episodeId), controller.signal);
+      if (state.detailController !== controller) return;
+      el.detailPath.textContent = detail.relativePath || "";
+      renderEpisodeDetail(detail);
+    } catch (error) {
+      if (error.name === "AbortError" || state.detailController !== controller) return;
+      el.detailBody.replaceChildren();
+      const message = document.createElement("p");
+      message.className = "error-banner"; message.textContent = error.message || "读取详情失败";
+      el.detailBody.append(message);
+    } finally {
+      if (state.detailController === controller) state.detailController = null;
+    }
+  }
+
   function switchTab(showStats) {
     el.scanPanel.hidden = showStats;
     el.statsPanel.hidden = !showStats;
@@ -474,6 +623,11 @@
   }
 
   function init() {
+    el.detailClose.addEventListener("click", () => el.detailDialog.close());
+    el.detailDialog.addEventListener("close", () => {
+      if (state.detailController) state.detailController.abort();
+      state.detailController = null;
+    });
     el.scheduleManage.addEventListener("click", openScheduleDialog);
     el.scheduleClose.addEventListener("click", () => el.scheduleDialog.close());
     el.scheduleAdd.addEventListener("click", () => {
