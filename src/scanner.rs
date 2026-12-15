@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::{collections::BTreeSet,fs,path::{Path,PathBuf},time::Instant};
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub global_duration_ns:u64,pub video_topics:Vec<TopicDuration>,pub qc_metadata:serde_json::Value,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Group{pub name:String,pub path:String,pub root_path:String,pub level:String,pub is_empty:bool,pub items:Vec<Item>}
-#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct ResultData{pub root_path:String,pub level:String,pub elapsed_ms:u128,pub workers:usize,pub available_topics:Vec<String>,pub default_topic:String,pub groups:Vec<Group>}
+#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct ResultData{pub root_path:String,pub level:String,pub elapsed_ms:u128,pub workers:usize,pub available_topics:Vec<String>,pub default_topic:String,pub groups:Vec<Group>,pub schedule_info:String,pub schedule_uncovered_count:usize,pub schedule_warnings:Vec<serde_json::Value>}
 fn fin(n:&str)->bool{n=="FIN.mcap"||n.ends_with(".FIN.mcap")}
 fn base(p:&Path)->String{p.file_name().unwrap_or_default().to_string_lossy().to_string()}
 // Directory planning records each item's FIN file and diagnostics once. The scan phase
@@ -161,10 +161,10 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
 }
 
 fn scan_item(mut item: Item) -> Item {
-    item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics);
     if let Some(error) = item.scan_error.take() {
         item.status = "invalid_mcap".into();
         item.error_message = format!("读取目录失败: {error}");
+        item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics);
         return item;
     }
 
@@ -177,6 +177,7 @@ fn scan_item(mut item: Item) -> Item {
         } else {
             "未找到 *.FIN.mcap".into()
         };
+        item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics);
         return item;
     };
 
@@ -197,6 +198,9 @@ fn scan_item(mut item: Item) -> Item {
             }
         }
     }
+    // Enrich after MCAP inspection so the first video frame can be used as a
+    // fallback operation timestamp when the folder name has no timestamp.
+    item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics);
     item
 }
 
@@ -276,6 +280,9 @@ pub fn scan_many(paths: &[PathBuf], workers: usize) -> anyhow::Result<ResultData
         available_topics,
         default_topic,
         groups,
+        schedule_info: String::new(),
+        schedule_uncovered_count: 0,
+        schedule_warnings: Vec::new(),
     })
 }
 #[cfg(test)]
