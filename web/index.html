@@ -9,6 +9,14 @@
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+  <header class="page-header">
+    <div class="header-inner">
+      <div class="header-brand">MCAP Time</div>
+      <div class="header-actions">
+        <button type="button" id="exitBtn" class="btn btn-ghost btn-sm" hidden>安全退出</button>
+      </div>
+    </div>
+  </header>
   <main class="container">
     <section class="toolbar-card" aria-label="扫描与筛选控制">
       <search>
@@ -30,16 +38,9 @@
           </div>
           <div class="scan-actions">
             <button type="submit" id="scanBtn" class="btn btn-primary">开始统计</button>
-            <button type="button" id="exitBtn" class="btn btn-ghost btn-sm" hidden>安全退出</button>
           </div>
         </form>
       </search>
-
-      <div class="controls-row" id="controlsRow" hidden>
-        <div class="topic-picker">
-          <select id="topicSelect" aria-label="选择视频流"></select>
-        </div>
-      </div>
 
       <p class="error-banner" id="errorBanner" role="alert" hidden></p>
       <p class="status-notice" id="statusNotice" aria-live="polite" hidden></p>
@@ -84,6 +85,17 @@
               <button type="button" class="chip-btn is-active" data-filter="all" id="filterAllBtn">全部 (<span id="countAll">0</span>)</button>
               <button type="button" class="chip-btn" data-filter="ok" id="filterOkBtn">正常 (<span id="countOk">0</span>)</button>
               <button type="button" class="chip-btn" data-filter="error" id="filterErrBtn">异常 (<span id="countErr">0</span>)</button>
+            </div>
+            <div class="status-filter-control" role="group" aria-label="按 MCAP 状态筛选">
+              <label for="detailStatusFilter" class="inline-label">具体状态</label>
+              <select id="detailStatusFilter" aria-label="具体 MCAP 状态">
+                <option value="">全部状态</option>
+                <option value="ok">正常</option>
+                <option value="missing_fin">缺失 FIN</option>
+                <option value="multi_fin">多 FIN 告警</option>
+                <option value="invalid_mcap">MCAP 异常</option>
+                <option value="no_video_topic">无视频 Topic</option>
+              </select>
             </div>
             <div class="duration-controls" role="group" aria-label="按时长秒数筛选">
               <label for="minDurationInput" class="inline-label">秒数</label>
