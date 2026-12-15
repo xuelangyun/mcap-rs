@@ -205,9 +205,9 @@ pub fn parse_operate_time(episode_id: &str, first_frame_ns: u64, global_start_ns
 fn token_after_marker<'a>(value: &'a str, marker: &str) -> Option<&'a str> {
     let lower = value.to_ascii_lowercase();
     let idx = lower.find(marker)?;
-    let tail = &value[idx + marker.len()..];
-    let digits: String = tail.trim_start_matches(['_', '-']).chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() { None } else { Some(&tail[tail.len() - digits.len()..]) }
+    let tail = value[idx + marker.len()..].trim_start_matches(['_', '-']);
+    let digits_len = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 { None } else { Some(&tail[..digits_len]) }
 }
 
 pub fn parse_task_dir(task_dir: &str) -> TaskDirInfo {
