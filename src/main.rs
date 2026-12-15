@@ -3,6 +3,7 @@ mod store;
 mod mcap_reader;
 mod qcmeta;
 mod schedule;
+mod export;
 mod video;
 
 use axum::{
@@ -130,7 +131,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/scan", post(scan))
         .route("/api/stats/overview", get(stats_overview))
         .route("/api/stats/summary", get(stats_summary))
+        .route("/api/stats/daily", get(stats_daily))
         .route("/api/stats/episodes", get(stats_episodes))
+        .route("/api/stats/export/report.xlsx", get(stats_export))
         .route("/api/fs/list", get(list_directories))
         .route("/api/fs/open", post(open_directory))
         .route("/api/fs/delete", post(delete_directory))
@@ -347,6 +350,18 @@ async fn stats_summary(
     }
 }
 
+async fn stats_daily(
+    State(state): State<StateData>,
+    Query(filter): Query<store::StatsFilter>,
+) -> impl IntoResponse {
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.query_daily_operator_summary(&filter)).await {
+        Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
 async fn stats_episodes(
     State(state): State<StateData>,
     Query(filter): Query<store::StatsFilter>,
@@ -354,6 +369,30 @@ async fn stats_episodes(
     let store = state.store.clone();
     match tokio::task::spawn_blocking(move || store.query_stats_episodes(&filter)).await {
         Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn stats_export(
+    State(state): State<StateData>,
+    Query(filter): Query<store::StatsFilter>,
+) -> impl IntoResponse {
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || export::generate(&store, &filter)).await {
+        Ok(Ok(bytes)) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".parse().unwrap(),
+            );
+            headers.insert(
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"mcap-duration-report.xlsx\"".parse().unwrap(),
+            );
+            headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+            (StatusCode::OK, headers, bytes).into_response()
+        }
         Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
     }
