@@ -370,7 +370,8 @@ async fn import_stats_schedules(
     let content = request.content;
     let store = state.store.clone();
     match tokio::task::spawn_blocking(move || {
-        let (mut rules, warnings) = schedule::parse_text(&content, "import_text")?;
+        let (mut rules, warnings) = schedule::parse_text(&content, "import_text")
+            .map_err(anyhow::Error::msg)?;
         store.replace_schedules(&rules)?;
         rules = store.list_schedules()?;
         Ok::<_, anyhow::Error>((rules, warnings))
