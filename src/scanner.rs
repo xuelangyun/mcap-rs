@@ -1,8 +1,8 @@
-use crate::mcap_reader::{self,TopicDuration};
+use crate::{mcap_reader::{self,TopicDuration}, qcmeta};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::{collections::BTreeSet,fs,path::{Path,PathBuf},time::Instant};
-#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub global_duration_ns:u64,pub video_topics:Vec<TopicDuration>,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
+#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub global_duration_ns:u64,pub video_topics:Vec<TopicDuration>,pub qc_metadata:serde_json::Value,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Group{pub name:String,pub path:String,pub root_path:String,pub level:String,pub is_empty:bool,pub items:Vec<Item>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct ResultData{pub root_path:String,pub level:String,pub elapsed_ms:u128,pub workers:usize,pub available_topics:Vec<String>,pub default_topic:String,pub groups:Vec<Group>}
 fn fin(n:&str)->bool{n=="FIN.mcap"||n.ends_with(".FIN.mcap")}
@@ -64,6 +64,7 @@ fn item(p: &Path, result: anyhow::Result<DirectoryInfo>) -> Item {
                 file_size: 0,
                 global_duration_ns: 0,
                 video_topics: Vec::new(),
+                qc_metadata: serde_json::Value::Null,
                 fin_path: info.fin_path,
                 file_count: info.file_count,
                 other_mcap: info.other_mcap,
@@ -79,6 +80,7 @@ fn item(p: &Path, result: anyhow::Result<DirectoryInfo>) -> Item {
             file_size: 0,
             global_duration_ns: 0,
             video_topics: Vec::new(),
+            qc_metadata: serde_json::Value::Null,
             fin_path: None,
             file_count: 0,
             other_mcap: Vec::new(),
@@ -159,6 +161,7 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
 }
 
 fn scan_item(mut item: Item) -> Item {
+    item.qc_metadata = qcmeta::inspect(Path::new(&item.path));
     if let Some(error) = item.scan_error.take() {
         item.status = "invalid_mcap".into();
         item.error_message = format!("读取目录失败: {error}");
