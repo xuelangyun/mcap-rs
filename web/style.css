@@ -2085,3 +2085,110 @@ th[aria-sort="descending"] .sort-indicator::after {
     align-items: stretch;
   }
 }
+
+
+.stats-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.stats-daily-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.stats-daily-chart {
+  padding: 0.5rem 0.65rem 0.35rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-subtle);
+}
+.stats-chart-legend {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  margin-bottom: 0.55rem;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+.stats-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+.stats-legend-swatch {
+  width: 0.65rem;
+  height: 0.65rem;
+  border-radius: 2px;
+  display: inline-block;
+}
+.stats-legend-swatch.pass,
+.stats-daily-segment.pass {
+  background: #2e7d32;
+}
+.stats-legend-swatch.fail,
+.stats-daily-segment.fail {
+  background: #c62828;
+}
+.stats-legend-swatch.pending,
+.stats-daily-segment.pending {
+  background: #9aa5b5;
+}
+.stats-daily-plot {
+  display: flex;
+  flex-direction: column;
+  gap: 0.32rem;
+  max-height: 420px;
+  overflow: auto;
+}
+.stats-daily-bar-row {
+  display: grid;
+  grid-template-columns: minmax(88px, 112px) minmax(100px, 1fr) minmax(66px, 86px);
+  align-items: center;
+  gap: 0.55rem;
+  min-height: 19px;
+}
+.stats-daily-date,
+.stats-daily-total {
+  color: var(--text-muted);
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+}
+.stats-daily-total {
+  color: var(--text);
+  text-align: right;
+}
+.stats-daily-track {
+  height: 12px;
+  border-radius: 3px;
+  background: #e9edf3;
+  overflow: hidden;
+}
+.stats-daily-stack {
+  display: flex;
+  height: 100%;
+  min-width: 0;
+}
+.stats-daily-segment {
+  display: block;
+  height: 100%;
+  min-width: 1px;
+}
+.stats-chart-note {
+  margin: 0.5rem 0 0;
+  color: var(--text-muted);
+  font-size: 0.74rem;
+}
+.stats-daily-table-head {
+  margin-top: 0.2rem;
+}
+@media (max-width: 600px) {
+  .stats-head-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .stats-daily-bar-row {
+    grid-template-columns: 78px minmax(80px, 1fr) 68px;
+    gap: 0.35rem;
+  }
+}
