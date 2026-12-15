@@ -649,4 +649,77 @@ mod tests {
         assert_eq!(store.overview().unwrap(), Overview::default());
         assert!(path.exists());
     }
+
+    #[test]
+    fn aggregates_personnel_duration_and_filters_episode_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("stats.sqlite")).unwrap();
+        {
+            let connection = store.connection.lock().unwrap();
+            let insert = "INSERT INTO episodes(
+                episode_id,path,scan_status,task_dir,task_code,task_name,qc_status,uploaded,
+                inspector_username,operate_time,operate_unix_ns,operate_date,operator_code,
+                operator_source,schedule_warning,primary_topic,primary_duration_ns,
+                primary_frame_count,file_size,first_seen_at,last_seen_at
+            ) VALUES(
+                ?1,?2,'ok',?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'disk_schedule',
+                ?13,'/video',?14,?15,?16,100,200
+            )";
+            for episode in [
+                ("ep-pass-10", "PRT-001_op01", "PRT-001", "搬运任务", "pass", 1, "inspector-a", "2026-12-01 08:00:00", 10, "2026-12-01", "op01", "", 10_000_000_000_i64, 100_i64, 1024_i64),
+                ("ep-pass-30", "PRT-001_op01", "PRT-001", "搬运任务", "pass", 0, "inspector-a", "2026-12-01 09:00:00", 20, "2026-12-01", "op01", "", 30_000_000_000_i64, 300_i64, 2048_i64),
+                ("ep-fail-20", "PRT-002_op02", "PRT-002", "整理任务", "fail", 1, "inspector-b", "2026-12-02 10:00:00", 30, "2026-12-02", "op02", "超出排班时间", 20_000_000_000_i64, 200_i64, 4096_i64),
+                ("ep-pending-40", "misc", "", "", "pending", 0, "", "", 0, "", "未分配", "", 40_000_000_000_i64, 400_i64, 8192_i64),
+            ] {
+                connection.execute(
+                    insert,
+                    params![
+                        episode.0, episode.0, episode.1, episode.2, episode.3, episode.4,
+                        episode.5, episode.6, episode.7, episode.8, episode.9, episode.10,
+                        episode.11, episode.12, episode.13, episode.14
+                    ],
+                ).unwrap();
+            }
+        }
+
+        let summary = store.query_stats_summary(&StatsFilter::default()).unwrap();
+        assert_eq!(summary.kpi.total_count, 4);
+        assert_eq!(summary.kpi.total_duration_ns, 100_000_000_000);
+        assert_eq!(summary.kpi.pass_count, 2);
+        assert_eq!(summary.kpi.pass_duration_ns, 40_000_000_000);
+        assert_eq!(summary.kpi.fail_count, 1);
+        assert_eq!(summary.kpi.pending_count, 1);
+        assert_eq!(summary.kpi.uploaded_count, 2);
+        assert_eq!(summary.kpi.uploaded_duration_ns, 30_000_000_000);
+        assert_eq!(summary.kpi.operator_count, 3);
+        assert_eq!(summary.kpi.task_count, 3);
+        assert_eq!(summary.kpi.schedule_uncovered_count, 1);
+        assert!((summary.kpi.inspected_pass_rate - 66.6667).abs() < 0.01);
+
+        let op01 = summary.operators.iter().find(|row| row.operator_code == "op01").unwrap();
+        assert_eq!(op01.total_count, 2);
+        assert_eq!(op01.total_duration_ns, 40_000_000_000);
+        assert_eq!(op01.work_days, 1);
+        assert_eq!(op01.task_count, 1);
+
+        let mut uncovered = StatsFilter::default();
+        uncovered.only_uncovered = true;
+        assert_eq!(store.query_stats_summary(&uncovered).unwrap().kpi.total_count, 1);
+
+        let mut task_filter = StatsFilter::default();
+        task_filter.task_code = "PRT-001".into();
+        assert_eq!(store.query_stats_episodes(&task_filter).unwrap().total, 2);
+
+        let mut detail_filter = StatsFilter::default();
+        detail_filter.operator_code = "op01".into();
+        detail_filter.page = 1;
+        detail_filter.page_size = 1;
+        detail_filter.sort_by = "primaryDurationNs".into();
+        detail_filter.sort_order = "desc".into();
+        let page = store.query_stats_episodes(&detail_filter).unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].episode_id, "ep-pass-30");
+        assert_eq!(page.items[0].primary_duration_ns, 30_000_000_000);
+    }
 }
