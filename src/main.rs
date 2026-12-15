@@ -1,6 +1,7 @@
 mod scanner;
 mod store;
 mod mcap_reader;
+mod qcmeta;
 mod video;
 
 use axum::{
