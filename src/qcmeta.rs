@@ -159,7 +159,9 @@ pub struct TaskDirInfo {
 }
 
 fn parsed_time(ns: i64, source: &str) -> ParsedOperateTime {
-    let Some(dt) = Local.timestamp_nanos_opt(ns).single() else {
+    let seconds = ns.div_euclid(1_000_000_000);
+    let nanos = ns.rem_euclid(1_000_000_000) as u32;
+    let Some(dt) = Local.timestamp_opt(seconds, nanos).single() else {
         return ParsedOperateTime { time_source: "unknown".into(), ..Default::default() };
     };
     ParsedOperateTime {
