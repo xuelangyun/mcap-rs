@@ -2,6 +2,7 @@ mod scanner;
 mod store;
 mod mcap_reader;
 mod qcmeta;
+mod schedule;
 mod video;
 
 use axum::{
@@ -310,7 +311,8 @@ async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) 
     let workers = effective_scan_workers(request.workers, state.workers);
     let store = state.store.clone();
     match tokio::task::spawn_blocking(move || {
-        let result = scanner::scan_many(&paths, workers)?;
+        let mut result = scanner::scan_many(&paths, workers)?;
+        schedule::apply_to_result(&mut result);
         store.save_scan_result(&result)?;
         Ok::<_, anyhow::Error>(result)
     }).await {
