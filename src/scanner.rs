@@ -161,7 +161,7 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
 }
 
 fn scan_item(mut item: Item) -> Item {
-    item.qc_metadata = qcmeta::inspect(Path::new(&item.path));
+    item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics);
     if let Some(error) = item.scan_error.take() {
         item.status = "invalid_mcap".into();
         item.error_message = format!("读取目录失败: {error}");
