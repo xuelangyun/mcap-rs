@@ -128,6 +128,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/config", get(config))
         .route("/api/scan", post(scan))
         .route("/api/stats/overview", get(stats_overview))
+        .route("/api/stats/summary", get(stats_summary))
+        .route("/api/stats/episodes", get(stats_episodes))
         .route("/api/fs/list", get(list_directories))
         .route("/api/fs/open", post(open_directory))
         .route("/api/fs/delete", post(delete_directory))
@@ -325,6 +327,30 @@ async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) 
 async fn stats_overview(State(state): State<StateData>) -> impl IntoResponse {
     let store = state.store.clone();
     match tokio::task::spawn_blocking(move || store.overview()).await {
+        Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn stats_summary(
+    State(state): State<StateData>,
+    Query(filter): Query<store::StatsFilter>,
+) -> impl IntoResponse {
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.query_stats_summary(&filter)).await {
+        Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn stats_episodes(
+    State(state): State<StateData>,
+    Query(filter): Query<store::StatsFilter>,
+) -> impl IntoResponse {
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.query_stats_episodes(&filter)).await {
         Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
         Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
