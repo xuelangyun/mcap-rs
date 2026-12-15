@@ -3,7 +3,7 @@ use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Mutex, time::{SystemTime, UNIX_EPOCH}};
 
-use crate::scanner::ResultData;
+use crate::{scanner::ResultData, schedule};
 
 pub struct Store {
     connection: Mutex<Connection>,
@@ -298,6 +298,20 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_episodes_status ON episodes(scan_status);
              CREATE INDEX IF NOT EXISTS idx_episodes_path ON episodes(path);
+             CREATE TABLE IF NOT EXISTS schedule_rules (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               work_date TEXT NOT NULL DEFAULT '',
+               operator_code TEXT NOT NULL,
+               start_minute INTEGER NOT NULL,
+               end_minute INTEGER NOT NULL,
+               start_text TEXT NOT NULL,
+               end_text TEXT NOT NULL,
+               source TEXT NOT NULL DEFAULT 'manual',
+               note TEXT NOT NULL DEFAULT '',
+               updated_at TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_schedule_rules_date_op
+               ON schedule_rules(work_date, operator_code);
              CREATE TABLE IF NOT EXISTS episode_video_topics (
                episode_id TEXT NOT NULL REFERENCES episodes(episode_id) ON DELETE CASCADE,
                topic TEXT NOT NULL,
@@ -376,6 +390,57 @@ impl Store {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    pub fn list_schedules(&self) -> Result<Vec<schedule::Rule>> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let mut statement = connection.prepare(
+            "SELECT id,work_date,operator_code,start_minute,end_minute,start_text,end_text,source,note,updated_at
+             FROM schedule_rules
+             ORDER BY CASE WHEN work_date='' THEN 1 ELSE 0 END, work_date DESC, start_minute ASC, operator_code ASC"
+        )?;
+        let rows = statement.query_map([], |row| Ok(schedule::Rule {
+            id: row.get(0)?,
+            work_date: row.get(1)?,
+            operator_code: row.get(2)?,
+            start_minute: row.get(3)?,
+            end_minute: row.get(4)?,
+            start_text: row.get(5)?,
+            end_text: row.get(6)?,
+            source: row.get(7)?,
+            note: row.get(8)?,
+            updated_at: row.get(9)?,
+        }))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn replace_schedules(&self, rules: &[schedule::Rule]) -> Result<()> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
+        let mut connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let tx = connection.transaction()?;
+        tx.execute("DELETE FROM schedule_rules", [])?;
+        {
+            let mut statement = tx.prepare(
+                "INSERT INTO schedule_rules(
+                    work_date,operator_code,start_minute,end_minute,start_text,end_text,source,note,updated_at
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)"
+            )?;
+            for rule in rules {
+                statement.execute(params![
+                    rule.work_date.trim(),
+                    rule.operator_code.trim(),
+                    rule.start_minute,
+                    rule.end_minute,
+                    rule.start_text.trim(),
+                    rule.end_text.trim(),
+                    if rule.source.trim().is_empty() { "manual" } else { rule.source.trim() },
+                    rule.note.trim(),
+                    now,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn count_episodes(&self) -> Result<i64> {
@@ -815,6 +880,24 @@ mod tests {
         assert_eq!(store.count_episodes().unwrap(), 0);
         assert_eq!(store.overview().unwrap(), Overview::default());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn replaces_and_lists_schedule_rules_transactionally() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("stats.sqlite")).unwrap();
+        let (rules, warnings) = schedule::parse_text(
+            "op01 08:00-12:00\n2026-12-15 op02 13:00-18:00\n",
+            "import_text",
+        ).unwrap();
+        assert!(warnings.is_empty());
+        store.replace_schedules(&rules).unwrap();
+        let saved = store.list_schedules().unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].operator_code, "op02");
+        assert!(saved.iter().all(|rule| rule.id > 0 && !rule.updated_at.is_empty()));
+        store.replace_schedules(&[]).unwrap();
+        assert!(store.list_schedules().unwrap().is_empty());
     }
 
     #[test]
