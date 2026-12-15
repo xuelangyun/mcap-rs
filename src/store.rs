@@ -959,5 +959,9 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].episode_id, "ep-pass-30");
         assert_eq!(page.items[0].primary_duration_ns, 30_000_000_000);
+
+        let workbook = crate::export::generate(&store, &StatsFilter::default()).unwrap();
+        assert!(workbook.len() > 1_000);
+        assert_eq!(&workbook[..2], b"PK");
     }
 }
