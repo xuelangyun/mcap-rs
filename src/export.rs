@@ -157,7 +157,7 @@ fn write_chart_sheet(workbook: &mut Workbook, rows: &[DailyOperatorRow]) -> Resu
         return Ok(());
     }
 
-    let last_row = rows.len() as u32 + 1;
+    let last_row = rows.len() as u32;
     let mut chart = Chart::new(ChartType::Column);
     chart.title().set_name("每日人员时长（小时）");
     chart.x_axis().set_name("人员 | 日期");
