@@ -612,6 +612,7 @@ impl Store {
             "qcStatus" | "qc_status" => format!("qc_status {direction}, operate_unix_ns DESC"),
             "taskDir" | "task_dir" => format!("task_dir {direction}, operate_unix_ns DESC"),
             "operateDate" | "operate_date" => format!("operate_date {direction}, episode_id {direction}"),
+            "operateTime" | "operate_time" => format!("operate_unix_ns {direction}, episode_id {direction}"),
             _ => "operate_unix_ns DESC, episode_id DESC".to_string(),
         };
 
