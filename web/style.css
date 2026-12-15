@@ -63,6 +63,42 @@ code,
   font-size: 0.8rem;
 }
 
+.page-header {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 10;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow);
+}
+
+.header-inner {
+  width: 100%;
+  max-width: 1920px;
+  margin-inline: auto;
+  padding: 0.48rem 1rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.header-brand {
+  min-width: 0;
+  color: var(--text);
+  font-size: 0.96rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.header-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.4rem;
+}
+
 .container {
   width: 100%;
   max-width: 1920px;
@@ -105,6 +141,22 @@ code,
 
 .scan-actions .btn {
   flex: 0 0 auto;
+}
+
+.scan-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.scan-option input {
+  flex: none;
+  margin: 0;
 }
 
 .inline-label {
@@ -197,38 +249,28 @@ summary:focus-visible,
   background: var(--danger-hover);
 }
 
-.controls-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem 1rem;
-  padding-top: 0.45rem;
-  border-top: 1px solid var(--border);
-}
-
-.topic-picker {
-  flex: 1 1 280px;
-  min-inline-size: 220px;
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-}
-
-.topic-picker select {
-  flex: 1 1 auto;
-  min-inline-size: 0;
-  padding: 0.3rem 0.55rem;
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  font-size: 0.82rem;
-  background: var(--surface);
-  color: var(--text);
-}
-
 .filter-buttons {
   display: flex;
   flex-wrap: wrap;
   gap: 0.3rem;
+}
+
+.status-filter-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  min-width: 0;
+}
+
+.status-filter-control select {
+  max-width: 170px;
+  min-width: 130px;
+  padding: 0.27rem 1.7rem 0.27rem 0.55rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
 }
 
 .chip-btn {
@@ -1827,5 +1869,21 @@ th[aria-sort="descending"] .sort-indicator::after {
   .path-add-panel .path-add-row input {
     grid-column: 1 / -1;
     width: 100%;
+  }
+}
+
+
+@media (max-width: 560px) {
+  .header-inner {
+    padding-inline: 0.7rem;
+  }
+
+  .status-filter-control {
+    flex: 1 1 100%;
+  }
+
+  .status-filter-control select {
+    flex: 1 1 auto;
+    max-width: none;
   }
 }

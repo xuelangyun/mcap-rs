@@ -2,8 +2,8 @@ use crate::mcap_reader::{self,TopicDuration};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::{collections::BTreeSet,fs,path::{Path,PathBuf},time::Instant};
-#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub global_duration_ns:u64,pub video_topics:Vec<TopicDuration>,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
-#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Group{pub name:String,pub path:String,pub root_path:String,pub level:String,pub is_empty:bool,pub items:Vec<Item>}
+#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub source_bucket:String,pub file_size:u64,pub global_duration_ns:u64,pub video_topics:Vec<TopicDuration>,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
+#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Group{pub name:String,pub path:String,pub root_path:String,pub level:String,pub source_bucket:String,pub is_empty:bool,pub items:Vec<Item>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct ResultData{pub root_path:String,pub level:String,pub elapsed_ms:u128,pub workers:usize,pub available_topics:Vec<String>,pub default_topic:String,pub groups:Vec<Group>}
 fn fin(n:&str)->bool{n=="FIN.mcap"||n.ends_with(".FIN.mcap")}
 fn base(p:&Path)->String{p.file_name().unwrap_or_default().to_string_lossy().to_string()}
@@ -61,6 +61,7 @@ fn item(p: &Path, result: anyhow::Result<DirectoryInfo>) -> Item {
                 status: String::new(),
                 error_message: String::new(),
                 fin_files,
+                source_bucket: "custom".into(),
                 file_size: 0,
                 global_duration_ns: 0,
                 video_topics: Vec::new(),
@@ -76,6 +77,7 @@ fn item(p: &Path, result: anyhow::Result<DirectoryInfo>) -> Item {
             status: String::new(),
             error_message: String::new(),
             fin_files: Vec::new(),
+            source_bucket: "custom".into(),
             file_size: 0,
             global_duration_ns: 0,
             video_topics: Vec::new(),
@@ -96,6 +98,7 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
             path: p.display().to_string(),
             root_path: p.display().to_string(),
             level: "item".into(),
+            source_bucket: "custom".into(),
             is_empty: false,
             items: vec![item(p, Ok(root_info))],
         }]));
@@ -108,6 +111,7 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
             path: p.display().to_string(),
             root_path: p.display().to_string(),
             level: "batch".into(),
+            source_bucket: "custom".into(),
             is_empty: true,
             items: vec![],
         }]));
@@ -134,6 +138,7 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
             path: p.display().to_string(),
             root_path: p.display().to_string(),
             level: "batch".into(),
+            source_bucket: "custom".into(),
             is_empty: false,
             items,
         }]));
@@ -151,6 +156,7 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
             path: group_path.display().to_string(),
             root_path: p.display().to_string(),
             level: "root".into(),
+            source_bucket: "custom".into(),
             is_empty: items.is_empty(),
             items,
         });
