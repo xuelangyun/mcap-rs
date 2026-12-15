@@ -80,6 +80,28 @@ pub struct OperatorSummaryRow {
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DailyOperatorRow {
+    pub operator_code: String,
+    pub operate_date: String,
+    pub total_count: i64,
+    pub total_duration_ns: i64,
+    pub pass_count: i64,
+    pub pass_duration_ns: i64,
+    pub fail_count: i64,
+    pub fail_duration_ns: i64,
+    pub pending_count: i64,
+    pub pending_duration_ns: i64,
+    pub inspected_pass_rate: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyOperatorResponse {
+    pub rows: Vec<DailyOperatorRow>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StatsFilterOptions {
     pub operators: Vec<String>,
     pub tasks: Vec<String>,
@@ -113,6 +135,7 @@ pub struct StatsEpisodeItem {
     pub primary_frame_count: i64,
     pub fin_file_size: i64,
     pub inspector_username: String,
+    pub matched_schedule_rule: String,
     pub schedule_warning: String,
     pub last_seen_at: String,
 }
@@ -594,6 +617,47 @@ impl Store {
         Ok(response)
     }
 
+    pub fn query_daily_operator_summary(&self, filter: &StatsFilter) -> Result<DailyOperatorResponse> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let (where_sql, args) = build_stats_where(filter);
+        let sql = format!(
+            "SELECT operator_code,
+                    CASE WHEN operate_date<>'' THEN operate_date ELSE '未知日期' END,
+                    COUNT(*),
+                    COALESCE(SUM(primary_duration_ns),0),
+                    COALESCE(SUM(CASE WHEN qc_status='pass' THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN qc_status='pass' THEN primary_duration_ns ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN qc_status='fail' THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN qc_status='fail' THEN primary_duration_ns ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN qc_status='pending' THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN qc_status='pending' THEN primary_duration_ns ELSE 0 END),0)
+             FROM episodes {where_sql}
+             GROUP BY operator_code, CASE WHEN operate_date<>'' THEN operate_date ELSE '未知日期' END
+             ORDER BY operator_code ASC, operate_date ASC"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(args.iter()), |row| {
+            let mut item = DailyOperatorRow {
+                operator_code: row.get(0)?,
+                operate_date: row.get(1)?,
+                total_count: row.get(2)?,
+                total_duration_ns: row.get(3)?,
+                pass_count: row.get(4)?,
+                pass_duration_ns: row.get(5)?,
+                fail_count: row.get(6)?,
+                fail_duration_ns: row.get(7)?,
+                pending_count: row.get(8)?,
+                pending_duration_ns: row.get(9)?,
+                ..Default::default()
+            };
+            item.inspected_pass_rate = percentage(item.pass_count, item.pass_count + item.fail_count);
+            Ok(item)
+        })?;
+        Ok(DailyOperatorResponse {
+            rows: rows.collect::<std::result::Result<Vec<_>, _>>()?,
+        })
+    }
+
     pub fn query_stats_episodes(&self, filter: &StatsFilter) -> Result<StatsEpisodeResponse> {
         let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
         let (where_sql, args) = build_stats_where(filter);
@@ -623,14 +687,14 @@ impl Store {
             "SELECT episode_id,path,task_dir,task_code,task_name,operate_time,operate_date,
                     operator_code,operator_source,scan_status,qc_status,uploaded,primary_topic,
                     primary_duration_ns,primary_frame_count,file_size,inspector_username,
-                    schedule_warning,last_seen_at
+                    matched_schedule_rule,schedule_warning,last_seen_at
              FROM episodes {where_sql}
              ORDER BY {order}
              LIMIT ? OFFSET ?"
         );
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(query_args.iter()), |row| {
-            let timestamp: i64 = row.get(18)?;
+            let timestamp: i64 = row.get(19)?;
             Ok(StatsEpisodeItem {
                 episode_id: row.get(0)?,
                 relative_path: row.get(1)?,
@@ -649,7 +713,8 @@ impl Store {
                 primary_frame_count: row.get(14)?,
                 fin_file_size: row.get(15)?,
                 inspector_username: row.get(16)?,
-                schedule_warning: row.get(17)?,
+                matched_schedule_rule: row.get(17)?,
+                schedule_warning: row.get(18)?,
                 last_seen_at: chrono::DateTime::from_timestamp(timestamp, 0)
                     .map(|value| value.to_rfc3339())
                     .unwrap_or_default(),
