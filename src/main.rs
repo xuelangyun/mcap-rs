@@ -22,6 +22,7 @@ use tokio::sync::Notify;
 
 const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
 const APP_JS: &[u8] = include_bytes!("../web/app.js");
+const STATS_JS: &[u8] = include_bytes!("../web/stats.js");
 const STYLE_CSS: &[u8] = include_bytes!("../web/style.css");
 const ICON_SVG: &[u8] = include_bytes!("../web/icon.svg");
 
@@ -178,6 +179,7 @@ async fn serve_embedded(uri: Uri) -> impl IntoResponse {
     let asset: Option<(&'static [u8], &'static str)> = match path {
         "index.html" => Some((INDEX_HTML, "text/html; charset=utf-8")),
         "app.js" => Some((APP_JS, "text/javascript; charset=utf-8")),
+        "stats.js" => Some((STATS_JS, "text/javascript; charset=utf-8")),
         "style.css" => Some((STYLE_CSS, "text/css; charset=utf-8")),
         "icon.svg" => Some((ICON_SVG, "image/svg+xml")),
         _ => None,
