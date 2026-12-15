@@ -2192,3 +2192,117 @@ th[aria-sort="descending"] .sort-indicator::after {
     gap: 0.35rem;
   }
 }
+
+
+.schedule-dialog {
+  width: min(1040px, calc(100vw - 28px));
+  max-width: 1040px;
+  max-height: min(88vh, 900px);
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: 0 18px 60px rgb(0 0 0 / 24%);
+}
+.schedule-dialog::backdrop {
+  background: rgb(15 23 42 / 48%);
+}
+.schedule-dialog-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  padding: 1rem;
+  max-height: min(88vh, 900px);
+  overflow: auto;
+}
+.schedule-dialog .dialog-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.schedule-dialog .dialog-header h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+.schedule-dialog .stats-subtitle {
+  display: block;
+  margin-top: 0.25rem;
+}
+.schedule-import-panel {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+.schedule-import-panel textarea {
+  width: 100%;
+  min-height: 88px;
+  resize: vertical;
+  font: inherit;
+}
+.schedule-import-actions,
+.schedule-editor-head,
+.schedule-dialog-footer {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+.schedule-import-actions {
+  flex-wrap: wrap;
+}
+.schedule-editor-head,
+.schedule-dialog-footer {
+  justify-content: space-between;
+}
+.schedule-table-wrap {
+  overflow: auto;
+  max-height: 38vh;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.schedule-table {
+  width: 100%;
+  min-width: 760px;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+}
+.schedule-table th,
+.schedule-table td {
+  padding: 0.45rem;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  white-space: nowrap;
+}
+.schedule-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  font-weight: 600;
+}
+.schedule-table input {
+  width: 100%;
+  min-width: 76px;
+  padding: 0.38rem 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+.schedule-table td:nth-child(1) input { min-width: 150px; }
+.schedule-table td:nth-child(2) input { min-width: 84px; }
+.schedule-table td:nth-child(5) input { min-width: 130px; }
+.schedule-dialog-footer {
+  padding-top: 0.25rem;
+}
+@media (max-width: 640px) {
+  .schedule-dialog-shell { padding: 0.7rem; }
+  .schedule-dialog .dialog-header { align-items: center; }
+  .schedule-import-actions { align-items: flex-start; }
+}
