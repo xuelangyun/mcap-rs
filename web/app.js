@@ -48,6 +48,7 @@
     addPathBtn: document.getElementById("addPathBtn"),
     browseBtn: document.getElementById("browseBtn"),
     scanBtn: document.getElementById("scanBtn"),
+    autoFailToggle: document.getElementById("autoFailToggle"),
     detailStatusFilter: document.getElementById("detailStatusFilter"),
     minDurationInput: document.getElementById("minDurationInput"),
     maxDurationInput: document.getElementById("maxDurationInput"),
@@ -343,7 +344,7 @@
       const resp = await fetch("/api/scan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path })
+        body: JSON.stringify({ path, autoIncludeFail: el.autoFailToggle.checked })
       });
       const data = await resp.json();
       if (!resp.ok) {
