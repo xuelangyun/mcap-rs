@@ -143,6 +143,22 @@ code,
   flex: 0 0 auto;
 }
 
+.scan-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.scan-option input {
+  flex: none;
+  margin: 0;
+}
+
 .inline-label {
   font-size: 0.8rem;
   font-weight: 600;
