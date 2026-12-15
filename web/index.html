@@ -113,6 +113,7 @@
             <span class="stats-subtitle">按主视频 Topic 精确时长汇总，数据来自 SQLite</span>
           </div>
           <div class="stats-head-actions">
+            <button type="button" id="scheduleManageBtn" class="btn btn-secondary btn-sm">排班管理</button>
             <button type="button" id="statsExportBtn" class="btn btn-secondary btn-sm">导出 Excel</button>
             <button type="button" id="statsRefreshBtn" class="btn btn-primary btn-sm">刷新统计</button>
           </div>
@@ -342,6 +343,44 @@
           <button type="button" id="shutdownConfirmBtn" class="btn btn-danger btn-sm">安全退出</button>
         </div>
       </div>
+    </div>
+  </dialog>
+
+  <dialog id="scheduleDialog" class="schedule-dialog" aria-labelledby="scheduleDialogTitle">
+    <div class="schedule-dialog-shell">
+      <header class="dialog-header">
+        <div>
+          <h2 id="scheduleDialogTitle">人员排班管理</h2>
+          <p class="stats-subtitle">数据库排班仅在扫描目录未找到有效 人员.txt 时生效</p>
+        </div>
+        <button type="button" id="scheduleCloseBtn" class="btn btn-ghost btn-sm">关闭</button>
+      </header>
+      <section class="schedule-import-panel">
+        <label for="scheduleImportText">粘贴 人员.txt 内容</label>
+        <textarea id="scheduleImportText" rows="4" placeholder="op01 08:00-12:00&#10;op02 13:00-18:00&#10;2026-12-15 op03 09:00-12:00,13:00-18:00"></textarea>
+        <div class="schedule-import-actions">
+          <label class="btn btn-secondary btn-sm" for="scheduleImportFile">选择 人员.txt</label>
+          <input type="file" id="scheduleImportFile" accept=".txt,text/plain" hidden>
+          <button type="button" id="scheduleImportBtn" class="btn btn-secondary btn-sm">导入并替换</button>
+          <span id="scheduleImportFileName" class="muted-text">未选择文件</span>
+        </div>
+        <p class="muted-text">支持默认排班、指定日期排班、多个时段、跨午夜时段及中文分隔符。导入会整体替换数据库规则。</p>
+      </section>
+      <div class="schedule-editor-head">
+        <strong>规则列表</strong>
+        <button type="button" id="scheduleAddRowBtn" class="btn btn-secondary btn-sm">新增规则</button>
+      </div>
+      <div class="schedule-table-wrap">
+        <table class="schedule-table">
+          <thead><tr><th>适用日期（空=默认）</th><th>人员编号</th><th>开始</th><th>结束</th><th>备注</th><th></th></tr></thead>
+          <tbody id="scheduleRowsBody"><tr><td colspan="6" class="muted-text">正在加载规则…</td></tr></tbody>
+        </table>
+      </div>
+      <p id="scheduleError" class="error-banner" role="alert" hidden></p>
+      <footer class="schedule-dialog-footer">
+        <span id="scheduleRuleCount" class="muted-text">0 条规则</span>
+        <button type="button" id="scheduleSaveBtn" class="btn btn-primary btn-sm">保存规则</button>
+      </footer>
     </div>
   </dialog>
 
