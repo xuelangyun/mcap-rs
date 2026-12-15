@@ -236,7 +236,7 @@
       "采集人员", "操作日期", "总时长", "合格时长", "不合格时长", "待质检时长",
       "总条数", "合格条数", "不合格条数", "待质检条数", "已质检合格率"
     ]);
-    const displayRows = rows.slice(0, 1000);
+    const displayRows = rows.slice(0, 10000);
     for (const row of displayRows) {
       const tr = document.createElement("tr");
       cell(tr, row.operatorCode || "未分配");
@@ -256,7 +256,7 @@
     if (rows.length > displayRows.length) {
       const note = document.createElement("p");
       note.className = "stats-chart-note";
-      note.textContent = "页面为避免一次渲染过多行，仅显示前 " + displayRows.length + " 条；Excel 导出包含全部 " + rows.length + " 条每日统计。";
+      note.textContent = "页面仅显示前 " + displayRows.length + " 条；Excel 导出包含全部 " + rows.length + " 条每日统计。";
       el.dailyContainer.append(note);
     }
   }
