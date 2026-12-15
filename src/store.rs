@@ -931,6 +931,15 @@ mod tests {
         assert_eq!(op01.work_days, 1);
         assert_eq!(op01.task_count, 1);
 
+        let daily = store.query_daily_operator_summary(&StatsFilter::default()).unwrap();
+        assert_eq!(daily.rows.len(), 3);
+        let op01_day = daily.rows.iter()
+            .find(|row| row.operator_code == "op01" && row.operate_date == "2026-12-01")
+            .unwrap();
+        assert_eq!(op01_day.total_count, 2);
+        assert_eq!(op01_day.pass_duration_ns, 40_000_000_000);
+        assert_eq!(op01_day.total_duration_ns, op01.total_duration_ns);
+
         let mut uncovered = StatsFilter::default();
         uncovered.only_uncovered = true;
         assert_eq!(store.query_stats_summary(&uncovered).unwrap().kpi.total_count, 1);
