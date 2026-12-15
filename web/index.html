@@ -9,14 +9,6 @@
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <header class="page-header">
-    <div class="header-inner">
-      <div class="header-actions">
-        <div class="env-badge" id="envBadge">就绪</div>
-      </div>
-    </div>
-  </header>
-
   <main class="container">
     <section class="toolbar-card" aria-label="扫描与筛选控制">
       <search>
@@ -44,8 +36,7 @@
 
       <div class="controls-row" id="controlsRow" hidden>
         <div class="topic-picker">
-          <label for="topicSelect" class="inline-label">视频 Topic</label>
-          <select id="topicSelect"></select>
+          <select id="topicSelect" aria-label="选择视频流"></select>
         </div>
       </div>
 

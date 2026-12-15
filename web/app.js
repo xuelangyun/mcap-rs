@@ -36,7 +36,6 @@
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
   const el = {
-    envBadge: document.getElementById("envBadge"),
     exitBtn: document.getElementById("exitBtn"),
     shutdownDialog: document.getElementById("shutdownDialog"),
     shutdownError: document.getElementById("shutdownError"),
@@ -110,8 +109,6 @@
       const resp = await fetch("/api/config");
       if (resp.ok) {
         const cfg = await resp.json();
-        const modeText = cfg.defaultWorkers <= 1 ? "顺序扫描" : `并发 ${cfg.defaultWorkers}`;
-        el.envBadge.textContent = `${cfg.os} · ${modeText}`;
         el.exitBtn.hidden = !cfg.canShutdown;
         if (cfg.defaultRoot) {
           state.paths = splitPaths(cfg.defaultRoot);
@@ -120,7 +117,7 @@
         }
       }
     } catch (_) {
-      el.envBadge.textContent = "已连接";
+      // Ignore transient config failures; the scan form remains available.
     }
   }
 

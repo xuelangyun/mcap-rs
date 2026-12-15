@@ -45,23 +45,6 @@ code,
   font-variant-numeric: tabular-nums;
 }
 
-.page-header {
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-}
-
-.header-inner {
-  width: 100%;
-  max-width: 1920px;
-  margin-inline: auto;
-  padding: 0.45rem 1rem;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-}
-
 .brand-inline {
   display: flex;
   flex-wrap: wrap;
@@ -78,15 +61,6 @@ code,
 .subtitle-inline {
   color: var(--text-muted);
   font-size: 0.8rem;
-}
-
-.env-badge {
-  padding: 0.15rem 0.55rem;
-  border-radius: 999px;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  font-size: 0.75rem;
-  color: var(--text-muted);
 }
 
 .container {
@@ -1483,12 +1457,6 @@ th[aria-sort="descending"] .sort-indicator::after {
 
 
 /* 本机程序安全退出入口与结果页状态 */
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-
 .exit-warning {
   margin: 0;
   font-weight: 650;
