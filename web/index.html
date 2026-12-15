@@ -112,7 +112,10 @@
             <strong>人员时长统计</strong>
             <span class="stats-subtitle">按主视频 Topic 精确时长汇总，数据来自 SQLite</span>
           </div>
-          <button type="button" id="statsRefreshBtn" class="btn btn-primary btn-sm">刷新统计</button>
+          <div class="stats-head-actions">
+            <button type="button" id="statsExportBtn" class="btn btn-secondary btn-sm">导出 Excel</button>
+            <button type="button" id="statsRefreshBtn" class="btn btn-primary btn-sm">刷新统计</button>
+          </div>
         </div>
         <form id="statsFilterForm" class="stats-filter-grid">
           <label>开始日期<input type="date" id="statsDateFrom"></label>
@@ -189,6 +192,23 @@
           <strong id="statsOperatorTaskCount">0 / 0</strong>
           <small id="statsPassRateMeta">已质检合格率 0%</small>
         </article>
+      </section>
+
+      <section class="stats-section-card stats-daily-section">
+        <header class="stats-section-head">
+          <h2>每日时长趋势</h2>
+          <span>按操作日期汇总合格、不合格和待质检时长</span>
+        </header>
+        <div id="statsDailyChart" class="stats-daily-chart">
+          <p class="results-empty-note">暂无每日统计数据</p>
+        </div>
+        <header class="stats-section-head stats-daily-table-head">
+          <h2>每日人员统计明细</h2>
+          <span id="statsDailyCount">0 条</span>
+        </header>
+        <div id="statsDailyContainer" class="stats-table-wrap">
+          <p class="results-empty-note">暂无每日统计数据</p>
+        </div>
       </section>
 
       <section class="stats-section-card">
