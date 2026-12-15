@@ -53,7 +53,15 @@ impl Store {
                primary_topic TEXT NOT NULL DEFAULT '',
                primary_duration_ns INTEGER NOT NULL DEFAULT 0,
                metadata_json TEXT NOT NULL DEFAULT '{}',
+               task_dir TEXT NOT NULL DEFAULT '',
+               task_code TEXT NOT NULL DEFAULT '',
+               task_name TEXT NOT NULL DEFAULT '',
+               qc_status TEXT NOT NULL DEFAULT 'pending',
+               uploaded INTEGER NOT NULL DEFAULT 0,
+               inspector_username TEXT NOT NULL DEFAULT '',
+               device_sn TEXT NOT NULL DEFAULT '',
                operate_time TEXT NOT NULL DEFAULT '',
+               operate_unix_ns INTEGER NOT NULL DEFAULT 0,
                operate_date TEXT NOT NULL DEFAULT '',
                operate_time_source TEXT NOT NULL DEFAULT '',
                operator_code TEXT NOT NULL DEFAULT '',
@@ -61,6 +69,7 @@ impl Store {
                matched_schedule_rule TEXT NOT NULL DEFAULT '',
                schedule_uncovered INTEGER NOT NULL DEFAULT 0,
                schedule_warning TEXT NOT NULL DEFAULT '',
+               primary_frame_count INTEGER NOT NULL DEFAULT 0,
                first_seen_at INTEGER NOT NULL,
                last_seen_at INTEGER NOT NULL
              );
@@ -92,7 +101,15 @@ impl Store {
         }
         // Add assignment columns to databases created by earlier Rust versions.
         for (name, definition) in [
+            ("task_dir", "TEXT NOT NULL DEFAULT ''"),
+            ("task_code", "TEXT NOT NULL DEFAULT ''"),
+            ("task_name", "TEXT NOT NULL DEFAULT ''"),
+            ("qc_status", "TEXT NOT NULL DEFAULT 'pending'"),
+            ("uploaded", "INTEGER NOT NULL DEFAULT 0"),
+            ("inspector_username", "TEXT NOT NULL DEFAULT ''"),
+            ("device_sn", "TEXT NOT NULL DEFAULT ''"),
             ("operate_time", "TEXT NOT NULL DEFAULT ''"),
+            ("operate_unix_ns", "INTEGER NOT NULL DEFAULT 0"),
             ("operate_date", "TEXT NOT NULL DEFAULT ''"),
             ("operate_time_source", "TEXT NOT NULL DEFAULT ''"),
             ("operator_code", "TEXT NOT NULL DEFAULT ''"),
@@ -100,6 +117,7 @@ impl Store {
             ("matched_schedule_rule", "TEXT NOT NULL DEFAULT ''"),
             ("schedule_uncovered", "INTEGER NOT NULL DEFAULT 0"),
             ("schedule_warning", "TEXT NOT NULL DEFAULT ''"),
+            ("primary_frame_count", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let exists: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name=?1",
@@ -115,6 +133,8 @@ impl Store {
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_episodes_operator ON episodes(operator_code);
              CREATE INDEX IF NOT EXISTS idx_episodes_operate_date ON episodes(operate_date);
+             CREATE INDEX IF NOT EXISTS idx_episodes_task_code ON episodes(task_code);
+             CREATE INDEX IF NOT EXISTS idx_episodes_qc_status ON episodes(qc_status);
              CREATE INDEX IF NOT EXISTS idx_episodes_schedule_uncovered ON episodes(schedule_uncovered);"
         )?;
 
@@ -154,20 +174,29 @@ impl Store {
                 "INSERT INTO episodes(
                    episode_id,path,group_name,scan_status,fin_file,file_size,
                    global_duration_ns,primary_topic,primary_duration_ns,metadata_json,
-                   operate_time,operate_date,operate_time_source,operator_code,operator_source,
-                   matched_schedule_rule,schedule_uncovered,schedule_warning,first_seen_at,last_seen_at
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?19)
+                   task_dir,task_code,task_name,qc_status,uploaded,inspector_username,device_sn,
+                   operate_time,operate_unix_ns,operate_date,operate_time_source,
+                   operator_code,operator_source,matched_schedule_rule,schedule_uncovered,schedule_warning,
+                   primary_frame_count,first_seen_at,last_seen_at
+                 ) VALUES(
+                   ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,
+                   ?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?28
+                 )
                  ON CONFLICT(episode_id) DO UPDATE SET
                    path=excluded.path,group_name=excluded.group_name,
                    scan_status=excluded.scan_status,fin_file=excluded.fin_file,
                    file_size=excluded.file_size,global_duration_ns=excluded.global_duration_ns,
                    primary_topic=excluded.primary_topic,primary_duration_ns=excluded.primary_duration_ns,
                    metadata_json=excluded.metadata_json,
-                   operate_time=excluded.operate_time,operate_date=excluded.operate_date,
-                   operate_time_source=excluded.operate_time_source,operator_code=excluded.operator_code,
-                   operator_source=excluded.operator_source,matched_schedule_rule=excluded.matched_schedule_rule,
+                   task_dir=excluded.task_dir,task_code=excluded.task_code,task_name=excluded.task_name,
+                   qc_status=excluded.qc_status,uploaded=excluded.uploaded,
+                   inspector_username=excluded.inspector_username,device_sn=excluded.device_sn,
+                   operate_time=excluded.operate_time,operate_unix_ns=excluded.operate_unix_ns,
+                   operate_date=excluded.operate_date,operate_time_source=excluded.operate_time_source,
+                   operator_code=excluded.operator_code,operator_source=excluded.operator_source,
+                   matched_schedule_rule=excluded.matched_schedule_rule,
                    schedule_uncovered=excluded.schedule_uncovered,schedule_warning=excluded.schedule_warning,
-                   last_seen_at=excluded.last_seen_at"
+                   primary_frame_count=excluded.primary_frame_count,last_seen_at=excluded.last_seen_at"
             )?;
             let mut topic_stmt = tx.prepare(
                 "INSERT INTO episode_video_topics(
@@ -182,10 +211,28 @@ impl Store {
                         .or_else(|| item.video_topics.first());
                     let primary_topic = primary.map(|topic| topic.topic.as_str()).unwrap_or("");
                     let primary_duration = primary.map(|topic| topic.duration_ns).unwrap_or(0);
+                    let primary_frames = primary.map(|topic| topic.frame_count).unwrap_or(0);
                     let operate = item.qc_metadata.get("operateTime");
                     let operate_time = operate.and_then(|v| v.get("operateTime")).and_then(|v| v.as_str()).unwrap_or("");
+                    let operate_unix_ns = operate.and_then(|v| v.get("operateUnixNs")).and_then(|v| v.as_i64()).unwrap_or(0);
                     let operate_date = operate.and_then(|v| v.get("operateDate")).and_then(|v| v.as_str()).unwrap_or("");
                     let operate_time_source = operate.and_then(|v| v.get("timeSource")).and_then(|v| v.as_str()).unwrap_or("");
+                    let task_dir = Path::new(&item.path).parent()
+                        .and_then(Path::file_name)
+                        .map(|value| value.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let task_info = item.qc_metadata.get("taskDir");
+                    let task_code = task_info.and_then(|v| v.get("taskCode")).and_then(|v| v.as_str())
+                        .filter(|value| !value.is_empty())
+                        .or_else(|| item.qc_metadata.get("taskId").and_then(|v| v.as_str()))
+                        .unwrap_or("");
+                    let task_name = item.qc_metadata.get("taskName").and_then(|v| v.as_str()).unwrap_or("");
+                    let qc_status = item.qc_metadata.get("qcStatus").and_then(|v| v.as_str()).unwrap_or("pending");
+                    let uploaded = item.qc_metadata.get("uploaded").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let inspector_username = item.qc_metadata.get("inspector")
+                        .and_then(|v| v.get("username")).and_then(|v| v.as_str()).unwrap_or("");
+                    let device_sn = item.qc_metadata.get("meta")
+                        .and_then(|v| v.get("device_sn")).and_then(|v| v.as_str()).unwrap_or("");
                     let operator_code = item.qc_metadata.get("operatorCode").and_then(|v| v.as_str()).unwrap_or("");
                     let operator_source = item.qc_metadata.get("operatorSource").and_then(|v| v.as_str()).unwrap_or("");
                     let matched_schedule_rule = item.qc_metadata.get("matchedScheduleRule").and_then(|v| v.as_str()).unwrap_or("");
@@ -199,9 +246,11 @@ impl Store {
                         primary_topic,
                         primary_duration.min(i64::MAX as u64) as i64,
                         serde_json::to_string(&item.qc_metadata)?,
-                        operate_time, operate_date, operate_time_source,
-                        operator_code, operator_source, matched_schedule_rule,
-                        if schedule_uncovered { 1i64 } else { 0i64 }, schedule_warning, now
+                        task_dir, task_code, task_name, qc_status, if uploaded { 1i64 } else { 0i64 },
+                        inspector_username, device_sn, operate_time, operate_unix_ns, operate_date,
+                        operate_time_source, operator_code, operator_source, matched_schedule_rule,
+                        if schedule_uncovered { 1i64 } else { 0i64 }, schedule_warning,
+                        primary_frames.min(i64::MAX as u64) as i64, now
                     ])?;
                     tx.execute(
                         "DELETE FROM episode_video_topics WHERE episode_id=?1",
