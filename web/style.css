@@ -1631,3 +1631,78 @@ th[aria-sort="descending"] .sort-indicator::after {
     width: 100%;
   }
 }
+
+
+/* 目录路径左右分栏 */
+.path-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
+  gap: 0.7rem;
+  width: 100%;
+  min-width: 0;
+  align-items: stretch;
+}
+.path-list-panel,
+.path-add-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 0.45rem;
+  padding: 0.6rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-subtle);
+}
+.path-list-panel .inline-label,
+.path-add-panel .inline-label {
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  font-weight: 650;
+}
+.path-list-panel .path-tags {
+  flex: 1 1 auto;
+  align-content: flex-start;
+}
+.path-list-panel .path-tag {
+  flex: 0 1 100%;
+}
+.path-empty-hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+.path-tags:not(:empty) + .path-empty-hint {
+  display: none;
+}
+.path-add-panel {
+  justify-content: center;
+}
+.path-add-panel .path-add-row {
+  flex-wrap: wrap;
+}
+.path-add-panel .path-add-row input {
+  flex: 1 1 100%;
+  width: 100%;
+}
+@media (max-width: 760px) {
+  .path-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .path-add-panel .path-add-row {
+    flex-wrap: nowrap;
+  }
+  .path-add-panel .path-add-row input {
+    flex: 1 1 auto;
+    width: 0;
+  }
+}
+@media (max-width: 560px) {
+  .path-add-panel .path-add-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+  }
+  .path-add-panel .path-add-row input {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+}

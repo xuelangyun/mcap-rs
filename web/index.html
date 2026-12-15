@@ -13,21 +13,20 @@
     <section class="toolbar-card" aria-label="扫描与筛选控制">
       <search>
         <form id="scanForm" class="scan-form">
-          <label for="pathInput" class="inline-label">目录路径</label>
-          <div class="path-editor">
-            <div id="pathTags" class="path-tags" aria-label="已添加的目录路径"></div>
-            <div class="path-add-row">
-              <input
-                id="pathInput"
-                name="path"
-                type="text"
-                placeholder="输入目录路径，或点击浏览目录添加"
-                autocomplete="off"
-                spellcheck="false"
-              >
-              <button type="button" id="addPathBtn" class="btn btn-secondary">添加</button>
-              <button type="button" id="browseBtn" class="btn btn-secondary">浏览目录</button>
-            </div>
+          <div class="path-layout">
+            <section class="path-list-panel" aria-label="已选目录">
+              <label for="pathInput" class="inline-label">目录路径</label>
+              <div id="pathTags" class="path-tags" aria-label="已添加的目录路径"></div>
+              <p class="path-empty-hint">添加一个或多个目录，统计时会依次扫描。</p>
+            </section>
+            <section class="path-add-panel" aria-label="添加目录">
+              <span class="inline-label">添加目录</span>
+              <div class="path-add-row">
+                <input id="pathInput" name="path" type="text" placeholder="输入目录路径" autocomplete="off" spellcheck="false">
+                <button type="button" id="addPathBtn" class="btn btn-secondary">添加</button>
+                <button type="button" id="browseBtn" class="btn btn-secondary">浏览目录</button>
+              </div>
+            </section>
           </div>
           <div class="scan-actions">
             <button type="submit" id="scanBtn" class="btn btn-primary">开始统计</button>
