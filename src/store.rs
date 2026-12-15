@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
-use serde::Serialize;
+use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection};
+use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Mutex, time::{SystemTime, UNIX_EPOCH}};
 
 use crate::scanner::ResultData;
@@ -18,6 +18,112 @@ pub struct Overview {
     pub error_count: i64,
     pub total_duration_ns: i64,
     pub scan_runs: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StatsFilter {
+    pub date_from: String,
+    pub date_to: String,
+    pub operator_code: String,
+    pub task_code: String,
+    pub qc_status: String,
+    pub scan_status: String,
+    pub uploaded: String,
+    pub keyword: String,
+    pub only_uncovered: bool,
+    pub page: usize,
+    pub page_size: usize,
+    pub sort_by: String,
+    pub sort_order: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsKpi {
+    pub total_count: i64,
+    pub total_duration_ns: i64,
+    pub pass_count: i64,
+    pub pass_duration_ns: i64,
+    pub fail_count: i64,
+    pub fail_duration_ns: i64,
+    pub pending_count: i64,
+    pub pending_duration_ns: i64,
+    pub uploaded_count: i64,
+    pub uploaded_duration_ns: i64,
+    pub inspected_pass_rate: f64,
+    pub total_pass_ratio: f64,
+    pub operator_count: i64,
+    pub task_count: i64,
+    pub schedule_uncovered_count: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorSummaryRow {
+    pub operator_code: String,
+    pub total_count: i64,
+    pub total_duration_ns: i64,
+    pub pass_count: i64,
+    pub pass_duration_ns: i64,
+    pub fail_count: i64,
+    pub fail_duration_ns: i64,
+    pub pending_count: i64,
+    pub pending_duration_ns: i64,
+    pub uploaded_count: i64,
+    pub uploaded_duration_ns: i64,
+    pub inspected_pass_rate: f64,
+    pub total_pass_ratio: f64,
+    pub work_days: i64,
+    pub task_count: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsFilterOptions {
+    pub operators: Vec<String>,
+    pub tasks: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsSummaryResponse {
+    pub kpi: StatsKpi,
+    pub operators: Vec<OperatorSummaryRow>,
+    pub options: StatsFilterOptions,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsEpisodeItem {
+    pub episode_id: String,
+    pub relative_path: String,
+    pub task_dir: String,
+    pub task_code: String,
+    pub task_name: String,
+    pub operate_time: String,
+    pub operate_date: String,
+    pub operator_code: String,
+    pub operator_source: String,
+    pub scan_status: String,
+    pub qc_status: String,
+    pub uploaded: bool,
+    pub primary_topic: String,
+    pub primary_duration_ns: i64,
+    pub primary_frame_count: i64,
+    pub fin_file_size: i64,
+    pub inspector_username: String,
+    pub schedule_warning: String,
+    pub last_seen_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsEpisodeResponse {
+    pub total: i64,
+    pub page: usize,
+    pub page_size: usize,
+    pub items: Vec<StatsEpisodeItem>,
 }
 
 impl Store {
@@ -272,6 +378,185 @@ impl Store {
         Ok(())
     }
 
+    pub fn query_stats_summary(&self, filter: &StatsFilter) -> Result<StatsSummaryResponse> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let (where_sql, args) = build_stats_where(filter);
+
+        let mut response = StatsSummaryResponse::default();
+        response.kpi = connection.query_row(
+            &format!(
+                "SELECT
+                    COUNT(*),
+                    COALESCE(SUM(primary_duration_ns),0),
+                    COALESCE(SUM(CASE WHEN qc_status='pass' THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN qc_status='pass' THEN primary_duration_ns ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN qc_status='fail' THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN qc_status='fail' THEN primary_duration_ns ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN qc_status='pending' THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN qc_status='pending' THEN primary_duration_ns ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN uploaded=1 THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN uploaded=1 THEN primary_duration_ns ELSE 0 END),0),
+                    COUNT(DISTINCT CASE WHEN operator_code<>'' THEN operator_code END),
+                    COUNT(DISTINCT CASE WHEN COALESCE(NULLIF(task_code,''),task_dir)<>'' THEN COALESCE(NULLIF(task_code,''),task_dir) END),
+                    COALESCE(SUM(CASE WHEN schedule_warning<>'' THEN 1 ELSE 0 END),0)
+                 FROM episodes {where_sql}"
+            ),
+            params_from_iter(args.iter()),
+            |row| {
+                let mut kpi = StatsKpi {
+                    total_count: row.get(0)?,
+                    total_duration_ns: row.get(1)?,
+                    pass_count: row.get(2)?,
+                    pass_duration_ns: row.get(3)?,
+                    fail_count: row.get(4)?,
+                    fail_duration_ns: row.get(5)?,
+                    pending_count: row.get(6)?,
+                    pending_duration_ns: row.get(7)?,
+                    uploaded_count: row.get(8)?,
+                    uploaded_duration_ns: row.get(9)?,
+                    operator_count: row.get(10)?,
+                    task_count: row.get(11)?,
+                    schedule_uncovered_count: row.get(12)?,
+                    ..Default::default()
+                };
+                kpi.inspected_pass_rate = percentage(kpi.pass_count, kpi.pass_count + kpi.fail_count);
+                kpi.total_pass_ratio = percentage(kpi.pass_count, kpi.total_count);
+                Ok(kpi)
+            },
+        )?;
+
+        let operator_sql = format!(
+            "SELECT
+                operator_code, COUNT(*), COALESCE(SUM(primary_duration_ns),0),
+                COALESCE(SUM(CASE WHEN qc_status='pass' THEN 1 ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN qc_status='pass' THEN primary_duration_ns ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN qc_status='fail' THEN 1 ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN qc_status='fail' THEN primary_duration_ns ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN qc_status='pending' THEN 1 ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN qc_status='pending' THEN primary_duration_ns ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN uploaded=1 THEN 1 ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN uploaded=1 THEN primary_duration_ns ELSE 0 END),0),
+                COUNT(DISTINCT CASE WHEN operate_date<>'' THEN operate_date END),
+                COUNT(DISTINCT CASE WHEN COALESCE(NULLIF(task_code,''),task_dir)<>'' THEN COALESCE(NULLIF(task_code,''),task_dir) END)
+             FROM episodes {where_sql}
+             GROUP BY operator_code
+             ORDER BY
+                SUM(CASE WHEN qc_status='pass' THEN primary_duration_ns ELSE 0 END) DESC,
+                SUM(primary_duration_ns) DESC,
+                operator_code ASC"
+        );
+        let mut statement = connection.prepare(&operator_sql)?;
+        let rows = statement.query_map(params_from_iter(args.iter()), |row| {
+            let mut item = OperatorSummaryRow {
+                operator_code: row.get(0)?,
+                total_count: row.get(1)?,
+                total_duration_ns: row.get(2)?,
+                pass_count: row.get(3)?,
+                pass_duration_ns: row.get(4)?,
+                fail_count: row.get(5)?,
+                fail_duration_ns: row.get(6)?,
+                pending_count: row.get(7)?,
+                pending_duration_ns: row.get(8)?,
+                uploaded_count: row.get(9)?,
+                uploaded_duration_ns: row.get(10)?,
+                work_days: row.get(11)?,
+                task_count: row.get(12)?,
+                ..Default::default()
+            };
+            item.inspected_pass_rate = percentage(item.pass_count, item.pass_count + item.fail_count);
+            item.total_pass_ratio = percentage(item.pass_count, item.total_count);
+            Ok(item)
+        })?;
+        response.operators = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut operators = Vec::new();
+        let mut statement = connection.prepare(
+            "SELECT DISTINCT operator_code FROM episodes WHERE operator_code<>'' ORDER BY operator_code"
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            operators.push(row?);
+        }
+
+        let mut tasks = Vec::new();
+        let mut statement = connection.prepare(
+            "SELECT DISTINCT CASE WHEN task_code<>'' THEN task_code ELSE task_dir END
+             FROM episodes
+             WHERE task_code<>'' OR task_dir<>''
+             ORDER BY 1"
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            tasks.push(row?);
+        }
+        response.options = StatsFilterOptions { operators, tasks };
+        Ok(response)
+    }
+
+    pub fn query_stats_episodes(&self, filter: &StatsFilter) -> Result<StatsEpisodeResponse> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let (where_sql, args) = build_stats_where(filter);
+        let total: i64 = connection.query_row(
+            &format!("SELECT COUNT(*) FROM episodes {where_sql}"),
+            params_from_iter(args.iter()),
+            |row| row.get(0),
+        )?;
+        let page = filter.page.max(1);
+        let page_size = if filter.page_size == 0 { 50 } else { filter.page_size.clamp(1, 500) };
+        let offset = (page.saturating_sub(1)).saturating_mul(page_size);
+        let direction = if filter.sort_order.eq_ignore_ascii_case("asc") { "ASC" } else { "DESC" };
+        let order = match filter.sort_by.as_str() {
+            "primaryDurationNs" | "primary_duration_ns" => format!("primary_duration_ns {direction}, operate_unix_ns DESC"),
+            "operatorCode" | "operator_code" => format!("operator_code {direction}, operate_unix_ns DESC"),
+            "qcStatus" | "qc_status" => format!("qc_status {direction}, operate_unix_ns DESC"),
+            "taskDir" | "task_dir" => format!("task_dir {direction}, operate_unix_ns DESC"),
+            "operateDate" | "operate_date" => format!("operate_date {direction}, episode_id {direction}"),
+            _ => "operate_unix_ns DESC, episode_id DESC".to_string(),
+        };
+
+        let mut query_args = args.clone();
+        query_args.push(SqlValue::Integer(page_size as i64));
+        query_args.push(SqlValue::Integer(offset.min(i64::MAX as usize) as i64));
+        let sql = format!(
+            "SELECT episode_id,path,task_dir,task_code,task_name,operate_time,operate_date,
+                    operator_code,operator_source,scan_status,qc_status,uploaded,primary_topic,
+                    primary_duration_ns,primary_frame_count,file_size,inspector_username,
+                    schedule_warning,last_seen_at
+             FROM episodes {where_sql}
+             ORDER BY {order}
+             LIMIT ? OFFSET ?"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(query_args.iter()), |row| {
+            let timestamp: i64 = row.get(18)?;
+            Ok(StatsEpisodeItem {
+                episode_id: row.get(0)?,
+                relative_path: row.get(1)?,
+                task_dir: row.get(2)?,
+                task_code: row.get(3)?,
+                task_name: row.get(4)?,
+                operate_time: row.get(5)?,
+                operate_date: row.get(6)?,
+                operator_code: row.get(7)?,
+                operator_source: row.get(8)?,
+                scan_status: row.get(9)?,
+                qc_status: row.get(10)?,
+                uploaded: row.get::<_, i64>(11)? == 1,
+                primary_topic: row.get(12)?,
+                primary_duration_ns: row.get(13)?,
+                primary_frame_count: row.get(14)?,
+                fin_file_size: row.get(15)?,
+                inspector_username: row.get(16)?,
+                schedule_warning: row.get(17)?,
+                last_seen_at: chrono::DateTime::from_timestamp(timestamp, 0)
+                    .map(|value| value.to_rfc3339())
+                    .unwrap_or_default(),
+            })
+        })?;
+        let items = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(StatsEpisodeResponse { total, page, page_size, items })
+    }
+
     pub fn overview(&self) -> Result<Overview> {
         let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
         let mut overview = connection.query_row(
@@ -291,6 +576,64 @@ impl Store {
         )?;
         overview.scan_runs = connection.query_row("SELECT COUNT(*) FROM scan_runs", [], |row| row.get(0))?;
         Ok(overview)
+    }
+}
+
+fn percentage(numerator: i64, denominator: i64) -> f64 {
+    if denominator <= 0 { 0.0 } else { numerator as f64 * 100.0 / denominator as f64 }
+}
+
+fn build_stats_where(filter: &StatsFilter) -> (String, Vec<SqlValue>) {
+    let mut conditions = Vec::new();
+    let mut args = Vec::new();
+    let mut add_text = |condition: &str, value: &str| {
+        conditions.push(condition.to_string());
+        args.push(SqlValue::Text(value.to_string()));
+    };
+
+    if !filter.date_from.trim().is_empty() {
+        add_text("operate_date >= ?", filter.date_from.trim());
+    }
+    if !filter.date_to.trim().is_empty() {
+        add_text("operate_date <= ?", filter.date_to.trim());
+    }
+    if !filter.operator_code.trim().is_empty() {
+        add_text("operator_code = ?", filter.operator_code.trim());
+    }
+    if !filter.task_code.trim().is_empty() {
+        conditions.push("(task_code = ? OR task_dir = ?)".into());
+        args.push(SqlValue::Text(filter.task_code.trim().to_string()));
+        args.push(SqlValue::Text(filter.task_code.trim().to_string()));
+    }
+    if !filter.qc_status.trim().is_empty() && filter.qc_status != "all" {
+        add_text("qc_status = ?", filter.qc_status.trim());
+    }
+    match filter.scan_status.trim() {
+        "ok" => conditions.push("scan_status = 'ok'".into()),
+        "error" => conditions.push("scan_status <> 'ok'".into()),
+        _ => {}
+    }
+    match filter.uploaded.trim() {
+        "yes" => conditions.push("uploaded = 1".into()),
+        "no" => conditions.push("uploaded = 0".into()),
+        _ => {}
+    }
+    if filter.only_uncovered {
+        conditions.push("schedule_warning <> ''".into());
+    }
+    if !filter.keyword.trim().is_empty() {
+        let like = format!("%{}%", filter.keyword.trim());
+        conditions.push("(episode_id LIKE ? OR task_dir LIKE ? OR task_name LIKE ? OR inspector_username LIKE ? OR device_sn LIKE ?)".into());
+        for _ in 0..5 {
+            args.push(SqlValue::Text(like.clone()));
+        }
+    }
+    drop(add_text);
+
+    if conditions.is_empty() {
+        (String::new(), args)
+    } else {
+        (format!("WHERE {}", conditions.join(" AND ")), args)
     }
 }
 
