@@ -131,6 +131,7 @@ pub struct StatsSummaryResponse {
 pub struct StatsEpisodeItem {
     pub episode_id: String,
     pub relative_path: String,
+    pub source_bucket: String,
     pub task_dir: String,
     pub task_code: String,
     pub task_name: String,
@@ -1069,7 +1070,7 @@ impl Store {
             "SELECT episode_id,path,task_dir,task_code,task_name,operate_time,operate_date,
                     operator_code,operator_source,scan_status,qc_status,uploaded,primary_topic,
                     primary_duration_ns,primary_frame_count,file_size,inspector_username,
-                    matched_schedule_rule,schedule_warning,last_seen_at
+                    matched_schedule_rule,schedule_warning,last_seen_at,source_bucket
              FROM episodes {where_sql}
              ORDER BY {order}
              LIMIT ? OFFSET ?"
@@ -1080,6 +1081,7 @@ impl Store {
             Ok(StatsEpisodeItem {
                 episode_id: row.get(0)?,
                 relative_path: row.get(1)?,
+                source_bucket: row.get(20)?,
                 task_dir: row.get(2)?,
                 task_code: row.get(3)?,
                 task_name: row.get(4)?,
