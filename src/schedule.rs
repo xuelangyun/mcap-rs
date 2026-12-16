@@ -458,6 +458,11 @@ pub fn apply_to_result_with_db(result: &mut crate::scanner::ResultData, db_rules
             item.qc_metadata["matchedScheduleRule"] = json!(matched.matched_rule);
             item.qc_metadata["scheduleUncovered"] = json!(matched.uncovered);
             item.qc_metadata["scheduleWarning"] = json!(matched.warning);
+            item.operator_code = matched.operator_code.clone();
+            item.operator_source = matched.source.clone();
+            item.matched_schedule_rule = matched.matched_rule.clone();
+            item.schedule_uncovered = matched.uncovered;
+            item.schedule_warning = matched.warning.clone();
 
             if matched.uncovered {
                 uncovered_count += 1;

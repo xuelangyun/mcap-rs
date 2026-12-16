@@ -3,7 +3,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use std::{collections::BTreeSet,fs,path::{Path,PathBuf},time::Instant};
 pub type McapCacheLookup = dyn Fn(&str, &str, u64, u64) -> Option<(u64, u64, u64, u64, Vec<TopicDuration>)> + Sync;
-#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub fin_mtime_ns:u64,pub cache_hit:bool,pub global_start_ns:u64,pub global_end_ns:u64,pub global_duration_ns:u64,pub total_messages:u64,pub video_topics:Vec<TopicDuration>,pub primary_topic:String,pub primary_duration_ns:u64,pub primary_frame_count:u64,pub source_bucket:String,pub qc_metadata:serde_json::Value,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
+#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub fin_mtime_ns:u64,pub cache_hit:bool,pub global_start_ns:u64,pub global_end_ns:u64,pub global_duration_ns:u64,pub total_messages:u64,pub video_topics:Vec<TopicDuration>,pub primary_topic:String,pub primary_duration_ns:u64,pub primary_frame_count:u64,pub source_bucket:String,pub task_dir:String,pub task_code:String,pub site_code:String,pub dir_operator_suffix:String,pub operate_time:String,pub operate_unix_ns:i64,pub operate_date:String,pub operate_time_source:String,pub operator_code:String,pub operator_source:String,pub matched_schedule_rule:String,pub schedule_uncovered:bool,pub schedule_warning:String,#[serde(rename="qcInfo")] pub qc_info:serde_json::Value,#[serde(skip)] pub qc_metadata:serde_json::Value,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Group{pub name:String,pub path:String,pub root_path:String,pub level:String,pub is_empty:bool,pub items:Vec<Item>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct ResultData{pub root_path:String,pub level:String,pub elapsed_ms:u128,pub workers:usize,pub available_topics:Vec<String>,pub default_topic:String,pub groups:Vec<Group>,pub schedule_info:String,pub schedule_uncovered_count:usize,pub schedule_warnings:Vec<serde_json::Value>}
 fn fin(n:&str)->bool{n=="FIN.mcap"||n.ends_with(".FIN.mcap")}
@@ -79,6 +79,20 @@ fn item(p: &Path, result: anyhow::Result<DirectoryInfo>) -> Item {
                 primary_duration_ns: 0,
                 primary_frame_count: 0,
                 source_bucket: infer_source_bucket(p),
+                task_dir: String::new(),
+                task_code: String::new(),
+                site_code: String::new(),
+                dir_operator_suffix: String::new(),
+                operate_time: String::new(),
+                operate_unix_ns: 0,
+                operate_date: String::new(),
+                operate_time_source: String::new(),
+                operator_code: String::new(),
+                operator_source: String::new(),
+                matched_schedule_rule: String::new(),
+                schedule_uncovered: false,
+                schedule_warning: String::new(),
+                qc_info: serde_json::Value::Null,
                 qc_metadata: serde_json::Value::Null,
                 fin_path: info.fin_path,
                 file_count: info.file_count,
@@ -104,6 +118,20 @@ fn item(p: &Path, result: anyhow::Result<DirectoryInfo>) -> Item {
             primary_duration_ns: 0,
             primary_frame_count: 0,
             source_bucket: infer_source_bucket(p),
+            task_dir: String::new(),
+            task_code: String::new(),
+            site_code: String::new(),
+            dir_operator_suffix: String::new(),
+            operate_time: String::new(),
+            operate_unix_ns: 0,
+            operate_date: String::new(),
+            operate_time_source: String::new(),
+            operator_code: String::new(),
+            operator_source: String::new(),
+            matched_schedule_rule: String::new(),
+            schedule_uncovered: false,
+            schedule_warning: String::new(),
+            qc_info: serde_json::Value::Null,
             qc_metadata: serde_json::Value::Null,
             fin_path: None,
             file_count: 0,
@@ -190,6 +218,7 @@ fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
         item.error_message = format!("读取目录失败: {error}");
         set_primary_video(&mut item);
         item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics, item.global_start_ns);
+        populate_api_fields(&mut item);
         return item;
     }
 
@@ -204,6 +233,7 @@ fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
         };
         set_primary_video(&mut item);
         item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics, item.global_start_ns);
+        populate_api_fields(&mut item);
         return item;
     };
 
@@ -228,6 +258,7 @@ fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
         if item.status == "no_video_topic" { item.error_message = "MCAP 中未识别到视频 topic".into(); }
         set_primary_video(&mut item);
         item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics, item.global_start_ns);
+        populate_api_fields(&mut item);
         return item;
     }
 
@@ -255,6 +286,7 @@ fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
     // fallback operation timestamp when the folder name has no timestamp.
     set_primary_video(&mut item);
     item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics, item.global_start_ns);
+    populate_api_fields(&mut item);
     item
 }
 
@@ -268,6 +300,71 @@ fn set_primary_video(item: &mut Item) {
         item.primary_duration_ns = primary.duration_ns;
         item.primary_frame_count = primary.frame_count;
     }
+}
+
+fn populate_api_fields(item: &mut Item) {
+    item.task_dir = Path::new(&item.path).parent()
+        .and_then(Path::file_name)
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let task_info = item.qc_metadata.get("taskDir");
+    item.task_code = task_info
+        .and_then(|value| value.get("taskCode"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| item.qc_metadata.get("taskId").and_then(serde_json::Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    item.site_code = task_info
+        .and_then(|value| value.get("siteCode"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    item.dir_operator_suffix = task_info
+        .and_then(|value| value.get("operatorSuffix"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let operate = item.qc_metadata.get("operateTime");
+    item.operate_time = operate
+        .and_then(|value| value.get("operateTime"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    item.operate_unix_ns = operate
+        .and_then(|value| value.get("operateUnixNs"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    item.operate_date = operate
+        .and_then(|value| value.get("operateDate"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    item.operate_time_source = operate
+        .and_then(|value| value.get("timeSource"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    // The Go scanner returns task/time/schedule fields at ItemResult level and
+    // keeps the QC/meta/upload snapshot in the nested qcInfo object.
+    let mut qc_info = item.qc_metadata.clone();
+    if let Some(object) = qc_info.as_object_mut() {
+        for key in [
+            "operateTime",
+            "taskDir",
+            "operatorCode",
+            "operatorSource",
+            "matchedScheduleRule",
+            "scheduleUncovered",
+            "scheduleWarning",
+        ] {
+            object.remove(key);
+        }
+    }
+    item.qc_info = qc_info;
 }
 
 fn pick_default_topic(topics: &[String]) -> String {

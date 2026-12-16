@@ -866,14 +866,12 @@
       topicLine.title = topicSummary;
       noteCell.appendChild(topicLine);
 
-      const qcMetadata = item.qcMetadata || {};
-      const operate = qcMetadata.operateTime || {};
-      const operateText = operate.operateTime || "操作时间未知";
-      const operatorText = qcMetadata.operatorCode || "未分配";
+      const operateText = item.operateTime || "操作时间未知";
+      const operatorText = item.operatorCode || "未分配";
       const assignmentLine = document.createElement("span");
       assignmentLine.className = "single-line file-line";
-      assignmentLine.textContent = `${operateText} · 人员 ${operatorText}${qcMetadata.scheduleUncovered ? " · 排班未覆盖" : ""}`;
-      assignmentLine.title = qcMetadata.scheduleWarning || `${qcMetadata.operatorSource || "unassigned"} · ${qcMetadata.matchedScheduleRule || ""}`;
+      assignmentLine.textContent = `${operateText} · 人员 ${operatorText}${item.scheduleUncovered ? " · 排班未覆盖" : ""}`;
+      assignmentLine.title = item.scheduleWarning || `${item.operatorSource || "unassigned"} · ${item.matchedScheduleRule || ""}`;
       noteCell.appendChild(assignmentLine);
 
       const topicActions = document.createElement("div");
