@@ -947,7 +947,7 @@ impl Store {
                     COALESCE(SUM(CASE WHEN qc_status='pending' THEN primary_duration_ns ELSE 0 END),0)
              FROM episodes {where_sql}
              GROUP BY operator_code, CASE WHEN operate_date<>'' THEN operate_date ELSE '未知日期' END
-             ORDER BY operator_code ASC, operate_date ASC"
+             ORDER BY operator_code ASC, 2 ASC"
         );
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(args.iter()), |row| {
@@ -1604,6 +1604,31 @@ mod tests {
         assert_eq!(detail["videoTopics"][0]["frameCount"], 12);
         assert_eq!(detail["videoTopics"][0]["isPrimary"], true);
         assert!(store.query_episode_detail("missing").unwrap().is_none());
+    }
+
+
+    #[test]
+    fn daily_operator_summary_orders_by_display_date_like_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("daily-order.sqlite")).unwrap();
+        {
+            let connection = store.connection.lock().unwrap();
+            connection.execute(
+                "INSERT INTO episodes(episode_id,path,operate_date,operator_code,qc_status,primary_duration_ns)
+                 VALUES('ep-unknown','data/ep-unknown','','op01','pass',10)",
+                [],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO episodes(episode_id,path,operate_date,operator_code,qc_status,primary_duration_ns)
+                 VALUES('ep-dated','data/ep-dated','2026-12-01','op01','pass',20)",
+                [],
+            ).unwrap();
+        }
+
+        let summary = store.query_daily_operator_summary(&StatsFilter::default()).unwrap();
+        assert_eq!(summary.rows.len(), 2);
+        assert_eq!(summary.rows[0].operate_date, "2026-12-01");
+        assert_eq!(summary.rows[1].operate_date, "未知日期");
     }
 
     #[test]
