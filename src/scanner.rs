@@ -471,6 +471,13 @@ fn populate_api_fields(item: &mut Item) {
             "matchedScheduleRule",
             "scheduleUncovered",
             "scheduleWarning",
+            "isInFailDir",
+            "metaTaskId",
+            "collector",
+            "inspector",
+            "meta",
+            "qcRecord",
+            "uploadReceipt",
         ] {
             object.remove(key);
         }
@@ -727,6 +734,9 @@ mod tests {
         assert!(value["qcInfo"].get("operateTime").is_none());
         assert!(value["qcInfo"].get("taskDir").is_none());
         assert!(value["qcInfo"].get("operatorCode").is_none());
+        for key in ["isInFailDir", "metaTaskId", "collector", "inspector", "meta", "qcRecord", "uploadReceipt"] {
+            assert!(value["qcInfo"].get(key).is_none(), "unexpected qcInfo field: {key}");
+        }
         let _ = fs::remove_dir_all(root);
     }
 
