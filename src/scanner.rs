@@ -633,6 +633,35 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn symlink_mcap_entries_are_counted_and_fin_symlinks_are_recognized_like_go() {
+        use std::os::unix::fs::symlink;
+
+        let root = test_dir("symlink-mcap");
+        let target = root.join("target.mcap");
+        fs::write(&target, []).unwrap();
+
+        let missing_dir = root.join("missing");
+        fs::create_dir_all(&missing_dir).unwrap();
+        symlink(&target, missing_dir.join("capture.mcap")).unwrap();
+        let missing = scan_item(item(&missing_dir, dirs(&missing_dir)), None);
+        assert_eq!(missing.status, "missing_fin");
+        assert_eq!(
+            missing.error_message,
+            "缺失 *.FIN.mcap（仅存在: capture.mcap）"
+        );
+
+        let fin_dir = root.join("fin");
+        fs::create_dir_all(&fin_dir).unwrap();
+        symlink(&target, fin_dir.join("episode.FIN.mcap")).unwrap();
+        let fin = scan_item(item(&fin_dir, dirs(&fin_dir)), None);
+        assert_eq!(fin.fin_files, vec!["episode.FIN.mcap"]);
+        assert_eq!(fin.status, "invalid_mcap");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn custom_root_keeps_yujian_subdirectory_like_go() {
         let root = test_dir("custom-yujian");
