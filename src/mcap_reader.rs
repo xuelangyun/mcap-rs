@@ -874,4 +874,29 @@ mod tests {
         assert_eq!(topic.frame_count, 2);
     }
 
+
+    #[test]
+    fn inspect_rejects_missing_summary_and_invalid_magic_like_go() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcap-rs-envelope-errors-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let no_summary = dir.join("nosum.FIN.mcap");
+        let mut bytes = add_mcap_envelope(Vec::new());
+        let footer_offset = bytes.len() - TAIL_LEN;
+        bytes[footer_offset + 9..footer_offset + 17].copy_from_slice(&0u64.to_le_bytes());
+        std::fs::write(&no_summary, bytes).unwrap();
+        let error = inspect(&no_summary).unwrap_err().to_string();
+        assert!(error.contains("缺少 Summary"), "unexpected error: {error}");
+
+        let bad_magic = dir.join("bad.FIN.mcap");
+        std::fs::write(&bad_magic, vec![b'A'; 64]).unwrap();
+        let error = inspect(&bad_magic).unwrap_err().to_string();
+        assert!(error.contains("魔数"), "unexpected error: {error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
