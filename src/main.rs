@@ -368,6 +368,7 @@ async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) 
             cache_store.lookup_mcap_cache(episode_id, fin_file, size, mtime_ns).ok().flatten()
         };
         let mut result = scanner::scan_many_with_cache(&scan_paths, workers, Some(&cache_lookup))?;
+        result.root_path = scan_response_root_path(&paths, &targets);
         for group in &mut result.groups {
             if let Some(target) = targets.iter().find(|target| target.path.to_string_lossy() == group.root_path) {
                 group.source_bucket = target.source_bucket.clone();
@@ -388,6 +389,21 @@ async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) 
         ).into_response(),
         Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+fn scan_response_root_path(
+    requested_paths: &[PathBuf],
+    targets: &[discover::ScanTarget],
+) -> String {
+    if targets.len() == 1 {
+        targets[0].path.display().to_string()
+    } else {
+        requested_paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 }
 
@@ -719,6 +735,34 @@ mod tests {
         assert_eq!(effective_scan_workers(Some(8), 4), 8);
         assert_eq!(effective_scan_workers(Some(128), 4), 32);
         assert_eq!(effective_scan_workers(None, 128), 32);
+    }
+
+    #[test]
+    fn multi_target_scan_root_path_preserves_original_user_selection() {
+        let requested = vec![PathBuf::from("/data/recordings")];
+        let targets = vec![
+            discover::ScanTarget {
+                path: PathBuf::from("/data/recordings/data_original"),
+                source_bucket: "data_original".into(),
+            },
+            discover::ScanTarget {
+                path: PathBuf::from("/data/recordings/fail_data"),
+                source_bucket: "fail_data".into(),
+            },
+        ];
+        assert_eq!(
+            scan_response_root_path(&requested, &targets),
+            "/data/recordings"
+        );
+
+        let single = vec![discover::ScanTarget {
+            path: PathBuf::from("/data/recordings/data_original"),
+            source_bucket: "data_original".into(),
+        }];
+        assert_eq!(
+            scan_response_root_path(&requested, &single),
+            "/data/recordings/data_original"
+        );
     }
 
     #[test]
