@@ -1504,6 +1504,14 @@ mod tests {
         task_filter.task_code = "PRT-001".into();
         assert_eq!(store.query_stats_episodes(&task_filter).unwrap().total, 2);
 
+        {
+            let connection = store.connection.lock().unwrap();
+            connection.execute(
+                "UPDATE episodes SET source_bucket='data_original' WHERE episode_id='ep-pass-30'",
+                [],
+            ).unwrap();
+        }
+
         let mut detail_filter = StatsFilter::default();
         detail_filter.operator_code = "op01".into();
         detail_filter.page = 1;
@@ -1514,6 +1522,7 @@ mod tests {
         assert_eq!(page.total, 2);
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].episode_id, "ep-pass-30");
+        assert_eq!(page.items[0].source_bucket, "data_original");
         assert_eq!(page.items[0].primary_duration_ns, 30_000_000_000);
 
         let workbook = crate::export::generate(&store, &StatsFilter::default()).unwrap();
