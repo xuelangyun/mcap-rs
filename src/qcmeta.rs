@@ -1,34 +1,54 @@
-use serde_json::{json, Value};
 use chrono::{Local, TimeZone, Timelike};
-use std::{fs, path::Path};
+use serde::Deserialize;
+use serde_json::{json, value::RawValue, Value};
+use std::{collections::HashMap, fs, path::Path};
 
 fn read_json_with_raw(path: &Path, errors: &mut Vec<String>) -> (Option<Value>, Option<String>) {
-    match fs::read_to_string(path) {
-        Ok(raw) => {
-            let raw = raw.trim().to_string();
-            match serde_json::from_str::<Value>(&raw) {
-                Ok(value) => (Some(value), Some(raw)),
-                Err(error) => {
-                    errors.push(format!(
-                        "解析 {} 失败: {error}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                    (None, Some(raw))
-                }
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (None, None),
         Err(error) => {
-            errors.push(format!(
-                "读取 {} 失败: {error}",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            (None, None)
+            errors.push(format!("读取 {file_name} 失败: {error}"));
+            return (None, None);
+        }
+    };
+    // Match Go's Lstat-based reader: ordinary directories are treated as absent,
+    // while symlinks are read as paths and broken links report a read error.
+    if metadata.is_dir() {
+        return (None, None);
+    }
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw.trim().to_string(),
+        Err(error) => {
+            errors.push(format!("读取 {file_name} 失败: {error}"));
+            return (None, None);
+        }
+    };
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(value) if value.is_object() || value.is_null() => (Some(value), Some(raw)),
+        Ok(_) => {
+            errors.push(format!("解析 {file_name} 失败: JSON 顶层必须是对象"));
+            (None, Some(raw))
+        }
+        Err(error) => {
+            errors.push(format!("解析 {file_name} 失败: {error}"));
+            (None, Some(raw))
         }
     }
 }
 
+// Go's string-typed fields do not coerce numbers, booleans, arrays, or objects.
 fn string_value(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(Value::Null) | None => String::new(),
+        Some(_) => String::new(),
+    }
+}
+
+// QC timestamps are json.RawMessage in Go and accept either strings or JSON scalars.
+fn raw_scalar_string(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(text)) => text.trim().to_string(),
         Some(Value::Null) | None => String::new(),
@@ -49,16 +69,105 @@ fn account_value(record: Option<&Value>, meta: Option<&Value>, account: &str, fi
     }
 }
 
-fn compact_json(value: Option<&Value>) -> String {
-    value
-        .filter(|value| !value.is_null())
-        .map(Value::to_string)
-        .unwrap_or_default()
+// Keep the exact raw JSON token like Go's json.RawMessage, including whitespace
+// inside arrays and objects. Null and absent fields both become an empty string.
+fn raw_json_fields(raw: Option<&str>) -> HashMap<String, String> {
+    let Some(raw) = raw else { return HashMap::new(); };
+    let Ok(fields) = serde_json::from_str::<HashMap<String, &RawValue>>(raw) else {
+        return HashMap::new();
+    };
+    fields.into_iter()
+        .filter_map(|(key, value)| {
+            let value = value.get().trim();
+            (value != "null").then(|| (key, value.to_string()))
+        })
+        .collect()
+}
+
+fn raw_json_field(fields: &HashMap<String, String>, key: &str) -> String {
+    fields.get(key).cloned().unwrap_or_default()
+}
+
+fn validate_string_fields(value: &Value, file: &str, fields: &[&str], errors: &mut Vec<String>) {
+    for field in fields {
+        if let Some(found) = value.get(*field) {
+            if !found.is_null() && !found.is_string() {
+                errors.push(format!("解析 {file} 失败: 字段 {field} 类型错误，期望字符串"));
+            }
+        }
+    }
+}
+
+fn validate_account_field(value: &Value, file: &str, field: &str, errors: &mut Vec<String>) {
+    match value.get(field) {
+        None | Some(Value::Null) => {}
+        Some(account @ Value::Object(_)) => {
+            validate_string_fields(account, file, &["id", "username", "supplier"], errors);
+        }
+        Some(_) => errors.push(format!("解析 {file} 失败: 字段 {field} 类型错误，期望对象")),
+    }
+}
+
+fn validate_number_field(value: &Value, file: &str, field: &str, errors: &mut Vec<String>) {
+    if let Some(found) = value.get(field) {
+        if !found.is_null() && found.as_f64().is_none() {
+            errors.push(format!("解析 {file} 失败: 字段 {field} 类型错误，期望数字"));
+        }
+    }
+}
+
+fn validate_i64_field(value: &Value, file: &str, field: &str, errors: &mut Vec<String>) {
+    if let Some(found) = value.get(field) {
+        if !found.is_null() && found.as_i64().is_none() {
+            errors.push(format!("解析 {file} 失败: 字段 {field} 类型错误，期望整数"));
+        }
+    }
+}
+
+fn validate_metadata_types(
+    record: Option<&Value>,
+    meta: Option<&Value>,
+    receipt: Option<&Value>,
+    errors: &mut Vec<String>,
+) {
+    if let Some(value) = record {
+        validate_string_fields(value, "qc_record.json", &[
+            "schema_version", "episode_uuid", "status", "inspection_started_at",
+            "inspection_updated_at", "inspection_ended_at", "timing_source",
+            "task_id", "source_recording_id",
+        ], errors);
+        validate_account_field(value, "qc_record.json", "inspector", errors);
+        validate_account_field(value, "qc_record.json", "collector", errors);
+        validate_number_field(value, "qc_record.json", "collection_duration_seconds", errors);
+    }
+    if let Some(value) = meta {
+        validate_string_fields(value, "meta.json", &[
+            "device_sn", "robot-id", "robot_model", "device_kit_id", "software_baseline",
+            "sop_version", "task_list_version", "city", "state_province", "country",
+            "task-id", "task_name", "task_instruction", "task_variation", "environment-id",
+            "scene_name", "operator-id", "source_recording_id",
+        ], errors);
+        validate_account_field(value, "meta.json", "collector", errors);
+    }
+    if let Some(value) = receipt {
+        validate_string_fields(value, ".qc_upload.json", &[
+            "status", "uploadId", "prefix", "completedAt",
+        ], errors);
+        match value.get("identity") {
+            None | Some(Value::Null) => {}
+            Some(identity @ Value::Object(_)) => {
+                validate_string_fields(identity, ".qc_upload.json", &["finalFile", "recordSha256"], errors);
+                validate_i64_field(identity, ".qc_upload.json", "size", errors);
+            }
+            Some(_) => errors.push("解析 .qc_upload.json 失败: 字段 identity 类型错误，期望对象".into()),
+        }
+    }
 }
 
 fn marker(path: &Path, warnings: &mut Vec<String>) -> bool {
-    match fs::metadata(path) {
+    match fs::symlink_metadata(path) {
         Ok(metadata) => {
+            // Go uses Lstat and treats a symlink itself as a non-regular marker.
             if !metadata.is_file() {
                 warnings.push(format!("{} 不是普通文件", path.file_name().unwrap_or_default().to_string_lossy()));
             } else if metadata.len() > 0 {
@@ -72,6 +181,10 @@ fn marker(path: &Path, warnings: &mut Vec<String>) -> bool {
             false
         }
     }
+}
+
+fn file_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir())
 }
 
 /// Reads the QC markers and metadata files without making them prerequisites for MCAP scanning.
@@ -88,6 +201,10 @@ pub fn inspect(directory: &Path) -> Value {
     let (record, record_raw) = read_json_with_raw(&directory.join("qc_record.json"), &mut errors);
     let (meta, meta_raw) = read_json_with_raw(&directory.join("meta.json"), &mut errors);
     let (receipt, receipt_raw) = read_json_with_raw(&directory.join(".qc_upload.json"), &mut errors);
+
+    validate_metadata_types(record.as_ref(), meta.as_ref(), receipt.as_ref(), &mut errors);
+    let record_fields = raw_json_fields(record_raw.as_deref());
+    let meta_fields = raw_json_fields(meta_raw.as_deref());
 
     let is_in_fail_dir = directory.ancestors().any(|path| {
         path.file_name()
@@ -154,8 +271,8 @@ pub fn inspect(directory: &Path) -> Value {
         "markerWarning": warnings.join("; "),
         "hasQcRecord": record_raw.is_some(),
         "hasMetaJson": meta_raw.is_some(),
-        "hasMetaBeforeQc": directory.join("meta.before-qc.json").is_file(),
-        "hasMetadataYaml": directory.join("metadata.yaml").is_file(),
+        "hasMetaBeforeQc": file_exists(&directory.join("meta.before-qc.json")),
+        "hasMetadataYaml": file_exists(&directory.join("metadata.yaml")),
         "hasUploadReceipt": receipt_raw.is_some(),
         "uploaded": upload_status == "complete" && !upload_id.is_empty() && !upload_prefix.is_empty(),
 
@@ -169,17 +286,17 @@ pub fn inspect(directory: &Path) -> Value {
         "inspectionStartedAt": object_string(record.as_ref(), "inspection_started_at"),
         "inspectionUpdatedAt": object_string(record.as_ref(), "inspection_updated_at"),
         "inspectionEndedAt": object_string(record.as_ref(), "inspection_ended_at"),
-        "qcStartTimeUnix": string_value(record.as_ref().and_then(|v| v.get("start_time_unix"))),
-        "qcEndTimeUnix": string_value(record.as_ref().and_then(|v| v.get("end_time_unix"))),
-        "qcStartTimeNs": string_value(record.as_ref().and_then(|v| v.get("start_time_ns"))),
-        "qcEndTimeNs": string_value(record.as_ref().and_then(|v| v.get("end_time_ns"))),
+        "qcStartTimeUnix": raw_scalar_string(record.as_ref().and_then(|v| v.get("start_time_unix"))),
+        "qcEndTimeUnix": raw_scalar_string(record.as_ref().and_then(|v| v.get("end_time_unix"))),
+        "qcStartTimeNs": raw_scalar_string(record.as_ref().and_then(|v| v.get("start_time_ns"))),
+        "qcEndTimeNs": raw_scalar_string(record.as_ref().and_then(|v| v.get("end_time_ns"))),
         "qcDurationSeconds": record.as_ref()
             .and_then(|v| v.get("collection_duration_seconds"))
             .and_then(Value::as_f64)
             .unwrap_or(0.0),
         "qcTimingSource": object_string(record.as_ref(), "timing_source"),
-        "qcIncompleteFieldsJson": compact_json(record.as_ref().and_then(|v| v.get("incomplete_fields"))),
-        "qcSelectedItemsJson": compact_json(record.as_ref().and_then(|v| v.get("selected_items"))),
+        "qcIncompleteFieldsJson": raw_json_field(&record_fields, "incomplete_fields"),
+        "qcSelectedItemsJson": raw_json_field(&record_fields, "selected_items"),
         "qcRecordRaw": record_raw.unwrap_or_default(),
 
         "taskId": task_id,
@@ -202,8 +319,8 @@ pub fn inspect(directory: &Path) -> Value {
         "city": object_string(meta.as_ref(), "city"),
         "stateProvince": object_string(meta.as_ref(), "state_province"),
         "country": object_string(meta.as_ref(), "country"),
-        "collectionItemsJson": compact_json(meta.as_ref().and_then(|v| v.get("collection_items"))),
-        "versionsJson": compact_json(meta.as_ref().and_then(|v| v.get("versions"))),
+        "collectionItemsJson": raw_json_field(&meta_fields, "collection_items"),
+        "versionsJson": raw_json_field(&meta_fields, "versions"),
         "metaJsonRaw": meta_raw.unwrap_or_default(),
 
         "uploadStatus": upload_status,
@@ -391,6 +508,86 @@ mod tests {
         assert!(errors.contains("qc_record.json"));
         assert!(errors.contains("meta.json"));
         assert!(errors.contains(".qc_upload.json"));
+    }
+
+    #[test]
+    fn raw_json_fields_preserve_internal_whitespace_and_string_fields_remain_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("qc_record.json"),
+            r#"{ "status": 7, "task_id": 42, "start_time_ns": 1760000000000000000, "inspector": { "username": false }, "incomplete_fields": [ "field_a", { "field_b" : 2 } ], "selected_items": { "items" : [ 1, 2 ] } }"#,
+        ).unwrap();
+        fs::write(
+            dir.path().join("meta.json"),
+            r#"{ "device_sn": 9, "task_name": true, "task-id": null, "collection_items": [ "cup", { "count" : 2 } ], "versions": { "app" : [ 1, 2 ] } }"#,
+        ).unwrap();
+
+        let value = inspect(dir.path());
+        assert_eq!(value["qcStatus"], "pending");
+        assert_eq!(value["taskId"], "");
+        assert_eq!(value["inspectorUsername"], "");
+        assert_eq!(value["qcStartTimeNs"], "1760000000000000000");
+        assert_eq!(value["qcIncompleteFieldsJson"], r#"[ "field_a", { "field_b" : 2 } ]"#);
+        assert_eq!(value["qcSelectedItemsJson"], r#"{ "items" : [ 1, 2 ] }"#);
+        assert_eq!(value["deviceSn"], "");
+        assert_eq!(value["taskName"], "");
+        assert_eq!(value["collectionItemsJson"], r#"[ "cup", { "count" : 2 } ]"#);
+        assert_eq!(value["versionsJson"], r#"{ "app" : [ 1, 2 ] }"#);
+        let errors = value["metadataParseError"].as_str().unwrap();
+        assert!(errors.contains("qc_record.json"));
+        assert!(errors.contains("字段 status"));
+        assert!(errors.contains("meta.json"));
+        assert!(errors.contains("字段 device_sn"));
+    }
+
+    #[test]
+    fn non_object_json_roots_are_reported_like_go_struct_unmarshal() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("qc_record.json"), r#"["pass"]"#).unwrap();
+        fs::write(dir.path().join(".qc_upload.json"), "true").unwrap();
+        let value = inspect(dir.path());
+        assert_eq!(value["hasQcRecord"], true);
+        assert_eq!(value["hasUploadReceipt"], true);
+        assert_eq!(value["qcStatus"], "pending");
+        let errors = value["metadataParseError"].as_str().unwrap();
+        assert!(errors.contains("qc_record.json"));
+        assert!(errors.contains(".qc_upload.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marker_and_metadata_presence_follow_go_lstat_semantics() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("marker-target");
+        fs::write(&target, "").unwrap();
+        symlink(&target, dir.path().join(".qc_pass")).unwrap();
+
+        let target_dir = dir.path().join("metadata-target-dir");
+        fs::create_dir(&target_dir).unwrap();
+        symlink(&target_dir, dir.path().join("meta.before-qc.json")).unwrap();
+
+        let broken_target = dir.path().join("does-not-exist");
+        symlink(&broken_target, dir.path().join("metadata.yaml")).unwrap();
+
+        let value = inspect(dir.path());
+        assert_eq!(value["qcStatus"], "pass");
+        assert_eq!(value["hasPassMarker"], true);
+        assert!(value["markerWarning"].as_str().unwrap().contains(".qc_pass 不是普通文件"));
+        assert_eq!(value["hasMetaBeforeQc"], true);
+        assert_eq!(value["hasMetadataYaml"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_metadata_symlink_is_reported_as_read_error() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        symlink(dir.path().join("missing-target"), dir.path().join("qc_record.json")).unwrap();
+
+        let value = inspect(dir.path());
+        assert_eq!(value["hasQcRecord"], false);
+        assert!(value["metadataParseError"].as_str().unwrap().contains("读取 qc_record.json 失败"));
     }
 
     #[test]
