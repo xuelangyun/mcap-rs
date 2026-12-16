@@ -1427,8 +1427,8 @@ mod tests {
             ).unwrap();
             connection.execute(
                 "INSERT INTO episode_video_topics(
-                    episode_id,topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count
-                 ) VALUES('episode-detail','/cam_arm_l/color/video',1,'schema',1000,5000001000,5000000000,12)",
+                    episode_id,topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count,is_primary
+                 ) VALUES('episode-detail','/cam_arm_l/color/video',1,'schema',1000,5000001000,5000000000,12,1)",
                 [],
             ).unwrap();
         }
