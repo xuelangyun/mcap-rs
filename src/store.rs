@@ -1169,7 +1169,7 @@ mod tests {
         let store = Store::open(dir.path().join("detail.sqlite")).unwrap();
         let connection = store.connection.lock().unwrap();
         connection.execute(
-            "INSERT INTO episodes(
+            r#"INSERT INTO episodes(
                 episode_id,path,scan_status,fin_file,file_size,global_duration_ns,
                 primary_topic,primary_duration_ns,metadata_json,task_dir,task_code,
                 task_name,qc_status,uploaded,inspector_username,device_sn,
@@ -1197,7 +1197,7 @@ mod tests {
                 'PRT-001_op01','PRT-001','task-a','pass',1,'inspector-a','SN-01',
                 '2026-12-15 09:00:00.000',1760000000000000000,'2026-12-15',
                 'folder_name','op01','dir_suffix','','0','',90,1760000000,1760000001
-             )",
+             )"#,
             [],
         ).unwrap();
         drop(connection);
