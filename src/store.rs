@@ -23,6 +23,7 @@ pub struct Overview {
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IngestSummary {
+    pub scan_run_id: i64,
     pub total_scanned: usize,
     pub inserted_count: usize,
     pub updated_count: usize,
@@ -766,6 +767,7 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(IngestSummary {
+            scan_run_id,
             total_scanned: total_count,
             inserted_count,
             updated_count,
