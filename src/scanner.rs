@@ -413,8 +413,7 @@ mod tests {
     }
 
     #[test]
-    #[test]
-    fn planner_ignores_yujian_directory() {
+    fn planner_ignores_yujian_directory {
         let root = test_dir("ignore-yujian");
         fs::create_dir_all(root.join("yujian").join("unrelated")).unwrap();
         fs::create_dir_all(root.join("task-001")).unwrap();

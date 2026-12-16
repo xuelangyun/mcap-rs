@@ -57,7 +57,9 @@ pub fn inspect(directory: &Path) -> Value {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let (status, source) = if is_in_fail_dir {
+    let (status, source) = if is_in_fail_dir && fail {
+        ("fail", "fail_dir+.qc_fail")
+    } else if is_in_fail_dir {
         ("fail", "fail_dir")
     } else if fail {
         ("fail", ".qc_fail")
@@ -134,6 +136,17 @@ mod tests {
         assert_eq!(value["taskId"], "PRT-123");
         assert_eq!(value["collector"]["username"], "worker");
         assert_eq!(value["hasMetaJson"], true);
+    }
+
+    #[test]
+    fn fail_data_and_fail_marker_report_both_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let item = root.path().join("fail_data").join("task").join("episode");
+        fs::create_dir_all(&item).unwrap();
+        fs::write(item.join(".qc_fail"), "").unwrap();
+        let value = inspect(&item);
+        assert_eq!(value["qcStatus"], "fail");
+        assert_eq!(value["qcStatusSource"], "fail_dir+.qc_fail");
     }
 
     #[test]

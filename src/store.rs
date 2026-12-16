@@ -517,18 +517,6 @@ impl Store {
                 ])?;
             }
         }
-        tx.execute(
-            "UPDATE scan_runs
-             SET inserted_count=?1,updated_count=?2,cache_hit_count=?3,error_count=?4
-             WHERE id=?5",
-            params![
-                inserted_count as i64,
-                updated_count as i64,
-                cache_hit_count as i64,
-                error_count as i64,
-                scan_run_id
-            ],
-        )?;
         tx.commit()?;
         Ok(())
     }
