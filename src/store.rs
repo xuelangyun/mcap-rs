@@ -681,17 +681,9 @@ impl Store {
                     };
                     if item.cache_hit { cache_hit_count += 1; }
 
-                    let primary = item.video_topics.iter()
-                        .find(|topic| {
-                            let lower = topic.topic.to_ascii_lowercase();
-                            lower.contains("/cam_head_f/") && lower.contains("/video")
-                        })
-                        .or_else(|| item.video_topics.iter().find(|topic| topic.topic.to_ascii_lowercase().contains("/video")))
-                        .or_else(|| item.video_topics.iter().find(|topic| topic.topic.to_ascii_lowercase().contains("video")))
-                        .or_else(|| item.video_topics.first());
-                    let primary_topic = primary.map(|topic| topic.topic.as_str()).unwrap_or("");
-                    let primary_duration = primary.map(|topic| topic.duration_ns).unwrap_or(0);
-                    let primary_frames = primary.map(|topic| topic.frame_count).unwrap_or(0);
+                    let primary_topic = item.primary_topic.as_str();
+                    let primary_duration = item.primary_duration_ns;
+                    let primary_frames = item.primary_frame_count;
                     let operate = item.qc_metadata.get("operateTime");
                     let operate_time = operate.and_then(|v| v.get("operateTime")).and_then(|v| v.as_str()).unwrap_or("");
                     let operate_unix_ns = operate.and_then(|v| v.get("operateUnixNs")).and_then(|v| v.as_i64()).unwrap_or(0);

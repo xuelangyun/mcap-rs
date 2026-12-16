@@ -443,12 +443,13 @@
       return { isHealthy: false, hasTopic: false, durationNs: 0, frameCount: 0 };
     }
     const topics = item.videoTopics || [];
-    const matched = topics.find((topic) => {
-      const name = topic.topic.toLowerCase();
-      return name.includes("/cam_head_f/") && name.includes("/video");
-    }) || topics.find((topic) => topic.topic.toLowerCase().includes("/video"))
-      || topics.find((topic) => topic.topic.toLowerCase().includes("video"))
-      || topics[0];
+    const matched = topics.find((topic) => topic.topic === item.primaryTopic)
+      || topics.find((topic) => {
+        const name = topic.topic.toLowerCase();
+        return name.includes("/cam_head_f/") && name.includes("/video");
+      }) || topics.find((topic) => topic.topic.toLowerCase().includes("/video"))
+        || topics.find((topic) => topic.topic.toLowerCase().includes("video"))
+        || topics[0];
     if (!matched) {
       return { isHealthy: false, hasTopic: false, durationNs: 0, frameCount: 0 };
     }

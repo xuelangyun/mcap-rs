@@ -499,28 +499,11 @@ fn prefix_len(value: &str) -> usize {
     ["operator", "collector", "op"].iter().find(|p| value.starts_with(**p)).map(|p| p.len()).unwrap_or(value.len())
 }
 
-pub fn enrich(
-    episode_id: &str,
-    directory: &Path,
-    topics: &[crate::mcap_reader::TopicDuration],
-    global_start_ns: u64,
-) -> Value {
+pub fn enrich(episode_id: &str, directory: &Path, topics: &[crate::mcap_reader::TopicDuration]) -> Value {
     let mut metadata = inspect(directory);
-
-    // Match Go's pickDefaultTopic() before deriving operation time. Using the
-    // minimum first-frame time across every camera can shift a recording to a
-    // different operation date when secondary cameras start earlier.
-    let primary = topics.iter()
-        .find(|topic| {
-            let lower = topic.topic.to_ascii_lowercase();
-            lower.contains("/cam_head_f/") && lower.contains("/video")
-        })
-        .or_else(|| topics.iter().find(|topic| topic.topic.to_ascii_lowercase().contains("/video")))
-        .or_else(|| topics.iter().find(|topic| topic.topic.to_ascii_lowercase().contains("video")))
-        .or_else(|| topics.first());
-    let primary_first_frame_ns = primary.map(|topic| topic.first_frame_ns).unwrap_or(0);
+    let first = topics.iter().map(|t| t.first_frame_ns).filter(|v| *v > 0).min().unwrap_or(0);
     let qc_start = metadata.get("qcStartTimeNs").and_then(Value::as_str).unwrap_or("");
-    let operate = parse_operate_time(episode_id, primary_first_frame_ns, global_start_ns, qc_start);
+    let operate = parse_operate_time(episode_id, first, 0, qc_start);
     // Go derives task metadata from the parent task directory, while the
     // operation timestamp is derived from the episode directory name.
     let task_dir = directory.parent()
@@ -570,48 +553,12 @@ mod parsing_tests {
     }
 
     #[test]
-    fn enrich_uses_go_primary_topic_first_frame_then_global_start() {
-        let root = tempfile::tempdir().unwrap();
-        let task_dir = root.path().join("task_op01");
-        let episode_dir = task_dir.join("episode_without_timestamp");
-        fs::create_dir_all(&episode_dir).unwrap();
-        let topics = vec![
-            crate::mcap_reader::TopicDuration {
-                channel_id: 1,
-                topic: "/cam_arm_l/color/video".into(),
-                schema_name: "foxglove.CompressedVideo".into(),
-                first_frame_ns: 1_600_000_000_000_000_000,
-                end_frame_ns: 1_610_000_000_000_000_000,
-                duration_ns: 10_000_000_000,
-                frame_count: 100,
-            },
-            crate::mcap_reader::TopicDuration {
-                channel_id: 2,
-                topic: "/cam_head_f/stereo/video".into(),
-                schema_name: "foxglove.CompressedVideo".into(),
-                first_frame_ns: 1_700_000_000_000_000_000,
-                end_frame_ns: 1_710_000_000_000_000_000,
-                duration_ns: 10_000_000_000,
-                frame_count: 100,
-            },
-        ];
-
-        let metadata = enrich("episode_without_timestamp", &episode_dir, &topics, 1_500_000_000_000_000_000);
-        assert_eq!(metadata["operateTime"]["timeSource"], "mcap_first_frame");
-        assert_eq!(metadata["operateTime"]["operateUnixNs"], 1_700_000_000_000_000_000_i64);
-
-        let fallback = enrich("episode_without_timestamp", &episode_dir, &[], 1_500_000_000_000_000_000);
-        assert_eq!(fallback["operateTime"]["timeSource"], "mcap_global_start");
-        assert_eq!(fallback["operateTime"]["operateUnixNs"], 1_500_000_000_000_000_000_i64);
-    }
-
-    #[test]
     fn enriches_task_metadata_from_parent_directory() {
         let root = tempfile::tempdir().unwrap();
         let task_dir = root.path().join("PRT-544_site_001_room_op02");
         let episode_dir = task_dir.join("20261203_142530_123");
         fs::create_dir_all(&episode_dir).unwrap();
-        let metadata = enrich("20261203_142530_123", &episode_dir, &[], 0);
+        let metadata = enrich("20261203_142530_123", &episode_dir, &[]);
         assert_eq!(metadata["taskDir"]["taskCode"], "PRT-544");
         assert_eq!(metadata["taskDir"]["siteCode"], "site_001");
         assert_eq!(metadata["taskDir"]["operatorSuffix"], "op02");

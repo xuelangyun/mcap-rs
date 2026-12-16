@@ -3,7 +3,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use std::{collections::BTreeSet,fs,path::{Path,PathBuf},time::Instant};
 pub type McapCacheLookup = dyn Fn(&str, &str, u64, u64) -> Option<(u64, u64, u64, u64, Vec<TopicDuration>)> + Sync;
-#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub fin_mtime_ns:u64,pub cache_hit:bool,pub global_start_ns:u64,pub global_end_ns:u64,pub global_duration_ns:u64,pub total_messages:u64,pub video_topics:Vec<TopicDuration>,pub source_bucket:String,pub qc_metadata:serde_json::Value,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
+#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub fin_mtime_ns:u64,pub cache_hit:bool,pub global_start_ns:u64,pub global_end_ns:u64,pub global_duration_ns:u64,pub total_messages:u64,pub video_topics:Vec<TopicDuration>,pub primary_topic:String,pub primary_duration_ns:u64,pub primary_frame_count:u64,pub source_bucket:String,pub qc_metadata:serde_json::Value,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Group{pub name:String,pub path:String,pub root_path:String,pub level:String,pub is_empty:bool,pub items:Vec<Item>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct ResultData{pub root_path:String,pub level:String,pub elapsed_ms:u128,pub workers:usize,pub available_topics:Vec<String>,pub default_topic:String,pub groups:Vec<Group>,pub schedule_info:String,pub schedule_uncovered_count:usize,pub schedule_warnings:Vec<serde_json::Value>}
 fn fin(n:&str)->bool{n=="FIN.mcap"||n.ends_with(".FIN.mcap")}
@@ -75,6 +75,9 @@ fn item(p: &Path, result: anyhow::Result<DirectoryInfo>) -> Item {
                 global_duration_ns: 0,
                 total_messages: 0,
                 video_topics: Vec::new(),
+                primary_topic: String::new(),
+                primary_duration_ns: 0,
+                primary_frame_count: 0,
                 source_bucket: infer_source_bucket(p),
                 qc_metadata: serde_json::Value::Null,
                 fin_path: info.fin_path,
@@ -97,6 +100,9 @@ fn item(p: &Path, result: anyhow::Result<DirectoryInfo>) -> Item {
             global_duration_ns: 0,
             total_messages: 0,
             video_topics: Vec::new(),
+            primary_topic: String::new(),
+            primary_duration_ns: 0,
+            primary_frame_count: 0,
             source_bucket: infer_source_bucket(p),
             qc_metadata: serde_json::Value::Null,
             fin_path: None,
@@ -182,6 +188,7 @@ fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
     if let Some(error) = item.scan_error.take() {
         item.status = "invalid_mcap".into();
         item.error_message = format!("读取目录失败: {error}");
+        set_primary_video(&mut item);
         item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics, item.global_start_ns);
         return item;
     }
@@ -195,6 +202,7 @@ fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
         } else {
             "未找到 *.FIN.mcap".into()
         };
+        set_primary_video(&mut item);
         item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics, item.global_start_ns);
         return item;
     };
@@ -218,6 +226,7 @@ fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
         item.cache_hit = true;
         item.status = if item.video_topics.is_empty() { "no_video_topic" } else { "ok" }.into();
         if item.status == "no_video_topic" { item.error_message = "MCAP 中未识别到视频 topic".into(); }
+        set_primary_video(&mut item);
         item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics, item.global_start_ns);
         return item;
     }
@@ -244,8 +253,21 @@ fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
     }
     // Enrich after MCAP inspection so the first video frame can be used as a
     // fallback operation timestamp when the folder name has no timestamp.
+    set_primary_video(&mut item);
     item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics, item.global_start_ns);
     item
+}
+
+fn set_primary_video(item: &mut Item) {
+    item.primary_topic.clear();
+    item.primary_duration_ns = 0;
+    item.primary_frame_count = 0;
+    let topic_names = item.video_topics.iter().map(|topic| topic.topic.clone()).collect::<Vec<_>>();
+    item.primary_topic = pick_default_topic(&topic_names);
+    if let Some(primary) = item.video_topics.iter().find(|topic| topic.topic == item.primary_topic) {
+        item.primary_duration_ns = primary.duration_ns;
+        item.primary_frame_count = primary.frame_count;
+    }
 }
 
 fn pick_default_topic(topics: &[String]) -> String {
@@ -462,6 +484,9 @@ mod tests {
         assert!(item.cache_hit);
         assert_eq!(item.file_size, b"not an MCAP file".len() as u64);
         assert_eq!(item.video_topics[0].frame_count, 90);
+        assert_eq!(item.primary_topic, "/cam_head_f/stereo/video");
+        assert_eq!(item.primary_duration_ns, 9_000_000_000);
+        assert_eq!(item.primary_frame_count, 90);
         let _ = fs::remove_dir_all(root);
     }
 
