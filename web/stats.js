@@ -361,62 +361,100 @@
 
   function renderEpisodeDetail(detail) {
     el.detailBody.replaceChildren();
-    const metadata = detail.metadata || {};
-    const sections = [
-      ["基本信息", [
-        ["数据 ID", detail.episodeId], ["目录路径", detail.relativePath],
-        ["所属分组", detail.groupName], ["FIN 文件", detail.finFile],
-        ["文件大小", bytes(detail.finFileSize)], ["扫描状态", detail.scanStatus],
-        ["全局时长", hms(detail.globalDurationNs)], ["主视频 Topic", detail.primaryTopic],
-        ["主视频时长", hms(detail.primaryDurationNs)],
-        ["主视频帧数", Number(detail.primaryFrameCount || 0).toLocaleString()]
-      ]],
-      ["人员与任务", [
-        ["操作时间", detail.operateTime || detail.operateDate],
-        ["操作时间来源", detail.operateTimeSource],
-        ["采集人员", detail.operatorCode], ["人员归属来源", detail.operatorSource],
-        ["匹配排班规则", detail.matchedScheduleRule],
-        ["排班未覆盖", detail.scheduleUncovered ? "是" : "否"],
-        ["排班提醒", detail.scheduleWarning],
-        ["任务目录", detail.taskDir], ["任务编号", detail.taskCode],
-        ["任务名称", detail.taskName], ["质检员", detail.inspectorUsername],
-        ["设备 SN", detail.deviceSn]
-      ]],
-      ["质检与上传", [
-        ["质检状态", detail.qcStatus],
-        ["上传状态", detail.uploaded ? "已上传" : "未上传"],
-        ["质检状态来源", metadata.qcStatusSource],
-        ["存在 .qc_pass", metadata.hasPassMarker ? "是" : "否"],
-        ["存在 .qc_fail", metadata.hasFailMarker ? "是" : "否"],
-        ["存在 qc_record.json", metadata.hasQcRecord ? "是" : "否"],
-        ["存在 meta.json", metadata.hasMetaJson ? "是" : "否"],
-        ["存在 meta.before-qc.json", metadata.hasMetaBeforeQc ? "是" : "否"],
-        ["存在 metadata.yaml", metadata.hasMetadataYaml ? "是" : "否"],
-        ["存在上传回执", metadata.hasUploadReceipt ? "是" : "否"]
-      ]],
-      ["扫描记录", [
-        ["首次入库", detail.firstSeenAt], ["最近扫描", detail.lastSeenAt],
-        ["扫描路径", detail.relativePath]
-      ]]
-    ];
-    for (const [title, fields] of sections) {
+
+    const makeGroup = (headingText, pairs) => {
       const section = document.createElement("section");
       section.className = "episode-detail-card";
       const heading = document.createElement("h3");
-      heading.textContent = title;
+      heading.textContent = headingText;
       const list = document.createElement("dl");
       list.className = "episode-detail-grid";
-      for (const [label, value] of fields) list.append(detailField(label, value));
+      for (const [label, value] of pairs) list.append(detailField(label, value));
       section.append(heading, list);
-      el.detailBody.append(section);
-    }
+      return section;
+    };
 
-    const topics = document.createElement("section");
-    topics.className = "episode-detail-card";
+    const qcLabel = statusLabel(detail.qcStatus);
+    const uploadedLabel = detail.uploaded
+      ? `是 (${detail.uploadStatus || "complete"})`
+      : "否";
+    const durationLabel = Number(detail.qcDurationSeconds || 0) > 0
+      ? `${Number(detail.qcDurationSeconds).toFixed(3)}s (${detail.qcTimingSource || "-"})`
+      : "-";
+    const markerLabel =
+      `.qc_pass=${detail.hasPassMarker ? "有" : "无"} / .qc_fail=${detail.hasFailMarker ? "有" : "无"}` +
+      (detail.markerWarning ? ` (${detail.markerWarning})` : "");
+
+    el.detailBody.append(
+      makeGroup("采集归属与存储位置", [
+        ["数据唯一 ID", detail.episodeId],
+        ["采集人员", `${detail.operatorCode || "未分配"} (${detail.operatorSource || "-"})`],
+        ["命中排班规则", detail.matchedScheduleRule],
+        ["排班提醒", detail.scheduleWarning],
+        ["目录后缀人员", detail.dirOperatorSuffix],
+        ["操作时间", `${detail.operateTime || "-"} (${detail.operateTimeSource || "-"})`],
+        ["任务目录 / 任务号", `${detail.taskDir || "-"} / ${detail.taskCode || "-"}`],
+        ["来源桶", detail.sourceBucket],
+        ["站点编号", detail.siteCode],
+        ["相对路径（无盘符）", detail.relativePath],
+        ["首次 / 最近入库", `${detail.firstSeenAt || "-"} / ${detail.lastSeenAt || "-"}`]
+      ]),
+      makeGroup("质检状态与 qc_record.json", [
+        ["质检状态", `${qcLabel} (${detail.qcStatusSource || "-"})`],
+        ["标记文件", markerLabel],
+        ["质检员", `${detail.inspectorUsername || "-"} (${detail.inspectorSupplier || "-"})`],
+        ["质检员 ID", detail.inspectorId],
+        ["质检开始 / 结束", `${detail.inspectionStartedAt || "-"} ~ ${detail.inspectionEndedAt || "-"}`],
+        ["质检更新时间", detail.inspectionUpdatedAt],
+        ["采集员账号", `${detail.collectorUsername || "-"} (${detail.collectorSupplier || "-"})`],
+        ["采集员 ID", detail.collectorId],
+        ["qc_record 起止 Unix 秒", `${detail.qcStartTimeUnix || "-"} ~ ${detail.qcEndTimeUnix || "-"}`],
+        ["qc_record 起止纳秒", `${detail.qcStartTimeNs || "-"} ~ ${detail.qcEndTimeNs || "-"}`],
+        ["qc_record 采集时长", durationLabel],
+        ["未填写字段", detail.qcIncompleteFieldsJson],
+        ["选定物品", detail.qcSelectedItemsJson],
+        ["主视频精确时长", detail.primaryDurationNs > 0
+          ? `${hms(detail.primaryDurationNs)} (${(detail.primaryDurationNs / 1e9).toFixed(3)}s, ${detail.primaryFrameCount || 0} 帧)`
+          : "-"],
+        ["MCAP 全局时长", detail.globalDurationNs > 0
+          ? `${(detail.globalDurationNs / 1e9).toFixed(3)}s`
+          : "-"]
+      ]),
+      makeGroup("上传回执与设备元数据 (meta.json)", [
+        ["是否已上传", uploadedLabel],
+        ["Upload ID", detail.uploadId],
+        ["OSS 前缀", detail.uploadPrefix],
+        ["上传完成时间", detail.uploadCompletedAt],
+        ["回执 FIN 文件", detail.uploadFinalFile],
+        ["回执 FIN 大小", detail.uploadFinalSize ? bytes(detail.uploadFinalSize) : "-"],
+        ["回执 qc_record SHA256", detail.uploadRecordSha256],
+        ["采集设备 SN", detail.deviceSn],
+        ["机器人", `${detail.robotId || "-"} (${detail.robotModel || "-"})`],
+        ["设备套件 ID", detail.deviceKitId],
+        ["软件基线 / SOP", `${detail.softwareBaseline || "-"} / ${detail.sopVersion || "-"}`],
+        ["任务清单版本", detail.taskListVersion],
+        ["任务名称 / 场景", `${detail.taskName || "-"} / ${detail.sceneName || "-"}`],
+        ["环境 ID", detail.environmentId],
+        ["采集地区", `${detail.city || "-"} ${detail.stateProvince || ""} ${detail.country || ""}`],
+        ["meta.json 操作员 ID", detail.metaOperatorId],
+        ["源录制 ID", detail.sourceRecordingId],
+        ["meta.json 任务 ID", detail.metaTaskId],
+        ["任务说明", detail.taskInstruction],
+        ["任务变体", detail.taskVariation],
+        ["采集物品 JSON", detail.collectionItemsJson],
+        ["版本信息 JSON", detail.versionsJson],
+        ["目录辅助文件", `meta.json=${detail.hasMetaJson ? "有" : "无"}, meta.before-qc=${detail.hasMetaBeforeQc ? "有" : "无"}, metadata.yaml=${detail.hasMetadataYaml ? "有" : "无}, qc_upload=${detail.hasUploadReceipt ? "有" : "无"}`],
+        ["元数据解析异常", detail.metadataParseError],
+        ["扫描异常", detail.scanError]
+      ])
+    );
+
+    const topicSection = document.createElement("section");
+    topicSection.className = "episode-detail-card";
     const topicHeading = document.createElement("h3");
-    topicHeading.textContent = "视频 Topic 明细";
-    topics.append(topicHeading);
     const topicRows = detail.videoTopics || [];
+    topicHeading.textContent = `全部视频 Topic 明细 (${topicRows.length})`;
+    topicSection.append(topicHeading);
     if (topicRows.length) {
       const wrapper = document.createElement("div");
       wrapper.className = "episode-detail-topic-wrap";
@@ -424,35 +462,64 @@
       tableEl.className = "episode-detail-topic-table";
       const thead = document.createElement("thead");
       const headRow = document.createElement("tr");
-      for (const label of ["Topic", "Channel ID", "Schema", "首帧时间(ns)", "末帧时间(ns)", "时长", "帧数", "主视频"]) {
-        const th = document.createElement("th"); th.textContent = label; headRow.append(th);
+      for (const label of ["Topic", "主视频", "Channel ID", "Schema", "首帧时间(ns)", "末帧时间(ns)", "时长", "帧数"]) {
+        const th = document.createElement("th");
+        th.textContent = label;
+        headRow.append(th);
       }
       thead.append(headRow);
       const tbody = document.createElement("tbody");
       for (const topic of topicRows) {
         const row = document.createElement("tr");
         const values = [
-          topic.topic, topic.channelId, topic.schemaName, topic.firstFrameNs,
-          topic.endFrameNs, hms(topic.durationNs), Number(topic.frameCount || 0).toLocaleString(),
-          topic.isPrimary ? "是" : "否"
+          topic.topic,
+          topic.isPrimary ? "是" : "",
+          topic.channelId,
+          topic.schemaName,
+          topic.firstFrameNs,
+          topic.endFrameNs,
+          hms(topic.durationNs),
+          Number(topic.frameCount || 0).toLocaleString()
         ];
         for (const value of values) {
-          const td = document.createElement("td"); td.textContent = value === undefined ? "-" : String(value);
-          row.append(td);
+          const cellEl = document.createElement("td");
+          cellEl.textContent = value === null || value === undefined || value === "" ? "-" : String(value);
+          row.append(cellEl);
         }
         tbody.append(row);
       }
-      tableEl.append(thead, tbody); wrapper.append(tableEl); topics.append(wrapper);
+      tableEl.append(thead, tbody);
+      wrapper.append(tableEl);
+      topicSection.append(wrapper);
     } else {
-      const empty = document.createElement("p"); empty.className = "muted-text";
-      empty.textContent = "没有保存视频 Topic 信息。"; topics.append(empty);
+      const empty = document.createElement("p");
+      empty.className = "muted-text";
+      empty.textContent = "没有保存视频 Topic 信息。";
+      topicSection.append(empty);
     }
-    el.detailBody.append(topics);
+    el.detailBody.append(topicSection);
 
+    for (const [label, raw] of [
+      ["qc_record.json 原文", detail.qcRecordRaw],
+      ["meta.json 原文", detail.metaJsonRaw],
+      [".qc_upload.json 原文", detail.uploadReceiptRaw]
+    ]) {
+      if (!raw) continue;
+      const rawSection = document.createElement("details");
+      rawSection.className = "episode-detail-card episode-detail-raw";
+      const summary = document.createElement("summary");
+      summary.textContent = label;
+      const pre = document.createElement("pre");
+      pre.textContent = raw;
+      rawSection.append(summary, pre);
+      el.detailBody.append(rawSection);
+    }
+
+    const metadata = detail.qcMetadata || detail.metadata || {};
     const raw = document.createElement("details");
     raw.className = "episode-detail-card episode-detail-raw";
     const summary = document.createElement("summary");
-    summary.textContent = "完整原始元数据 JSON";
+    summary.textContent = "完整解析元数据 JSON";
     const pre = document.createElement("pre");
     pre.textContent = JSON.stringify(metadata, null, 2);
     raw.append(summary, pre);
