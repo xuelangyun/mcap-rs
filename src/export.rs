@@ -49,7 +49,7 @@ pub fn generate(store: &Store, filter: &StatsFilter) -> Result<Vec<u8>> {
     let seconds = Format::new().set_num_format("0.000");
     let hours = Format::new().set_num_format("0.0");
     let percent = Format::new().set_num_format("0.00%");
-    let datetime = Format::new().set_num_format("yyyy-mm-dd hh:mm:ss.000");
+    let datetime = Format::new().set_num_format("yyyy-mm-dd hh:mm:ss");
     let date = Format::new().set_num_format("yyyy-mm-dd");
 
     write_operator_sheet(&mut workbook, &header, &duration, &seconds, &percent, &summary.operators)?;
@@ -262,13 +262,24 @@ fn write_datetime_or_text(ws: &mut Worksheet, row: u32, col: u16, raw: &str, for
         return Ok(());
     }
     let normalized = if let Ok(datetime) = DateTime::parse_from_rfc3339(value) {
-        datetime.naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+        Some(
+            datetime
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string(),
+        )
     } else {
-        value.replace('T', " ").trim_end_matches('Z').to_string()
+        chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f"))
+            .ok()
+            .map(|datetime| datetime.format("%Y-%m-%d %H:%M:%S").to_string())
     };
-    match ExcelDateTime::parse_from_str(&normalized) {
-        Ok(datetime) => { ws.write_datetime_with_format(row, col, &datetime, format)?; }
-        Err(_) => { ws.write_string(row, col, value)?; }
+    match normalized
+        .as_deref()
+        .and_then(|value| ExcelDateTime::parse_from_str(value).ok())
+    {
+        Some(datetime) => { ws.write_datetime_with_format(row, col, &datetime, format)?; }
+        None => { ws.write_string(row, col, value)?; }
     }
     Ok(())
 }
@@ -291,8 +302,16 @@ mod tests {
         let parsed = ExcelDateTime::parse_from_str("2026-12-01 08:00:00.123").unwrap();
         assert!(parsed.to_excel() > 0.0);
         let value = DateTime::parse_from_rfc3339("2026-12-01T08:00:00Z").unwrap();
-        let normalized = value.naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+        let normalized = value.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string();
         assert!(ExcelDateTime::parse_from_str(&normalized).is_ok());
+        assert_eq!(
+            value.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string().len(),
+            19
+        );
+        assert!(chrono::NaiveDateTime::parse_from_str(
+            "2026-12-01 08:00:00.942",
+            "%Y-%m-%d %H:%M:%S%.f"
+        ).is_ok());
     }
 
     #[test]
