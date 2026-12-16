@@ -107,6 +107,19 @@ code,
   flex: 0 0 auto;
 }
 
+.scan-auto-fail {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  white-space: nowrap;
+}
+
+.scan-auto-fail input[type="checkbox"] {
+  flex: 0 0 auto;
+  inline-size: auto;
+  margin: 0;
+}
+
 .inline-label {
   font-size: 0.8rem;
   font-weight: 600;
