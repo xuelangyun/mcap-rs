@@ -544,6 +544,59 @@ mod tests {
     }
 
     #[test]
+    fn scan_item_serializes_go_compatible_top_level_metadata() {
+        let root = test_dir("api-shape");
+        let task = root.join("PRT-544_site_001_room_op02");
+        let episode = task.join("20261203_142530_123");
+        fs::create_dir_all(&episode).unwrap();
+        let mut scanned = item(&episode, dirs(&episode));
+        scanned.qc_metadata = serde_json::json!({
+            "qcStatus": "pass",
+            "qcStatusSource": ".qc_pass",
+            "inspectorUsername": "inspector-a",
+            "operateTime": {
+                "operateTime": "2026-12-03 14:25:30.123",
+                "operateUnixNs": 1796307930123000000_i64,
+                "operateDate": "2026-12-03",
+                "timeSource": "folder_name",
+                "valid": true,
+                "secondOfDay": 51930
+            },
+            "taskDir": {
+                "taskCode": "PRT-544",
+                "siteCode": "site_001",
+                "operatorSuffix": "op02"
+            },
+            "operatorCode": "op02",
+            "operatorSource": "dir_suffix",
+            "matchedScheduleRule": "",
+            "scheduleUncovered": false,
+            "scheduleWarning": ""
+        });
+        populate_api_fields(&mut scanned);
+        scanned.operator_code = "op02".into();
+        scanned.operator_source = "dir_suffix".into();
+
+        let value = serde_json::to_value(&scanned).unwrap();
+        assert_eq!(value["taskDir"], "PRT-544_site_001_room_op02");
+        assert_eq!(value["taskCode"], "PRT-544");
+        assert_eq!(value["siteCode"], "site_001");
+        assert_eq!(value["dirOperatorSuffix"], "op02");
+        assert_eq!(value["operateTime"], "2026-12-03 14:25:30.123");
+        assert_eq!(value["operateDate"], "2026-12-03");
+        assert_eq!(value["operateTimeSource"], "folder_name");
+        assert_eq!(value["operatorCode"], "op02");
+        assert_eq!(value["operatorSource"], "dir_suffix");
+        assert_eq!(value["qcInfo"]["qcStatus"], "pass");
+        assert_eq!(value["qcInfo"]["inspectorUsername"], "inspector-a");
+        assert!(value.get("qcMetadata").is_none());
+        assert!(value["qcInfo"].get("operateTime").is_none());
+        assert!(value["qcInfo"].get("taskDir").is_none());
+        assert!(value["qcInfo"].get("operatorCode").is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn planner_ignores_yujian_directory() {
         let root = test_dir("ignore-yujian");
         fs::create_dir_all(root.join("yujian").join("unrelated")).unwrap();
