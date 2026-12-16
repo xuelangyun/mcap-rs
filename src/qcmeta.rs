@@ -171,15 +171,17 @@ fn marker(path: &Path, warnings: &mut Vec<String>) -> bool {
             if !metadata.is_file() {
                 warnings.push(format!("{} 不是普通文件", path.file_name().unwrap_or_default().to_string_lossy()));
             } else if metadata.len() > 0 {
-                warnings.push(format!("{} 非空", path.file_name().unwrap_or_default().to_string_lossy()));
+                warnings.push(format!(
+                    "{} 非空({} bytes)",
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    metadata.len()
+                ));
             }
             true
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            warnings.push(format!("检查 {} 失败: {error}", path.file_name().unwrap_or_default().to_string_lossy()));
-            false
-        }
+        // Go's marker inspection deliberately treats every Lstat error as
+        // an absent marker without adding a warning.
+        Err(_) => false
     }
 }
 
@@ -552,6 +554,16 @@ mod tests {
         let errors = value["metadataParseError"].as_str().unwrap();
         assert!(errors.contains("qc_record.json"));
         assert!(errors.contains(".qc_upload.json"));
+    }
+
+    #[test]
+    fn nonempty_marker_warning_includes_byte_count_like_go() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".qc_fail"), b"abc").unwrap();
+        let value = inspect(dir.path());
+        assert_eq!(value["hasFailMarker"], true);
+        assert_eq!(value["qcStatus"], "fail");
+        assert!(value["markerWarning"].as_str().unwrap().contains(".qc_fail 非空(3 bytes)"));
     }
 
     #[cfg(unix)]
