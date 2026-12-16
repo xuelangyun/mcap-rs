@@ -395,11 +395,11 @@ async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) 
 }
 
 fn split_scan_paths(raw: &str) -> Vec<PathBuf> {
-    raw.split([';', '；', '\\n', '\\r'])
+    raw.split([';', '；', '\n', '\r'])
         .map(|part| {
             PathBuf::from(
                 part.trim()
-                    .trim_matches(|ch| ch == '"' || ch == '\\'' || ch == '`')
+                    .trim_matches(|ch| ch == '"' || ch == '\'' || ch == '`')
                     .to_string(),
             )
         })
@@ -755,13 +755,13 @@ mod tests {
     #[test]
     fn split_scan_paths_matches_go_quote_and_delimiter_handling() {
         let paths = split_scan_paths(
-            r#" `C:\\data\\one` ; 'D:\\data\\two' ； "/mnt/data/three" "#,
+            r#" `C:\data\one` ; 'D:\data\two' ； "/mnt/data/three" "#,
         );
         assert_eq!(
             paths,
             vec![
-                PathBuf::from(r"C:\\data\\one"),
-                PathBuf::from(r"D:\\data\\two"),
+                PathBuf::from(r"C:\data\one"),
+                PathBuf::from(r"D:\data\two"),
                 PathBuf::from("/mnt/data/three"),
             ]
         );
