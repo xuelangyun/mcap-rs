@@ -1338,6 +1338,62 @@ mod tests {
     }
 
     #[test]
+    fn export_query_returns_go_report_metadata_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("export-query.sqlite")).unwrap();
+        {
+            let connection = store.connection.lock().unwrap();
+            connection.execute(
+                "INSERT INTO episodes(
+                    episode_id,path,scan_status,fin_file,file_size,global_duration_ns,
+                    primary_topic,primary_duration_ns,primary_frame_count,metadata_json,
+                    task_dir,task_code,site_code,dir_operator_suffix,task_name,
+                    qc_status,uploaded,inspector_username,device_sn,operate_time,
+                    operate_unix_ns,operate_date,operate_time_source,operator_code,
+                    operator_source,matched_schedule_rule,schedule_uncovered,schedule_warning,
+                    first_seen_at,last_seen_at
+                 ) VALUES(
+                    'export-episode','data/export-episode','ok','main.FIN.mcap',1234,9000000000,
+                    '/cam_head_f/video',8000000000,80,
+                    ?1,'PRT-544_site_001_op02','PRT-544','site_001','op02','整理任务',
+                    'pass',1,'inspector-a','SN-001','2026-12-01 08:00:00.000',
+                    1796112000000000000,'2026-12-01','folder_name','op02','dir_suffix',
+                    'disk schedule','0','',1760000000,1760000100
+                 )",
+                [r#"{
+                    "qcStatusSource":".qc_pass",
+                    "qcDurationSeconds":58.25,
+                    "inspectorSupplier":"qc-supplier",
+                    "inspectionStartedAt":"2026-12-01T08:10:00Z",
+                    "inspectionEndedAt":"2026-12-01T08:11:00Z",
+                    "uploadId":"upload-123",
+                    "uploadPrefix":"oss/galbot/task",
+                    "uploadCompletedAt":"2026-12-01T08:12:00Z",
+                    "robotId":"robot-01",
+                    "sceneName":"living-room"
+                }"#],
+            ).unwrap();
+        }
+
+        let rows = store.query_export_episodes(&StatsFilter::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.episode_id, "export-episode");
+        assert_eq!(row.task_code, "PRT-544");
+        assert_eq!(row.site_code, "site_001");
+        assert_eq!(row.qc_status_source, ".qc_pass");
+        assert_eq!(row.qc_duration_seconds, 58.25);
+        assert_eq!(row.inspector_supplier, "qc-supplier");
+        assert_eq!(row.inspection_started_at, "2026-12-01T08:10:00Z");
+        assert_eq!(row.upload_id, "upload-123");
+        assert_eq!(row.upload_prefix, "oss/galbot/task");
+        assert_eq!(row.robot_id, "robot-01");
+        assert_eq!(row.scene_name, "living-room");
+        assert!(row.first_seen_at.starts_with("2025-10-09"));
+        assert!(row.last_seen_at.starts_with("2025-10-09"));
+    }
+
+    #[test]
     fn episode_video_topics_schema_persists_primary_flag() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("primary-topic.sqlite")).unwrap();
