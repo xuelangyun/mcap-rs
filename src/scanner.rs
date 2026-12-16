@@ -499,7 +499,7 @@ fn default_topic_for_roots(roots: &[PathBuf], groups: &[Group]) -> String {
     for root in roots {
         let root_path = root.to_string_lossy();
         let mut topics = BTreeSet::new();
-        for group in groups.iter().filter(|group| group.root_path == root_path) {
+        for group in groups.iter().filter(|group| group.root_path == root_path.as_ref()) {
             for item in &group.items {
                 for topic in &item.video_topics {
                     topics.insert(topic.topic.clone());
