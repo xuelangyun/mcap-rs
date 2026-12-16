@@ -677,6 +677,127 @@ mod tests {
         file
     }
 
+    fn synthetic_multi_chunk_mcap() -> Vec<u8> {
+        let mut file = MAGIC.to_vec();
+        let chunks: [(u16, &[u64]); 4] = [
+            (1, &[2_000_000_000, 6_000_000_000]),
+            (1, &[1_000_000_000, 9_500_000_000]),
+            (2, &[500_000_000, 20_000_000_000]),
+            (3, &[3_000_000_000]),
+        ];
+        let mut written = Vec::with_capacity(chunks.len());
+        for (channel_id, timestamps) in chunks {
+            let offset = file.len() as u64;
+            let record = index_record(channel_id, timestamps);
+            let body_len = record.len() - 9;
+            file.extend_from_slice(&record);
+            let min = *timestamps.iter().min().unwrap();
+            let max = *timestamps.iter().max().unwrap();
+            written.push((channel_id, min, max, offset, (body_len + 9) as u64));
+        }
+
+        let summary_start = file.len() as u64;
+        let mut schema = Vec::new();
+        schema.extend_from_slice(&1u16.to_le_bytes());
+        append_string(&mut schema, "galbot.sensor_proto.CompressedImage");
+        append_string(&mut schema, "protobuf");
+        append_string(&mut schema, "");
+        append_record(&mut file, 0x03, &schema);
+
+        let mut schema = Vec::new();
+        schema.extend_from_slice(&2u16.to_le_bytes());
+        append_string(&mut schema, "galbot.core_proto.StringValue");
+        append_string(&mut schema, "protobuf");
+        append_string(&mut schema, "");
+        append_record(&mut file, 0x03, &schema);
+
+        for (channel_id, schema_id, topic) in [
+            (1u16, 1u16, "/cam_head_f/stereo_color_l/video"),
+            (2u16, 2u16, "/cam_head_f/meta_data/params"),
+            (3u16, 1u16, "/cam_arm_l/color/video"),
+        ] {
+            let mut channel = Vec::new();
+            channel.extend_from_slice(&channel_id.to_le_bytes());
+            channel.extend_from_slice(&schema_id.to_le_bytes());
+            append_string(&mut channel, topic);
+            append_string(&mut channel, "protobuf");
+            channel.extend_from_slice(&0u32.to_le_bytes());
+            append_record(&mut file, 0x04, &channel);
+        }
+
+        for (channel_id, start, end, offset, index_length) in &written {
+            let mut chunk_index = Vec::new();
+            chunk_index.extend_from_slice(&start.to_le_bytes());
+            chunk_index.extend_from_slice(&end.to_le_bytes());
+            chunk_index.extend_from_slice(&0u64.to_le_bytes());
+            chunk_index.extend_from_slice(&0u64.to_le_bytes());
+            chunk_index.extend_from_slice(&10u32.to_le_bytes());
+            chunk_index.extend_from_slice(&channel_id.to_le_bytes());
+            chunk_index.extend_from_slice(&offset.to_le_bytes());
+            chunk_index.extend_from_slice(&index_length.to_le_bytes());
+            chunk_index.extend_from_slice(&0u32.to_le_bytes());
+            chunk_index.extend_from_slice(&0u64.to_le_bytes());
+            chunk_index.extend_from_slice(&0u64.to_le_bytes());
+            append_record(&mut file, 0x08, &chunk_index);
+        }
+
+        let mut statistics = Vec::new();
+        statistics.extend_from_slice(&7u64.to_le_bytes());
+        statistics.extend_from_slice(&2u16.to_le_bytes());
+        statistics.extend_from_slice(&3u32.to_le_bytes());
+        statistics.extend_from_slice(&0u32.to_le_bytes());
+        statistics.extend_from_slice(&0u32.to_le_bytes());
+        statistics.extend_from_slice(&(written.len() as u32).to_le_bytes());
+        statistics.extend_from_slice(&500_000_000u64.to_le_bytes());
+        statistics.extend_from_slice(&20_000_000_000u64.to_le_bytes());
+        statistics.extend_from_slice(&30u32.to_le_bytes());
+        for (channel_id, count) in [(1u16, 4u64), (2u16, 2u64), (3u16, 1u64)] {
+            statistics.extend_from_slice(&channel_id.to_le_bytes());
+            statistics.extend_from_slice(&count.to_le_bytes());
+        }
+        append_record(&mut file, 0x0B, &statistics);
+
+        let summary_offset_start = file.len() as u64;
+        let mut footer = Vec::new();
+        footer.extend_from_slice(&summary_start.to_le_bytes());
+        footer.extend_from_slice(&summary_offset_start.to_le_bytes());
+        footer.extend_from_slice(&0u32.to_le_bytes());
+        append_record(&mut file, 0x02, &footer);
+        file.extend_from_slice(MAGIC);
+        file
+    }
+
+    #[test]
+    fn inspect_matches_go_overlapping_multi_chunk_and_mixed_topics() {
+        let path = std::env::temp_dir().join(format!(
+            "mcap-rs-multi-chunk-fixture-{}.mcap",
+            std::process::id()
+        ));
+        std::fs::write(&path, synthetic_multi_chunk_mcap()).unwrap();
+        let result = inspect(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(result.total_messages, 7);
+        assert_eq!(result.global_start_ns, 500_000_000);
+        assert_eq!(result.global_end_ns, 20_000_000_000);
+        assert_eq!(result.global_duration_ns, 19_500_000_000);
+        assert_eq!(result.video_topics.len(), 2);
+
+        let arm = &result.video_topics[0];
+        assert_eq!(arm.topic, "/cam_arm_l/color/video");
+        assert_eq!(arm.first_frame_ns, 3_000_000_000);
+        assert_eq!(arm.end_frame_ns, 3_000_000_000);
+        assert_eq!(arm.duration_ns, 0);
+        assert_eq!(arm.frame_count, 1);
+
+        let head = &result.video_topics[1];
+        assert_eq!(head.topic, "/cam_head_f/stereo_color_l/video");
+        assert_eq!(head.first_frame_ns, 1_000_000_000);
+        assert_eq!(head.end_frame_ns, 9_500_000_000);
+        assert_eq!(head.duration_ns, 8_500_000_000);
+        assert_eq!(head.frame_count, 4);
+    }
+
     #[test]
     fn inspect_matches_go_style_synthetic_mcap() {
         let path = std::env::temp_dir().join(format!(
