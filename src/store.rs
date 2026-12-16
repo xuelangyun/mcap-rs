@@ -153,6 +153,45 @@ pub struct StatsEpisodeItem {
     pub last_seen_at: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct StatsExportRow {
+    pub episode_id: String,
+    pub task_dir: String,
+    pub task_code: String,
+    pub task_name: String,
+    pub site_code: String,
+    pub operate_time: String,
+    pub operate_date: String,
+    pub operator_code: String,
+    pub matched_schedule_rule: String,
+    pub schedule_warning: String,
+    pub dir_operator_suffix: String,
+    pub qc_status: String,
+    pub qc_status_source: String,
+    pub uploaded: bool,
+    pub primary_topic: String,
+    pub primary_duration_ns: i64,
+    pub primary_frame_count: i64,
+    pub global_duration_ns: i64,
+    pub qc_duration_seconds: f64,
+    pub scan_status: String,
+    pub scan_error: String,
+    pub primary_fin_file: String,
+    pub fin_file_size: i64,
+    pub inspector_username: String,
+    pub inspector_supplier: String,
+    pub inspection_started_at: String,
+    pub inspection_ended_at: String,
+    pub upload_id: String,
+    pub upload_prefix: String,
+    pub upload_completed_at: String,
+    pub device_sn: String,
+    pub robot_id: String,
+    pub scene_name: String,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatsEpisodeResponse {
@@ -1108,6 +1147,80 @@ impl Store {
         })?;
         let items = rows.collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(StatsEpisodeResponse { total, page, page_size, items })
+    }
+
+    /// Return every filtered episode with the same metadata fields as the Go Excel report.
+    pub fn query_export_episodes(&self, filter: &StatsFilter) -> Result<Vec<StatsExportRow>> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let (where_sql, args) = build_stats_where(filter);
+        let sql = format!(
+            "SELECT episode_id,task_dir,task_code,task_name,site_code,operate_time,operate_date,
+                    operator_code,matched_schedule_rule,schedule_warning,dir_operator_suffix,qc_status,
+                    uploaded,primary_topic,primary_duration_ns,primary_frame_count,global_duration_ns,
+                    scan_status,scan_error,fin_file,file_size,inspector_username,first_seen_at,last_seen_at,
+                    metadata_json,device_sn
+             FROM episodes {where_sql}
+             ORDER BY operate_unix_ns DESC,episode_id DESC"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(args.iter()), |row| {
+            let metadata_raw: String = row.get(24)?;
+            let metadata = serde_json::from_str::<serde_json::Value>(&metadata_raw)
+                .unwrap_or(serde_json::Value::Null);
+            let first_seen: i64 = row.get(22)?;
+            let last_seen: i64 = row.get(23)?;
+            let timestamp = |seconds: i64| {
+                chrono::DateTime::from_timestamp(seconds, 0)
+                    .map(|value| value.to_rfc3339())
+                    .unwrap_or_default()
+            };
+            let text = |key: &str| {
+                metadata.get(key).and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let qc_duration_seconds = metadata.get("qcDurationSeconds")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0);
+            Ok(StatsExportRow {
+                episode_id: row.get(0)?,
+                task_dir: row.get(1)?,
+                task_code: row.get(2)?,
+                task_name: row.get(3)?,
+                site_code: row.get(4)?,
+                operate_time: row.get(5)?,
+                operate_date: row.get(6)?,
+                operator_code: row.get(7)?,
+                matched_schedule_rule: row.get(8)?,
+                schedule_warning: row.get(9)?,
+                dir_operator_suffix: row.get(10)?,
+                qc_status: row.get(11)?,
+                qc_status_source: text("qcStatusSource"),
+                uploaded: row.get::<_, i64>(12)? == 1,
+                primary_topic: row.get(13)?,
+                primary_duration_ns: row.get(14)?,
+                primary_frame_count: row.get(15)?,
+                global_duration_ns: row.get(16)?,
+                qc_duration_seconds,
+                scan_status: row.get(17)?,
+                scan_error: row.get(18)?,
+                primary_fin_file: row.get(19)?,
+                fin_file_size: row.get(20)?,
+                inspector_username: row.get(21)?,
+                inspector_supplier: text("inspectorSupplier"),
+                inspection_started_at: text("inspectionStartedAt"),
+                inspection_ended_at: text("inspectionEndedAt"),
+                upload_id: text("uploadId"),
+                upload_prefix: text("uploadPrefix"),
+                upload_completed_at: text("uploadCompletedAt"),
+                device_sn: row.get(25)?,
+                robot_id: text("robotId"),
+                scene_name: text("sceneName"),
+                first_seen_at: timestamp(first_seen),
+                last_seen_at: timestamp(last_seen),
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     pub fn overview(&self) -> Result<Overview> {
