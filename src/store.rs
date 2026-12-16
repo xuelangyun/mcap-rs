@@ -1614,13 +1614,13 @@ mod tests {
         {
             let connection = store.connection.lock().unwrap();
             connection.execute(
-                "INSERT INTO episodes(episode_id,path,operate_date,operator_code,qc_status,primary_duration_ns)
-                 VALUES('ep-unknown','data/ep-unknown','','op01','pass',10)",
+                "INSERT INTO episodes(episode_id,path,scan_status,first_seen_at,last_seen_at,operate_date,operator_code,qc_status,primary_duration_ns)
+                 VALUES('ep-unknown','data/ep-unknown','ok',0,0,'','op01','pass',10)",
                 [],
             ).unwrap();
             connection.execute(
-                "INSERT INTO episodes(episode_id,path,operate_date,operator_code,qc_status,primary_duration_ns)
-                 VALUES('ep-dated','data/ep-dated','2026-12-01','op01','pass',20)",
+                "INSERT INTO episodes(episode_id,path,scan_status,first_seen_at,last_seen_at,operate_date,operator_code,qc_status,primary_duration_ns)
+                 VALUES('ep-dated','data/ep-dated','ok',0,0,'2026-12-01','op01','pass',20)",
                 [],
             ).unwrap();
         }
