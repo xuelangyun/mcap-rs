@@ -60,18 +60,27 @@ cargo run --release -- -root /data/mcap -workers 1
 默认单 worker 顺序扫描。增加 `-workers N` 可启用并行扫描。
 
 
-## Release 包运行
+## Release 下载与运行
 
-Release 提供两个简化命名的压缩包：`mcap-time-linux-x64.tar.gz` 和 `mcap-time-windows-x64.zip`。压缩包包含可执行文件、`web/` 静态页面、README 和启动脚本。解压后从包目录运行，启动脚本会自动切换到自身目录，确保 Web 页面资源能被正确加载。
+GitHub Release 提供独立可执行文件，无需安装 Rust、无需单独下载 `web/` 目录：
+
+- Linux x86_64：`mcap-time`
+- Windows x86_64：`mcap-time.exe`
+- `SHA256SUMS`：两个可执行文件的 SHA256 校验值
+
+网页资源（HTML、JavaScript、CSS 和图标）已嵌入可执行文件。下载对应平台的文件后直接运行：
 
 Linux：
 
 ```bash
-./run.sh -root /data/mcap -workers 1
+chmod +x ./mcap-time
+./mcap-time -root /data/mcap -workers 1
 ```
 
-Windows：
+Windows PowerShell：
 
-```bat
-run.bat -root "D:\\data\\mcap" -workers 1
+```powershell
+.\mcap-time.exe -root "D:\data\mcap" -workers 1
 ```
+
+下载 `SHA256SUMS` 后，可在 Linux 使用 `sha256sum -c SHA256SUMS` 校验；Windows 可用 `Get-FileHash` 对照文件中的 SHA256 值。
