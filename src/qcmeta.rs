@@ -439,20 +439,46 @@ fn parsed_time(ns: i64, source: &str) -> ParsedOperateTime {
 
 pub fn parse_operate_time(episode_id: &str, first_frame_ns: u64, global_start_ns: u64, qc_start_ns: &str) -> ParsedOperateTime {
     let id = episode_id.trim();
-    let b = id.as_bytes();
-    if b.len() >= 15 && b.get(8) == Some(&b'_') {
-        let nums = [(0,4),(4,6),(6,8),(9,11),(11,13),(13,15)];
-        let parsed: Option<Vec<u32>> = nums.iter().map(|(a,z)| id.get(*a..*z)?.parse().ok()).collect();
-        if let Some(v) = parsed {
-            let ms = if b.get(15) == Some(&b'_') { id.get(16..19).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) } else { 0 };
-            if let Some(dt) = Local.with_ymd_and_hms(v[0] as i32, v[1], v[2], v[3], v[4], v[5]).single() {
-                if v[1] >= 1 && v[1] <= 12 && v[2] >= 1 && v[2] <= 31 && v[3] <= 23 && v[4] <= 59 && v[5] <= 59 {
-                    let dt = dt + chrono::Duration::milliseconds(ms as i64);
-                    return parsed_time(dt.timestamp_nanos_opt().unwrap_or(0), "folder_name");
+    let bytes = id.as_bytes();
+
+    // Go's episode timestamp regexp requires an underscore or end-of-string
+    // immediately after HHMMSS. The optional millisecond group is accepted
+    // only when exactly three digits are followed by an underscore or EOL.
+    if bytes.len() >= 15
+        && bytes.get(8) == Some(&b'_')
+        && (bytes.len() == 15 || bytes.get(15) == Some(&b'_'))
+        && bytes[..8].iter().all(u8::is_ascii_digit)
+        && bytes[9..15].iter().all(u8::is_ascii_digit)
+    {
+        let parse = |start: usize, end: usize| id.get(start..end)?.parse::<u32>().ok();
+        if let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+            parse(0, 4), parse(4, 6), parse(6, 8),
+            parse(9, 11), parse(11, 13), parse(13, 15),
+        ) {
+            let mut millis = 0u32;
+            if bytes.get(15) == Some(&b'_')
+                && bytes.len() >= 19
+                && bytes[16..19].iter().all(u8::is_ascii_digit)
+                && (bytes.len() == 19 || bytes.get(19) == Some(&b'_'))
+            {
+                millis = parse(16, 19).unwrap_or(0);
+            }
+            if (1..=12).contains(&month)
+                && (1..=31).contains(&day)
+                && hour <= 23
+                && minute <= 59
+                && second <= 59
+            {
+                if let Some(dt) = Local.with_ymd_and_hms(year as i32, month, day, hour, minute, second).single() {
+                    let dt = dt + chrono::Duration::milliseconds(millis as i64);
+                    if let Some(ns) = dt.timestamp_nanos_opt() {
+                        return parsed_time(ns, "folder_name");
+                    }
                 }
             }
         }
     }
+
     if first_frame_ns > 0 && first_frame_ns <= i64::MAX as u64 {
         return parsed_time(first_frame_ns as i64, "mcap_first_frame");
     }
@@ -460,43 +486,102 @@ pub fn parse_operate_time(episode_id: &str, first_frame_ns: u64, global_start_ns
         return parsed_time(global_start_ns as i64, "mcap_global_start");
     }
     if let Ok(ns) = qc_start_ns.trim().parse::<i64>() {
-        if ns > 0 { return parsed_time(ns, "qc_record"); }
+        if ns > 0 {
+            return parsed_time(ns, "qc_record");
+        }
     }
     ParsedOperateTime { time_source: "unknown".into(), ..Default::default() }
 }
 
-fn token_after_marker<'a>(value: &'a str, marker: &str) -> Option<&'a str> {
-    let lower = value.to_ascii_lowercase();
-    let idx = lower.find(marker)?;
-    let tail = value[idx + marker.len()..].trim_start_matches(['_', '-']);
-    let digits_len = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits_len == 0 { None } else { Some(&tail[..digits_len]) }
+#[derive(Clone, Copy)]
+enum NumericBoundary {
+    NonDigit,
+    NonAlphaNumeric,
+}
+
+fn token_after_marker(value: &str, markers: &[&str], boundary: NumericBoundary) -> Option<String> {
+    let bytes = value.as_bytes();
+    for start in 0..bytes.len() {
+        if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        for marker in markers {
+            let marker_bytes = marker.as_bytes();
+            let marker_end = start.checked_add(marker_bytes.len())?;
+            let candidate = bytes.get(start..marker_end)?;
+            if !candidate.eq_ignore_ascii_case(marker_bytes) {
+                continue;
+            }
+            let mut digits_start = marker_end;
+            while bytes.get(digits_start).is_some_and(|byte| matches!(byte, b'_' | b'-')) {
+                digits_start += 1;
+            }
+            let mut end = digits_start;
+            while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+            }
+            if end == digits_start {
+                continue;
+            }
+            let valid_end = match boundary {
+                NumericBoundary::NonDigit => bytes.get(end).is_none_or(|byte| !byte.is_ascii_digit()),
+                NumericBoundary::NonAlphaNumeric => bytes.get(end).is_none_or(|byte| !byte.is_ascii_alphanumeric()),
+            };
+            if valid_end {
+                return value.get(digits_start..end).map(str::to_string);
+            }
+        }
+    }
+    None
 }
 
 pub fn parse_task_dir(task_dir: &str) -> TaskDirInfo {
     let clean = task_dir.trim();
-    if clean.is_empty() { return TaskDirInfo::default(); }
+    if clean.is_empty() {
+        return TaskDirInfo::default();
+    }
     let mut out = TaskDirInfo::default();
-    if let Some(raw) = token_after_marker(clean, "prt") {
+
+    if let Some(raw) = token_after_marker(clean, &["prt"], NumericBoundary::NonDigit) {
         if let Ok(number) = raw.parse::<u64>() {
             out.task_code = format!("PRT-{number:03}");
-        } else { out.task_code = format!("PRT-{raw}"); }
+        } else {
+            out.task_code = format!("PRT-{raw}");
+        }
     }
-    if let Some(raw) = token_after_marker(clean, "site").or_else(|| token_after_marker(clean, "siet")) {
+    if let Some(raw) = token_after_marker(clean, &["site", "siet"], NumericBoundary::NonAlphaNumeric) {
         out.site_code = format!("site_{raw}");
     }
-    let suffix = clean.rsplit(['_', '-']).next().unwrap_or("");
-    let lower_suffix = suffix.to_ascii_lowercase();
-    if ["op", "operator", "collector"].iter().any(|p| lower_suffix.starts_with(p)) &&
-        lower_suffix[prefix_len(&lower_suffix)..].chars().all(|c| c.is_ascii_digit()) &&
-        lower_suffix[prefix_len(&lower_suffix)..].len() > 0 {
-        out.operator_suffix = lower_suffix;
-    }
+    out.operator_suffix = trailing_operator_suffix(clean);
     out
 }
 
-fn prefix_len(value: &str) -> usize {
-    ["operator", "collector", "op"].iter().find(|p| value.starts_with(**p)).map(|p| p.len()).unwrap_or(value.len())
+fn trailing_operator_suffix(value: &str) -> String {
+    let bytes = value.as_bytes();
+    for start in 0..bytes.len() {
+        if start > 0 && !matches!(bytes[start - 1], b'_' | b'-') {
+            continue;
+        }
+        for marker in ["operator", "collector", "op"] {
+            let marker_bytes = marker.as_bytes();
+            let Some(end_marker) = start.checked_add(marker_bytes.len()) else { continue; };
+            if !bytes.get(start..end_marker).is_some_and(|candidate| candidate.eq_ignore_ascii_case(marker_bytes)) {
+                continue;
+            }
+            let mut digits_start = end_marker;
+            while bytes.get(digits_start).is_some_and(|byte| matches!(byte, b'_' | b'-')) {
+                digits_start += 1;
+            }
+            let mut end = digits_start;
+            while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+            }
+            if end > digits_start && end == bytes.len() {
+                return value[start..].to_ascii_lowercase();
+            }
+        }
+    }
+    String::new()
 }
 
 pub fn enrich(
@@ -559,6 +644,43 @@ mod parsing_tests {
         assert_eq!(parsed.task_code, "PRT-544");
         assert_eq!(parsed.site_code, "site_001");
         assert_eq!(parsed.operator_suffix, "op02");
+    }
+
+    #[test]
+    fn folder_timestamp_boundaries_match_go_regex() {
+        let mcap_fallback = 1_700_000_000_000_000_000_u64;
+        let valid_ms = parse_operate_time("20261203_142530_123_episode", 0, 0, "");
+        assert_eq!(valid_ms.time_source, "folder_name");
+        assert_eq!(valid_ms.operate_time, "2026-12-03 14:25:30.123");
+
+        let too_many_ms_digits = parse_operate_time("20261203_142530_1234_episode", 0, 0, "");
+        assert_eq!(too_many_ms_digits.time_source, "folder_name");
+        assert_eq!(too_many_ms_digits.operate_time, "2026-12-03 14:25:30.000");
+
+        let invalid_suffix_boundary = parse_operate_time("20261203_142530x", mcap_fallback, 0, "");
+        assert_eq!(invalid_suffix_boundary.time_source, "mcap_first_frame");
+        assert!(!invalid_suffix_boundary.operate_time.is_empty());
+
+        let invalid_date = parse_operate_time("20260230_142530_123", mcap_fallback, 0, "");
+        assert_eq!(invalid_date.time_source, "mcap_first_frame");
+    }
+
+    #[test]
+    fn task_directory_tokens_match_go_regex_boundaries_and_suffixes() {
+        let parsed = parse_task_dir("PRT_544_site-001_operator_02");
+        assert_eq!(parsed.task_code, "PRT-544");
+        assert_eq!(parsed.site_code, "site_001");
+        assert_eq!(parsed.operator_suffix, "operator_02");
+
+        let embedded = parse_task_dir("XPRT-544_mysite_001_xop02");
+        assert_eq!(embedded.task_code, "");
+        assert_eq!(embedded.site_code, "");
+        assert_eq!(embedded.operator_suffix, "");
+
+        let separated = parse_task_dir("foo_PRT544x_site001-collector-02");
+        assert_eq!(separated.task_code, "PRT-544");
+        assert_eq!(separated.site_code, "site_001");
+        assert_eq!(separated.operator_suffix, "collector-02");
     }
 
     #[test]
