@@ -400,6 +400,24 @@ fn summarize_effective_rules(rules: &[Rule], operate_date: &str) -> String {
     }
 }
 
+fn schedule_label(loaded: &LoadedSchedule, db_rules: &[Rule]) -> String {
+    if !loaded.rules.is_empty() {
+        format!("磁盘排班: {}", loaded.path)
+    } else if loaded.found && loaded.error.is_empty() {
+        // An existing but empty/comment-only file is valid. Go reports the
+        // disk file as the source even though assignment falls back to DB rules.
+        format!("磁盘排班: {}", loaded.path)
+    } else if loaded.found {
+        // Go keeps the disk parse/read error in scan audit even when DB rules
+        // are used as the assignment fallback.
+        format!("磁盘排班解析异常({}): {}", loaded.path, loaded.error)
+    } else if !db_rules.is_empty() {
+        "数据库排班规则".into()
+    } else {
+        "目录后缀/未分配".into()
+    }
+}
+
 pub fn apply_to_result(result: &mut crate::scanner::ResultData) {
     apply_to_result_with_db(result, &[]);
 }
@@ -417,15 +435,7 @@ pub fn apply_to_result_with_db(result: &mut crate::scanner::ResultData, db_rules
             .or_insert_with(|| load_disk_schedule(Path::new(&group.root_path)))
             .clone();
         let active_rules = if !loaded.rules.is_empty() { loaded.rules.as_slice() } else { db_rules };
-        let label = if !loaded.rules.is_empty() {
-            format!("磁盘排班: {}", loaded.path)
-        } else if !db_rules.is_empty() {
-            "数据库排班规则".into()
-        } else if loaded.found {
-            format!("磁盘排班解析异常({}): {}", loaded.path, loaded.error)
-        } else {
-            "目录后缀/未分配".into()
-        };
+        let label = schedule_label(&loaded, db_rules);
         if seen_labels.insert(label.clone()) {
             labels.push(label);
         }
@@ -567,6 +577,43 @@ mod tests {
         assert!(schedule.found);
         assert_eq!(schedule.rules.len(), 1);
         assert_eq!(Path::new(&schedule.path).parent(), Some(temp.path()));
+    }
+
+    #[test]
+    fn schedule_audit_label_matches_go_when_disk_file_is_invalid_or_empty() {
+        let db_rules = vec![Rule {
+            operator_code: "op01".into(),
+            start_minute: 8 * 60,
+            end_minute: 12 * 60,
+            start_text: "08:00".into(),
+            end_text: "12:00".into(),
+            source: "manual".into(),
+            ..Default::default()
+        }];
+
+        let invalid_disk = LoadedSchedule {
+            path: "/data/人员.txt".into(),
+            found: true,
+            error: "未解析出任何有效排班规则".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            schedule_label(&invalid_disk, &db_rules),
+            "磁盘排班解析异常(/data/人员.txt): 未解析出任何有效排班规则"
+        );
+
+        let empty_disk = LoadedSchedule {
+            path: "/data/人员.txt".into(),
+            found: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            schedule_label(&empty_disk, &db_rules),
+            "磁盘排班: /data/人员.txt"
+        );
+
+        let no_disk = LoadedSchedule::default();
+        assert_eq!(schedule_label(&no_disk, &db_rules), "数据库排班规则");
     }
 
     #[test]
