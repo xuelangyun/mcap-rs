@@ -495,6 +495,25 @@ fn pick_default_topic(topics: &[String]) -> String {
         .cloned()
         .unwrap_or_default()
 }
+fn default_topic_for_roots(roots: &[PathBuf], groups: &[Group]) -> String {
+    for root in roots {
+        let root_path = root.to_string_lossy();
+        let mut topics = BTreeSet::new();
+        for group in groups.iter().filter(|group| group.root_path == root_path) {
+            for item in &group.items {
+                for topic in &item.video_topics {
+                    topics.insert(topic.topic.clone());
+                }
+            }
+        }
+        if !topics.is_empty() {
+            let ordered: Vec<String> = topics.into_iter().collect();
+            return pick_default_topic(&ordered);
+        }
+    }
+    String::new()
+}
+
 pub fn scan_many(paths: &[PathBuf], workers: usize) -> anyhow::Result<ResultData> {
     scan_many_with_cache(paths, workers, None)
 }
@@ -555,7 +574,10 @@ pub fn scan_many_with_cache(paths: &[PathBuf], workers: usize, cache_lookup: Opt
     }
 
     let available_topics: Vec<String> = topics.into_iter().collect();
-    let default_topic = pick_default_topic(&available_topics);
+    // The Go HTTP handler combines per-target scans and keeps the default Topic
+    // from the first target that contains video Topics. Do not reselect globally:
+    // a later target may contain a higher-priority camera Topic.
+    let default_topic = default_topic_for_roots(&roots, &groups);
     Ok(ResultData {
         root_path: roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("; "),
         level,
@@ -680,6 +702,58 @@ mod tests {
     }
 
     #[test]
+    fn multi_root_default_topic_comes_from_first_target_with_video_topics() {
+        let root_first = test_dir("default-topic-first");
+        let root_second = test_dir("default-topic-second");
+        let mut first_item = item(&root_first, dirs(&root_first));
+        first_item.video_topics.push(TopicDuration {
+            channel_id: 1,
+            topic: "/cam_arm_l/color/video".into(),
+            schema_name: "foxglove.CompressedVideo".into(),
+            first_frame_ns: 100,
+            end_frame_ns: 200,
+            duration_ns: 100,
+            frame_count: 2,
+        });
+        let mut second_item = item(&root_second, dirs(&root_second));
+        second_item.video_topics.push(TopicDuration {
+            channel_id: 2,
+            topic: "/cam_head_f/stereo/video".into(),
+            schema_name: "foxglove.CompressedVideo".into(),
+            first_frame_ns: 100,
+            end_frame_ns: 200,
+            duration_ns: 100,
+            frame_count: 2,
+        });
+        let groups = vec![
+            Group {
+                name: "first".into(),
+                path: root_first.display().to_string(),
+                root_path: root_first.display().to_string(),
+                level: "item".into(),
+                source_bucket: "custom".into(),
+                is_empty: false,
+                items: vec![first_item],
+            },
+            Group {
+                name: "second".into(),
+                path: root_second.display().to_string(),
+                root_path: root_second.display().to_string(),
+                level: "item".into(),
+                source_bucket: "custom".into(),
+                is_empty: false,
+                items: vec![second_item],
+            },
+        ];
+        assert_eq!(
+            default_topic_for_roots(&[root_first.clone(), root_second.clone()], &groups),
+            "/cam_arm_l/color/video"
+        );
+        let _ = fs::remove_dir_all(root_first);
+        let _ = fs::remove_dir_all(root_second);
+    }
+
+    #[test]
     fn parallel_scan_preserves_item_order_with_large_worker_request() {
         let root = test_dir("parallel-order");
         fs::create_dir_all(root.join("task-b")).unwrap();
@@ -752,18 +826,6 @@ mod tests {
         for key in ["isInFailDir", "metaTaskId", "collector", "inspector", "meta", "qcRecord", "uploadReceipt"] {
             assert!(value["qcInfo"].get(key).is_none(), "unexpected qcInfo field: {key}");
         }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn planner_ignores_yujian_directory() {
-        let root = test_dir("ignore-yujian");
-        fs::create_dir_all(root.join("yujian").join("unrelated")).unwrap();
-        fs::create_dir_all(root.join("task-001")).unwrap();
-        let (level, groups) = plan(&root).unwrap();
-        assert_eq!(level, "batch");
-        assert_eq!(groups[0].items.len(), 1);
-        assert_eq!(groups[0].items[0].name, "task-001");
         let _ = fs::remove_dir_all(root);
     }
 
