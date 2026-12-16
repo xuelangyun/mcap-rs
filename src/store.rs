@@ -1272,7 +1272,7 @@ fn build_stats_where(filter: &StatsFilter) -> (String, Vec<SqlValue>) {
         args.push(SqlValue::Text(filter.task_code.trim().to_string()));
         args.push(SqlValue::Text(filter.task_code.trim().to_string()));
     }
-    if !filter.qc_status.trim().is_empty() && filter.qc_status != "all" {
+    if !filter.qc_status.trim().is_empty() && filter.qc_status.trim() != "all" {
         push_text_filter(&mut conditions, &mut args, "qc_status = ?", filter.qc_status.trim());
     }
     match filter.scan_status.trim() {
@@ -1305,6 +1305,26 @@ fn build_stats_where(filter: &StatsFilter) -> (String, Vec<SqlValue>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn qc_status_all_filter_trims_whitespace_like_go() {
+        let filter = StatsFilter {
+            qc_status: " all ".into(),
+            ..StatsFilter::default()
+        };
+        let (where_sql, args) = build_stats_where(&filter);
+        assert!(where_sql.is_empty());
+        assert!(args.is_empty());
+
+        let filter = StatsFilter {
+            qc_status: " pass ".into(),
+            ..StatsFilter::default()
+        };
+        let (where_sql, args) = build_stats_where(&filter);
+        assert!(where_sql.contains("qc_status = ?"));
+        assert_eq!(args, vec![SqlValue::Text("pass".into())]);
+    }
 
     #[test]
     fn initializes_scan_audit_schema_and_migrates_scan_counters() {
