@@ -888,12 +888,12 @@ mod tests {
         let footer_offset = bytes.len() - TAIL_LEN;
         bytes[footer_offset + 9..footer_offset + 17].copy_from_slice(&0u64.to_le_bytes());
         std::fs::write(&no_summary, bytes).unwrap();
-        let error = inspect(&no_summary).unwrap_err().to_string();
+        let error = inspect(&no_summary).err().expect("missing Summary must fail").to_string();
         assert!(error.contains("缺少 Summary"), "unexpected error: {error}");
 
         let bad_magic = dir.join("bad.FIN.mcap");
         std::fs::write(&bad_magic, vec![b'A'; 64]).unwrap();
-        let error = inspect(&bad_magic).unwrap_err().to_string();
+        let error = inspect(&bad_magic).err().expect("invalid magic must fail").to_string();
         assert!(error.contains("魔数"), "unexpected error: {error}");
 
         let _ = std::fs::remove_dir_all(&dir);
