@@ -20,6 +20,17 @@ pub struct Overview {
     pub scan_runs: i64,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestSummary {
+    pub total_scanned: usize,
+    pub inserted_count: usize,
+    pub updated_count: usize,
+    pub cache_hit_count: usize,
+    pub error_count: usize,
+    pub schedule_source: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct StatsFilter {
@@ -554,7 +565,7 @@ impl Store {
         Ok(connection.query_row("SELECT COUNT(*) FROM episodes", [], |row| row.get(0))?)
     }
 
-    pub fn save_scan_result(&self, result: &ResultData) -> Result<()> {
+    pub fn save_scan_result(&self, result: &ResultData) -> Result<IngestSummary> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
         let mut connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
         let tx = connection.transaction()?;
@@ -720,7 +731,14 @@ impl Store {
             ],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(IngestSummary {
+            total_scanned: total_count,
+            inserted_count,
+            updated_count,
+            cache_hit_count,
+            error_count,
+            schedule_source: result.schedule_info.clone(),
+        })
     }
 
     pub fn query_stats_summary(&self, filter: &StatsFilter) -> Result<StatsSummaryResponse> {

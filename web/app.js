@@ -29,7 +29,8 @@
     dirBrowseParent: "",
     dirBrowseIsRoot: true,
     pendingDelete: null,
-    shutdownInProgress: false
+    shutdownInProgress: false,
+    dirBrowsePurpose: "scan"
   };
 
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -47,6 +48,11 @@
     browseBtn: document.getElementById("browseBtn"),
     scanBtn: document.getElementById("scanBtn"),
     autoIncludeFail: document.getElementById("autoIncludeFail"),
+    saveToDb: document.getElementById("saveToDb"),
+    statsIngestBtn: document.getElementById("statsIngestBtn"),
+    statsErrorBanner: document.getElementById("statsErrorBanner"),
+    statsNoticeBanner: document.getElementById("statsNoticeBanner"),
+    statsRefreshBtn: document.getElementById("statsRefreshBtn"),
     minDurationInput: document.getElementById("minDurationInput"),
     maxDurationInput: document.getElementById("maxDurationInput"),
     clearDurationFilterBtn: document.getElementById("clearDurationFilterBtn"),
@@ -197,6 +203,8 @@
     });
 
     el.browseBtn.addEventListener("click", async () => {
+      state.dirBrowsePurpose = "scan";
+      el.dirConfirmBtn.textContent = "选择当前目录并统计";
       el.dirDialog.showModal();
       const startPath = el.pathInput.value.trim() || state.paths[state.paths.length - 1] || "";
       await loadDirectory(startPath, true);
@@ -204,6 +212,8 @@
 
     el.dirDialog.addEventListener("close", () => {
       el.dirDialog.returnValue = "";
+      state.dirBrowsePurpose = "scan";
+      el.dirConfirmBtn.textContent = "选择当前目录并统计";
     });
 
     el.dirRootsBtn.addEventListener("click", () => loadDirectory("", false));
@@ -211,8 +221,24 @@
 
     el.dirConfirmBtn.addEventListener("click", async () => {
       if (!state.dirBrowseCurrent) return;
-      addPath(state.dirBrowseCurrent);
+      const selectedPath = state.dirBrowseCurrent;
+      const purpose = state.dirBrowsePurpose;
+      state.dirBrowsePurpose = "scan";
+      el.dirConfirmBtn.textContent = "选择当前目录并统计";
       el.dirDialog.close("confirm");
+      if (purpose === "stats_ingest") {
+        await runDirectIngest(selectedPath);
+      } else {
+        addPath(selectedPath);
+      }
+    });
+
+    el.statsIngestBtn.addEventListener("click", async () => {
+      state.dirBrowsePurpose = "stats_ingest";
+      el.dirConfirmBtn.textContent = "扫描此目录并入库";
+      el.dirDialog.showModal();
+      const startPath = state.paths[state.paths.length - 1] || "";
+      await loadDirectory(startPath, true);
     });
 
     el.deleteDialog.addEventListener("close", () => {
@@ -330,7 +356,11 @@
       const resp = await fetch("/api/scan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path, autoIncludeFail: el.autoIncludeFail.checked })
+        body: JSON.stringify({
+          path,
+          autoIncludeFail: el.autoIncludeFail.checked,
+          saveToDb: el.saveToDb.checked
+        })
       });
       const data = await resp.json();
       if (!resp.ok) {
@@ -356,6 +386,12 @@
       const cacheHits = (data.groups || []).reduce((total, group) =>
         total + (group.items || []).filter((item) => item.cacheHit).length, 0);
       if (cacheHits > 0) scheduleNotice.push("MCAP 缓存命中 " + cacheHits + " 条");
+      if (data.ingestSummary) {
+        const summary = data.ingestSummary;
+        scheduleNotice.push(`入库 ${summary.totalScanned} 条（新增 ${summary.insertedCount} / 更新 ${summary.updatedCount}）`);
+      } else if (!el.saveToDb.checked) {
+        scheduleNotice.push("本次扫描未同步入库");
+      }
       if (data.scheduleInfo) scheduleNotice.push(data.scheduleInfo);
       if (Number(data.scheduleUncoveredCount) > 0) {
         scheduleNotice.push(`有 ${data.scheduleUncoveredCount} 条数据未命中排班时段，已回退目录人员后缀或标记为未分配`);
@@ -367,6 +403,38 @@
       el.scanBtn.disabled = false;
       el.scanBtn.textContent = "开始统计";
       el.browseBtn.disabled = false;
+    }
+  }
+
+  async function runDirectIngest(targetPath) {
+    el.statsErrorBanner.hidden = true;
+    el.statsErrorBanner.textContent = "";
+    el.statsNoticeBanner.textContent = `正在扫描并入库：${targetPath}`;
+    el.statsNoticeBanner.hidden = false;
+    el.statsIngestBtn.disabled = true;
+    try {
+      const resp = await fetch("/api/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: targetPath, saveToDb: true, autoIncludeFail: true })
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `扫描入库失败 (${resp.status})`);
+
+      const summary = data.ingestSummary;
+      if (summary) {
+        el.statsNoticeBanner.textContent =
+          `入库完成：共 ${summary.totalScanned} 条（新增 ${summary.insertedCount} / 更新 ${summary.updatedCount} / 缓存命中 ${summary.cacheHitCount}）· ${data.scheduleInfo || summary.scheduleSource || ""}`;
+      } else {
+        el.statsNoticeBanner.textContent = "扫描入库完成。";
+      }
+      el.statsRefreshBtn.click();
+    } catch (error) {
+      el.statsErrorBanner.textContent = error.message || "扫描入库失败";
+      el.statsErrorBanner.hidden = false;
+      el.statsNoticeBanner.hidden = true;
+    } finally {
+      el.statsIngestBtn.disabled = false;
     }
   }
 

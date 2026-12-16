@@ -54,6 +54,16 @@ struct ScanRequest {
     path: String,
     workers: Option<usize>,
     auto_include_fail: Option<bool>,
+    save_to_db: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScanApiResponse {
+    #[serde(flatten)]
+    result: scanner::ResultData,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ingest_summary: Option<store::IngestSummary>,
 }
 
 #[derive(Deserialize)]
@@ -344,6 +354,7 @@ async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) 
     }
     let workers = effective_scan_workers(request.workers, state.workers);
     let auto_include_fail = request.auto_include_fail.unwrap_or(true);
+    let save_to_db = request.save_to_db.unwrap_or(true);
     let store = state.store.clone();
     match tokio::task::spawn_blocking(move || {
         let targets = discover::discover_scan_targets(&paths, auto_include_fail)?;
@@ -361,10 +372,17 @@ async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) 
             }
         }
         schedule::apply_to_result_with_db(&mut result, &db_rules);
-        store.save_scan_result(&result)?;
-        Ok::<_, anyhow::Error>(result)
+        let ingest_summary = if save_to_db && result.groups.iter().any(|group| !group.items.is_empty()) {
+            Some(store.save_scan_result(&result)?)
+        } else {
+            None
+        };
+        Ok::<_, anyhow::Error>((result, ingest_summary))
     }).await {
-        Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(Ok((result, ingest_summary))) => (
+            StatusCode::OK,
+            Json(ScanApiResponse { result, ingest_summary }),
+        ).into_response(),
         Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
     }

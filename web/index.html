@@ -34,7 +34,12 @@
             </section>
           </div>
           <div class="scan-actions">
-            <label class="scan-auto-fail"><input type="checkbox" id="autoIncludeFail" checked> 自动联动 fail_data</label>
+            <label class="scan-auto-fail" title="选中 data_original 或其下任务目录时，自动联动同级 fail_data">
+              <input type="checkbox" id="autoIncludeFail" checked> 联动 fail_data
+            </label>
+            <label class="scan-auto-fail" title="扫描完成后将统计结果增量写入 SQLite">
+              <input type="checkbox" id="saveToDb" checked> 同步入库
+            </label>
             <button type="submit" id="scanBtn" class="btn btn-primary">开始统计</button>
             <button type="button" id="exitBtn" class="btn btn-ghost btn-sm" hidden>安全退出</button>
           </div>
@@ -110,6 +115,7 @@
             <span class="stats-subtitle">按主视频 Topic 精确时长汇总，数据来自 SQLite</span>
           </div>
           <div class="stats-head-actions">
+            <button type="button" id="statsIngestBtn" class="btn btn-primary btn-sm">扫描磁盘入库</button>
             <button type="button" id="scheduleManageBtn" class="btn btn-secondary btn-sm">排班管理</button>
             <button type="button" id="statsExportBtn" class="btn btn-secondary btn-sm">导出 Excel</button>
             <button type="button" id="statsRefreshBtn" class="btn btn-primary btn-sm">刷新统计</button>
