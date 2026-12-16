@@ -412,7 +412,7 @@ fn schedule_label(loaded: &LoadedSchedule, db_rules: &[Rule]) -> String {
         // are used as the assignment fallback.
         format!("磁盘排班解析异常({}): {}", loaded.path, loaded.error)
     } else if !db_rules.is_empty() {
-        "数据库排班规则".into()
+        format!("库内排班({}条)", db_rules.len())
     } else {
         "目录后缀/未分配".into()
     }
@@ -613,7 +613,8 @@ mod tests {
         );
 
         let no_disk = LoadedSchedule::default();
-        assert_eq!(schedule_label(&no_disk, &db_rules), "数据库排班规则");
+        assert_eq!(schedule_label(&no_disk, &db_rules), "库内排班(1条)");
+        assert_eq!(schedule_label(&no_disk, &[]), "目录后缀/未分配");
     }
 
     #[test]
