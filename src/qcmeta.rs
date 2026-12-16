@@ -182,8 +182,8 @@ pub fn inspect(directory: &Path) -> Value {
         "qcSelectedItemsJson": compact_json(record.as_ref().and_then(|v| v.get("selected_items"))),
         "qcRecordRaw": record_raw.unwrap_or_default(),
 
-        "taskId": task_id.clone(),
-        "metaTaskId": task_id,
+        "taskId": task_id,
+        "metaTaskId": meta_task_id,
         "taskName": object_string(meta.as_ref(), "task_name"),
         "taskInstruction": object_string(meta.as_ref(), "task_instruction"),
         "taskVariation": object_string(meta.as_ref(), "task_variation"),
