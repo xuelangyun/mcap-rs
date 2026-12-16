@@ -1,17 +1,124 @@
-use crate::{mcap_reader::{self,TopicDuration}, qcmeta};
+use crate::{mcap_reader::{self, TopicDuration}, qcmeta};
 use rayon::prelude::*;
 use serde::Serialize;
-use std::{collections::BTreeSet,fs,path::{Path,PathBuf},time::Instant};
-pub type McapCacheLookup = dyn Fn(&str, &str, u64, u64) -> Option<(u64, u64, u64, u64, Vec<TopicDuration>)> + Sync;
-#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub fin_mtime_ns:u64,pub cache_hit:bool,pub global_start_ns:u64,pub global_end_ns:u64,pub global_duration_ns:u64,pub total_messages:u64,pub video_topics:Vec<TopicDuration>,pub primary_topic:String,pub primary_duration_ns:u64,pub primary_frame_count:u64,pub source_bucket:String,pub task_dir:String,pub task_code:String,pub site_code:String,pub dir_operator_suffix:String,pub operate_time:String,pub operate_unix_ns:i64,pub operate_date:String,pub operate_time_source:String,pub operator_code:String,pub operator_source:String,pub matched_schedule_rule:String,pub schedule_uncovered:bool,pub schedule_warning:String,#[serde(rename="qcInfo")] pub qc_info:serde_json::Value,#[serde(skip)] pub qc_metadata:serde_json::Value,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
-#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Group{pub name:String,pub path:String,pub root_path:String,pub level:String,pub is_empty:bool,pub items:Vec<Item>}
-#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct ResultData{pub root_path:String,pub level:String,pub elapsed_ms:u128,pub workers:usize,pub available_topics:Vec<String>,pub default_topic:String,pub groups:Vec<Group>,pub schedule_info:String,pub schedule_uncovered_count:usize,pub schedule_warnings:Vec<serde_json::Value>}
-fn fin(n:&str)->bool{n=="FIN.mcap"||n.ends_with(".FIN.mcap")}
-fn base(p:&Path)->String{p.file_name().unwrap_or_default().to_string_lossy().to_string()}
-fn infer_source_bucket(path:&Path)->String{
- for component in path.components(){let value=component.as_os_str().to_string_lossy();if value.eq_ignore_ascii_case("fail_data"){return "fail_data".into();}if value.eq_ignore_ascii_case("data_original"){return "data_original".into();}}
- "custom".into()
+use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, time::Instant};
+
+pub type McapCacheLookup =
+    dyn Fn(&str, &str, u64, u64) -> Option<(u64, u64, u64, u64, Vec<TopicDuration>)> + Sync;
+fn is_empty_string(value: &String) -> bool { value.is_empty() }
+fn is_zero_u64(value: &u64) -> bool { *value == 0 }
+fn is_zero_i64(value: &i64) -> bool { *value == 0 }
+fn is_false(value: &bool) -> bool { !*value }
+fn is_null(value: &serde_json::Value) -> bool { value.is_null() }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Item {
+    pub name: String,
+    pub path: String,
+    pub status: String,
+    pub error_message: String,
+    pub fin_files: Vec<String>,
+    pub file_size: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub fin_mtime_ns: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub global_start_ns: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub global_end_ns: u64,
+    pub global_duration_ns: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub total_messages: u64,
+    pub video_topics: Vec<TopicDuration>,
+    #[serde(skip_serializing_if = "is_empty_string")]
+    pub primary_topic: String,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub primary_duration_ns: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub primary_frame_count: u64,
+    #[serde(skip_serializing_if = "is_false")]
+    pub cache_hit: bool,
+    #[serde(skip_serializing_if = "is_empty_string")]
+    pub source_bucket: String,
+    #[serde(skip_serializing_if = "is_empty_string")]
+    pub task_dir: String,
+    #[serde(skip_serializing_if = "is_empty_string")]
+    pub task_code: String,
+    #[serde(skip_serializing_if = "is_empty_string")]
+    pub site_code: String,
+    #[serde(skip_serializing_if = "is_empty_string")]
+    pub dir_operator_suffix: String,
+    #[serde(skip_serializing_if = "is_empty_string")]
+    pub operate_time: String,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub operate_unix_ns: i64,
+    #[serde(skip_serializing_if = "is_empty_string")]
+    pub operate_date: String,
+    #[serde(skip_serializing_if = "is_empty_string")]
+    pub operate_time_source: String,
+    #[serde(skip_serializing_if = "is_empty_string")]
+    pub operator_code: String,
+    #[serde(skip_serializing_if = "is_empty_string")]
+    pub operator_source: String,
+    #[serde(skip_serializing_if = "is_empty_string")]
+    pub matched_schedule_rule: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub schedule_uncovered: bool,
+    #[serde(skip_serializing_if = "is_empty_string")]
+    pub schedule_warning: String,
+    #[serde(rename = "qcInfo", skip_serializing_if = "is_null")]
+    pub qc_info: serde_json::Value,
+    #[serde(skip)]
+    pub qc_metadata: serde_json::Value,
+    #[serde(skip)]
+    fin_path: Option<PathBuf>,
+    #[serde(skip)]
+    file_count: usize,
+    #[serde(skip)]
+    other_mcap: Vec<String>,
+    #[serde(skip)]
+    scan_error: Option<String>,
 }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Group {
+    pub name: String,
+    pub path: String,
+    pub root_path: String,
+    pub level: String,
+    #[serde(skip_serializing_if = "is_empty_string")]
+    pub source_bucket: String,
+    pub is_empty: bool,
+    pub items: Vec<Item>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultData {
+    pub root_path: String,
+    pub level: String,
+    pub elapsed_ms: u128,
+    pub workers: usize,
+    pub available_topics: Vec<String>,
+    pub default_topic: String,
+    pub groups: Vec<Group>,
+    pub schedule_info: String,
+    pub schedule_uncovered_count: usize,
+    pub schedule_warnings: Vec<serde_json::Value>,
+}
+
+fn fin(name: &str) -> bool { name == "FIN.mcap" || name.ends_with(".FIN.mcap") }
+fn base(path: &Path) -> String { path.file_name().unwrap_or_default().to_string_lossy().to_string() }
+fn infer_source_bucket(path: &Path) -> String {
+    for component in path.components() {
+        let value = component.as_os_str().to_string_lossy();
+        if value.eq_ignore_ascii_case("fail_data") { return "fail_data".into(); }
+        if value.eq_ignore_ascii_case("data_original") { return "data_original".into(); }
+    }
+    "custom".into()
+}
+
 // Directory planning records each item's FIN file and diagnostics once. The scan phase
 // never walks an item directory again.
 struct DirectoryInfo {
@@ -150,6 +257,7 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
             path: p.display().to_string(),
             root_path: p.display().to_string(),
             level: "item".into(),
+            source_bucket: infer_source_bucket(p),
             is_empty: false,
             items: vec![item(p, Ok(root_info))],
         }]));
@@ -162,6 +270,7 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
             path: p.display().to_string(),
             root_path: p.display().to_string(),
             level: "batch".into(),
+            source_bucket: infer_source_bucket(p),
             is_empty: true,
             items: vec![],
         }]));
@@ -188,6 +297,7 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
             path: p.display().to_string(),
             root_path: p.display().to_string(),
             level: "batch".into(),
+            source_bucket: infer_source_bucket(p),
             is_empty: false,
             items,
         }]));
@@ -205,6 +315,7 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
             path: group_path.display().to_string(),
             root_path: p.display().to_string(),
             level: "root".into(),
+            source_bucket: infer_source_bucket(p),
             is_empty: items.is_empty(),
             items,
         });
@@ -513,6 +624,23 @@ mod tests {
     }
 
     #[test]
+    fn group_json_includes_nonempty_source_bucket_like_go() {
+        let group = Group {
+            name: "group-a".into(),
+            path: "/data_original/group-a".into(),
+            root_path: "/data_original".into(),
+            level: "root".into(),
+            source_bucket: "data_original".into(),
+            is_empty: true,
+            items: Vec::new(),
+        };
+        let value = serde_json::to_value(&group).unwrap();
+        assert_eq!(value["sourceBucket"], "data_original");
+        let empty = Group { source_bucket: String::new(), ..group };
+        assert!(serde_json::to_value(empty).unwrap().get("sourceBucket").is_none());
+    }
+
+    #[test]
     fn root_plan_preserves_group_and_item_order() {
         let root = test_dir("root-order");
         for group in ["group-b", "group-a"] {
@@ -590,6 +718,12 @@ mod tests {
         assert_eq!(value["qcInfo"]["qcStatus"], "pass");
         assert_eq!(value["qcInfo"]["inspectorUsername"], "inspector-a");
         assert!(value.get("qcMetadata").is_none());
+        assert!(value.get("finMtimeNs").is_none());
+        assert!(value.get("globalStartNs").is_none());
+        assert!(value.get("globalEndNs").is_none());
+        assert!(value.get("totalMessages").is_none());
+        assert!(value.get("cacheHit").is_none());
+        assert!(value.get("scheduleUncovered").is_none());
         assert!(value["qcInfo"].get("operateTime").is_none());
         assert!(value["qcInfo"].get("taskDir").is_none());
         assert!(value["qcInfo"].get("operatorCode").is_none());

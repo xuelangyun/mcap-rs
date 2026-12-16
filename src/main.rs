@@ -370,6 +370,7 @@ async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) 
         let mut result = scanner::scan_many_with_cache(&scan_paths, workers, Some(&cache_lookup))?;
         for group in &mut result.groups {
             if let Some(target) = targets.iter().find(|target| target.path.to_string_lossy() == group.root_path) {
+                group.source_bucket = target.source_bucket.clone();
                 for item in &mut group.items { item.source_bucket = target.source_bucket.clone(); }
             }
         }
