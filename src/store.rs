@@ -1017,10 +1017,10 @@ impl Store {
             }
             if let Some(task_dir) = source.get("taskDir").and_then(serde_json::Value::as_object) {
                 if let Some(site_code) = task_dir.get("siteCode") {
-                    target.entry("siteCode".into()).or_insert_with(|| site_code.clone());
+                    target.entry("siteCode").or_insert_with(|| site_code.clone());
                 }
                 if let Some(operator_suffix) = task_dir.get("operatorSuffix") {
-                    target.entry("dirOperatorSuffix".into()).or_insert_with(|| operator_suffix.clone());
+                    target.entry("dirOperatorSuffix").or_insert_with(|| operator_suffix.clone());
                 }
             }
         }
