@@ -396,6 +396,10 @@
         ["任务目录 / 任务号", `${detail.taskDir || "-"} / ${detail.taskCode || "-"}`],
         ["来源桶", detail.sourceBucket],
         ["站点编号", detail.siteCode],
+        ["FIN 文件", detail.primaryFinFile || detail.finFile],
+        ["FIN 文件清单", detail.finFilesJson],
+        ["FIN 文件大小", bytes(detail.finFileSize)],
+        ["FIN 修改时间(ns)", detail.finMtimeNs],
         ["相对路径（无盘符）", detail.relativePath],
         ["首次 / 最近入库", `${detail.firstSeenAt || "-"} / ${detail.lastSeenAt || "-"}`]
       ]),
@@ -416,9 +420,12 @@
         ["主视频精确时长", detail.primaryDurationNs > 0
           ? `${hms(detail.primaryDurationNs)} (${(detail.primaryDurationNs / 1e9).toFixed(3)}s, ${detail.primaryFrameCount || 0} 帧)`
           : "-"],
+        ["MCAP 全局起止时间(ns)", `${detail.globalStartNs || 0} ~ ${detail.globalEndNs || 0}`],
         ["MCAP 全局时长", detail.globalDurationNs > 0
           ? `${(detail.globalDurationNs / 1e9).toFixed(3)}s`
-          : "-"]
+          : "-"],
+        ["MCAP 总消息数", Number(detail.totalMessages || 0).toLocaleString()],
+        ["视频 Topic 数", Number(detail.videoTopicCount || (detail.videoTopics || []).length).toLocaleString()]
       ]),
       makeGroup("上传回执与设备元数据 (meta.json)", [
         ["是否已上传", uploadedLabel],
