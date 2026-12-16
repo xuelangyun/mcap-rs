@@ -182,7 +182,7 @@ fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
     if let Some(error) = item.scan_error.take() {
         item.status = "invalid_mcap".into();
         item.error_message = format!("读取目录失败: {error}");
-        item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics);
+        item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics, item.global_start_ns);
         return item;
     }
 
@@ -195,7 +195,7 @@ fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
         } else {
             "未找到 *.FIN.mcap".into()
         };
-        item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics);
+        item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics, item.global_start_ns);
         return item;
     };
 
@@ -218,7 +218,7 @@ fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
         item.cache_hit = true;
         item.status = if item.video_topics.is_empty() { "no_video_topic" } else { "ok" }.into();
         if item.status == "no_video_topic" { item.error_message = "MCAP 中未识别到视频 topic".into(); }
-        item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics);
+        item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics, item.global_start_ns);
         return item;
     }
 
@@ -244,7 +244,7 @@ fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
     }
     // Enrich after MCAP inspection so the first video frame can be used as a
     // fallback operation timestamp when the folder name has no timestamp.
-    item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics);
+    item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics, item.global_start_ns);
     item
 }
 
