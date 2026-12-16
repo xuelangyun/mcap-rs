@@ -142,9 +142,9 @@ fn dirs(p: &Path) -> anyhow::Result<DirectoryInfo> {
             info.children.push(entry.path());
             continue;
         }
-        if !kind.is_file() {
-            continue;
-        }
+        // Match Go os.DirEntry.IsDir: symlinks and other non-directory
+        // entries are still counted and filename-matched. In particular,
+        // a symlink named *.FIN.mcap is opened through its target later.
         info.file_count += 1;
         let name = entry.file_name();
         let name = name.to_string_lossy();
