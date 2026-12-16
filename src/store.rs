@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Mutex, time::{SystemTime, UNIX_EPOCH}};
 
@@ -149,6 +149,35 @@ pub struct StatsEpisodeResponse {
     pub items: Vec<StatsEpisodeItem>,
 }
 
+fn log_episode_status_change(
+    tx: &Transaction<'_>,
+    episode_id: &str,
+    old_qc_status: &str,
+    new_qc_status: &str,
+    old_operator_code: &str,
+    new_operator_code: &str,
+    old_relative_path: &str,
+    new_relative_path: &str,
+    changed_at: i64,
+) -> Result<()> {
+    if old_qc_status != new_qc_status
+        || old_operator_code != new_operator_code
+        || old_relative_path != new_relative_path
+    {
+        tx.execute(
+            "INSERT INTO episode_status_logs(
+                episode_id,old_qc_status,new_qc_status,old_operator_code,new_operator_code,
+                old_relative_path,new_relative_path,changed_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                episode_id, old_qc_status, new_qc_status, old_operator_code,
+                new_operator_code, old_relative_path, new_relative_path, changed_at
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn json_text<'a>(value: &'a serde_json::Value, path: &[&str]) -> &'a str {
     let mut current = value;
     for key in path {
@@ -260,11 +289,28 @@ impl Store {
              CREATE TABLE IF NOT EXISTS scan_runs (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                root_path TEXT NOT NULL,
+               schedule_source TEXT NOT NULL DEFAULT '',
                total_count INTEGER NOT NULL DEFAULT 0,
                ok_count INTEGER NOT NULL DEFAULT 0,
+               inserted_count INTEGER NOT NULL DEFAULT 0,
+               updated_count INTEGER NOT NULL DEFAULT 0,
+               cache_hit_count INTEGER NOT NULL DEFAULT 0,
+               error_count INTEGER NOT NULL DEFAULT 0,
                elapsed_ms INTEGER NOT NULL DEFAULT 0,
                created_at INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS episode_status_logs (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               episode_id TEXT NOT NULL,
+               old_qc_status TEXT NOT NULL DEFAULT '',
+               new_qc_status TEXT NOT NULL DEFAULT '',
+               old_operator_code TEXT NOT NULL DEFAULT '',
+               new_operator_code TEXT NOT NULL DEFAULT '',
+               old_relative_path TEXT NOT NULL DEFAULT '',
+               new_relative_path TEXT NOT NULL DEFAULT '',
+               changed_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_episode_status_logs_ep ON episode_status_logs(episode_id);
              CREATE TABLE IF NOT EXISTS episodes (
                episode_id TEXT PRIMARY KEY,
                path TEXT NOT NULL,
@@ -338,6 +384,23 @@ impl Store {
                 [],
             )?;
         }
+        for (name, definition) in [
+            ("schedule_source", "TEXT NOT NULL DEFAULT ''"),
+            ("inserted_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("updated_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("cache_hit_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("error_count", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let exists: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('scan_runs') WHERE name=?1",
+                [name],
+                |row| row.get(0),
+            )?;
+            if exists == 0 {
+                connection.execute_batch(&format!("ALTER TABLE scan_runs ADD COLUMN {name} {definition}"))?;
+            }
+        }
+
         // Add assignment columns to databases created by earlier Rust versions.
         let mut needs_stats_backfill = false;
         for (name, definition) in [
@@ -443,6 +506,18 @@ impl Store {
                 ])?;
             }
         }
+        tx.execute(
+            "UPDATE scan_runs
+             SET inserted_count=?1,updated_count=?2,cache_hit_count=?3,error_count=?4
+             WHERE id=?5",
+            params![
+                inserted_count as i64,
+                updated_count as i64,
+                cache_hit_count as i64,
+                error_count as i64,
+                scan_run_id
+            ],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -489,11 +564,22 @@ impl Store {
             .filter(|item| item.status == "ok")
             .count();
         tx.execute(
-            "INSERT INTO scan_runs(root_path,total_count,ok_count,elapsed_ms,created_at)
-             VALUES(?1,?2,?3,?4,?5)",
-            params![schedule::strip_drive_to_relative_path(&result.root_path), total_count as i64, ok_count as i64,
-                result.elapsed_ms.min(i64::MAX as u128) as i64, now],
+            "INSERT INTO scan_runs(root_path,schedule_source,total_count,ok_count,elapsed_ms,created_at)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                schedule::strip_drive_to_relative_path(&result.root_path),
+                result.schedule_info,
+                total_count as i64,
+                ok_count as i64,
+                result.elapsed_ms.min(i64::MAX as u128) as i64,
+                now
+            ],
         )?;
+        let scan_run_id = tx.last_insert_rowid();
+        let mut inserted_count = 0usize;
+        let mut updated_count = 0usize;
+        let mut cache_hit_count = 0usize;
+        let error_count = total_count.saturating_sub(ok_count);
 
         {
             let mut episode_stmt = tx.prepare(
@@ -506,7 +592,7 @@ impl Store {
                    primary_frame_count,first_seen_at,last_seen_at
                  ) VALUES(
                    ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
-                   ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?30
+                   ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31
                  )
                  ON CONFLICT(episode_id) DO UPDATE SET
                    path=excluded.path,source_bucket=excluded.source_bucket,group_name=excluded.group_name,
@@ -532,6 +618,27 @@ impl Store {
 
             for group in &result.groups {
                 for item in &group.items {
+                    let relative_path = schedule::strip_drive_to_relative_path(&item.path);
+                    let qc_status = item.qc_metadata.get("qcStatus").and_then(|v| v.as_str()).unwrap_or("pending");
+                    let operator_code = item.qc_metadata.get("operatorCode").and_then(|v| v.as_str()).unwrap_or("");
+                    let existing: Option<(String, String, String, i64)> = tx.query_row(
+                        "SELECT qc_status,operator_code,path,first_seen_at FROM episodes WHERE episode_id=?1",
+                        params![item.name],
+                        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+                    ).optional()?;
+                    let first_seen_at = if let Some((old_qc,old_operator,old_path,first_seen)) = existing.as_ref() {
+                        updated_count += 1;
+                        log_episode_status_change(
+                            &tx, &item.name, old_qc, qc_status, old_operator, operator_code,
+                            old_path, &relative_path, now,
+                        )?;
+                        *first_seen
+                    } else {
+                        inserted_count += 1;
+                        now
+                    };
+                    if item.cache_hit { cache_hit_count += 1; }
+
                     let primary = item.video_topics.iter()
                         .find(|topic| {
                             let lower = topic.topic.to_ascii_lowercase();
@@ -569,7 +676,6 @@ impl Store {
                     let matched_schedule_rule = item.qc_metadata.get("matchedScheduleRule").and_then(|v| v.as_str()).unwrap_or("");
                     let schedule_uncovered = item.qc_metadata.get("scheduleUncovered").and_then(|v| v.as_bool()).unwrap_or(false);
                     let schedule_warning = item.qc_metadata.get("scheduleWarning").and_then(|v| v.as_str()).unwrap_or("");
-                    let relative_path = schedule::strip_drive_to_relative_path(&item.path);
                     episode_stmt.execute(params![
                         item.name, relative_path, item.source_bucket, group.name, item.status,
                         item.fin_files.first().map(String::as_str).unwrap_or(""),
@@ -583,7 +689,7 @@ impl Store {
                         inspector_username, device_sn, operate_time, operate_unix_ns, operate_date,
                         operate_time_source, operator_code, operator_source, matched_schedule_rule,
                         if schedule_uncovered { 1i64 } else { 0i64 }, schedule_warning,
-                        primary_frames.min(i64::MAX as u64) as i64, now
+                        primary_frames.min(i64::MAX as u64) as i64, first_seen_at, now
                     ])?;
                     tx.execute(
                         "DELETE FROM episode_video_topics WHERE episode_id=?1",
@@ -987,6 +1093,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn initializes_scan_audit_schema_and_migrates_scan_counters() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("stats.sqlite")).unwrap();
+        let connection = store.connection.lock().unwrap();
+        for column in ["schedule_source","inserted_count","updated_count","cache_hit_count","error_count"] {
+            let exists: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('scan_runs') WHERE name=?1",
+                [column],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(exists,1,"missing scan_runs.{column}");
+        }
+        let table_exists: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='episode_status_logs'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(table_exists,1);
+    }
+
+    #[test]
     fn opens_database_and_initializes_schema() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stats.sqlite");
@@ -994,6 +1121,42 @@ mod tests {
         assert_eq!(store.count_episodes().unwrap(), 0);
         assert_eq!(store.overview().unwrap(), Overview::default());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn status_log_records_qc_operator_or_relative_path_changes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("audit.sqlite")).unwrap();
+        let mut connection = store.connection.lock().unwrap();
+        let tx = connection.transaction().unwrap();
+        log_episode_status_change(
+            &tx,"episode-1","pass","pass","op01","op01","data/episode-1","data/episode-1",100
+        ).unwrap();
+        log_episode_status_change(
+            &tx,"episode-1","pass","fail","op01","op01","data/episode-1","data/episode-1",101
+        ).unwrap();
+        log_episode_status_change(
+            &tx,"episode-1","fail","fail","op01","op02","data/episode-1","data/episode-1",102
+        ).unwrap();
+        log_episode_status_change(
+            &tx,"episode-1","fail","fail","op02","op02","data/episode-1","data2/episode-1",103
+        ).unwrap();
+        tx.commit().unwrap();
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM episode_status_logs WHERE episode_id='episode-1'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count,3);
+        let latest: (String,String,i64) = connection.query_row(
+            "SELECT old_relative_path,new_relative_path,changed_at
+             FROM episode_status_logs ORDER BY id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).unwrap();
+        assert_eq!(latest.0,"data/episode-1");
+        assert_eq!(latest.1,"data2/episode-1");
+        assert_eq!(latest.2,103);
     }
 
     #[test]
