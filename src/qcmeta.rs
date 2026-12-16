@@ -48,13 +48,18 @@ pub fn inspect(directory: &Path) -> Value {
     let record = read_json(&directory.join("qc_record.json"), &mut errors);
     let meta = read_json(&directory.join("meta.json"), &mut errors);
     let receipt = read_json(&directory.join(".qc_upload.json"), &mut errors);
+    let is_in_fail_dir = directory.ancestors().any(|path| {
+        path.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("fail_data"))
+    });
     let record_status = record.as_ref()
         .and_then(|v| v.get("status"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let (status, source) = if fail {
+    let (status, source) = if is_in_fail_dir {
+        ("fail", "fail_dir")
+    } else if fail {
         ("fail", ".qc_fail")
     } else if pass {
         ("pass", ".qc_pass")
@@ -84,6 +89,7 @@ pub fn inspect(directory: &Path) -> Value {
     json!({
         "qcStatus": status,
         "qcStatusSource": source,
+        "isInFailDir": is_in_fail_dir,
         "hasPassMarker": pass,
         "hasFailMarker": fail,
         "hasQcRecord": record.is_some(),
@@ -128,6 +134,17 @@ mod tests {
         assert_eq!(value["taskId"], "PRT-123");
         assert_eq!(value["collector"]["username"], "worker");
         assert_eq!(value["hasMetaJson"], true);
+    }
+
+    #[test]
+    fn fail_data_directory_is_fail_without_a_marker_file() {
+        let root = tempfile::tempdir().unwrap();
+        let item = root.path().join("fail_data").join("task").join("episode");
+        fs::create_dir_all(&item).unwrap();
+        let value = inspect(&item);
+        assert_eq!(value["qcStatus"], "fail");
+        assert_eq!(value["qcStatusSource"], "fail_dir");
+        assert_eq!(value["isInFailDir"], true);
     }
 
     #[test]

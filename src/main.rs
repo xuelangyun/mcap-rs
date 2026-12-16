@@ -1,4 +1,5 @@
 mod scanner;
+mod discover;
 mod store;
 mod mcap_reader;
 mod qcmeta;
@@ -52,6 +53,7 @@ struct Config {
 struct ScanRequest {
     path: String,
     workers: Option<usize>,
+    auto_include_fail: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -341,10 +343,23 @@ async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) 
         return (StatusCode::BAD_REQUEST, Json(ApiError { error: "请填写有效目录路径".into() })).into_response();
     }
     let workers = effective_scan_workers(request.workers, state.workers);
+    let auto_include_fail = request.auto_include_fail.unwrap_or(true);
     let store = state.store.clone();
     match tokio::task::spawn_blocking(move || {
-        let mut result = scanner::scan_many(&paths, workers)?;
+        let targets = discover::discover_scan_targets(&paths, auto_include_fail)?;
+        if targets.is_empty() { anyhow::bail!("未发现有效的数据目录"); }
+        let scan_paths = targets.iter().map(|target| target.path.clone()).collect::<Vec<_>>();
         let db_rules = store.list_schedules()?;
+        let cache_store = store.clone();
+        let cache_lookup = move |episode_id: &str, fin_file: &str, size: u64, mtime_ns: u64| {
+            cache_store.lookup_mcap_cache(episode_id, fin_file, size, mtime_ns).ok().flatten()
+        };
+        let mut result = scanner::scan_many_with_cache(&scan_paths, workers, Some(&cache_lookup))?;
+        for group in &mut result.groups {
+            if let Some(target) = targets.iter().find(|target| target.path.to_string_lossy() == group.root_path) {
+                for item in &mut group.items { item.source_bucket = target.source_bucket.clone(); }
+            }
+        }
         schedule::apply_to_result_with_db(&mut result, &db_rules);
         store.save_scan_result(&result)?;
         Ok::<_, anyhow::Error>(result)

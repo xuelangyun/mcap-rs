@@ -19,7 +19,6 @@
   const state = {
     scanResult: null,
     paths: [],
-    selectedTopic: "",
     filterMode: "all", // all | ok | error
     detailDurationSort: "", // "" | "ascending" | "descending"
     overviewDurationSort: "", // "" | "ascending" | "descending"
@@ -47,8 +46,7 @@
     addPathBtn: document.getElementById("addPathBtn"),
     browseBtn: document.getElementById("browseBtn"),
     scanBtn: document.getElementById("scanBtn"),
-    controlsRow: document.getElementById("controlsRow"),
-    topicSelect: document.getElementById("topicSelect"),
+    autoIncludeFail: document.getElementById("autoIncludeFail"),
     minDurationInput: document.getElementById("minDurationInput"),
     maxDurationInput: document.getElementById("maxDurationInput"),
     clearDurationFilterBtn: document.getElementById("clearDurationFilterBtn"),
@@ -150,11 +148,6 @@
 
     el.clearGroupBtn.addEventListener("click", () => {
       state.selectedGroupIndex = null;
-      renderResults();
-    });
-
-    el.topicSelect.addEventListener("change", () => {
-      state.selectedTopic = el.topicSelect.value;
       renderResults();
     });
 
@@ -337,7 +330,7 @@
       const resp = await fetch("/api/scan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path })
+        body: JSON.stringify({ path, autoIncludeFail: el.autoIncludeFail.checked })
       });
       const data = await resp.json();
       if (!resp.ok) {
@@ -345,7 +338,6 @@
       }
 
       state.scanResult = data;
-      state.selectedTopic = data.defaultTopic || (data.availableTopics && data.availableTopics[0]) || "";
       state.filterMode = "all";
       state.detailDurationSort = "";
       state.overviewDurationSort = "";
@@ -359,9 +351,11 @@
         b.classList.toggle("is-active", b.dataset.filter === "all");
       }
 
-      populateTopicSelect(data.availableTopics || [], state.selectedTopic);
       renderResults();
       const scheduleNotice = [];
+      const cacheHits = (data.groups || []).reduce((total, group) =>
+        total + (group.items || []).filter((item) => item.cacheHit).length, 0);
+      if (cacheHits > 0) scheduleNotice.push("MCAP 缓存命中 " + cacheHits + " 条");
       if (data.scheduleInfo) scheduleNotice.push(data.scheduleInfo);
       if (Number(data.scheduleUncoveredCount) > 0) {
         scheduleNotice.push(`有 ${data.scheduleUncoveredCount} 条数据未命中排班时段，已回退目录人员后缀或标记为未分配`);
@@ -376,45 +370,17 @@
     }
   }
 
-  function populateTopicSelect(topics, selected) {
-    el.topicSelect.replaceChildren();
-    if (topics.length === 0) {
-      const opt = document.createElement("option");
-      opt.value = "";
-      opt.textContent = "未发现视频 Topic";
-      el.topicSelect.appendChild(opt);
-      el.topicSelect.disabled = true;
-      return;
-    }
-
-    el.topicSelect.disabled = false;
-    for (const topic of topics) {
-      const opt = document.createElement("option");
-      opt.value = topic;
-      opt.textContent = topic;
-      opt.selected = topic === selected;
-      el.topicSelect.appendChild(opt);
-    }
-  }
-
-  function evalItemMetric(item, selectedTopic) {
+  function evalItemMetric(item) {
     if (item.status !== "ok" && item.status !== "multi_fin") {
       return { isHealthy: false, hasTopic: false, durationNs: 0, frameCount: 0 };
     }
     const topics = item.videoTopics || [];
-    if (!selectedTopic) {
-      if (topics.length === 0) {
-        return { isHealthy: false, hasTopic: false, durationNs: 0, frameCount: 0 };
-      }
-      return {
-        isHealthy: item.status === "ok",
-        hasTopic: true,
-        durationNs: topics[0].durationNs || 0,
-        frameCount: topics[0].frameCount || 0
-      };
-    }
-
-    const matched = topics.find((t) => t.topic === selectedTopic);
+    const matched = topics.find((topic) => {
+      const name = topic.topic.toLowerCase();
+      return name.includes("/cam_head_f/") && name.includes("/video");
+    }) || topics.find((topic) => topic.topic.toLowerCase().includes("/video"))
+      || topics.find((topic) => topic.topic.toLowerCase().includes("video"))
+      || topics[0];
     if (!matched) {
       return { isHealthy: false, hasTopic: false, durationNs: 0, frameCount: 0 };
     }
@@ -426,17 +392,14 @@
     };
   }
 
-  function isItemAnomaly(item, metric) {
-    if (item.status !== "ok") return true;
-    if (state.selectedTopic && !metric.hasTopic) return true;
-    return false;
+  function isItemAnomaly(item) {
+    return item.status !== "ok";
   }
 
   function renderResults() {
     const res = state.scanResult;
     if (!res) return;
 
-    el.controlsRow.hidden = false;
     el.summarySection.hidden = false;
     el.emptyState.hidden = true;
     el.groupOverviewContainer.replaceChildren();
@@ -456,8 +419,8 @@
       let okCount = 0;
       let errCount = 0;
       const evaluated = (group.items || []).map((item) => {
-        const metric = evalItemMetric(item, state.selectedTopic);
-        const anomaly = isItemAnomaly(item, metric);
+        const metric = evalItemMetric(item);
+        const anomaly = isItemAnomaly(item);
         if (metric.hasTopic) {
           durationNs += metric.durationNs;
           frames += metric.frameCount;
@@ -806,10 +769,6 @@
       const badge = document.createElement("span");
       let statusKey = item.status;
       let statusText = STATUS_LABELS[item.status] || item.status;
-      if (item.status === "ok" && state.selectedTopic && !metric.hasTopic) {
-        statusKey = "no_video_topic";
-        statusText = "缺失所选 Topic";
-      }
       badge.className = `status-badge status-${statusKey}`;
       badge.textContent = statusText;
       statusCell.appendChild(badge);

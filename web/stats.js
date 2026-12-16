@@ -178,13 +178,12 @@
       const key = row.operateDate || "未知日期";
       let aggregate = byDate.get(key);
       if (!aggregate) {
-        aggregate = { date: key, pass: 0, fail: 0, pending: 0, total: 0 };
+        aggregate = { date: key, pass: 0, fail: 0, total: 0 };
         byDate.set(key, aggregate);
       }
       aggregate.pass += Number(row.passDurationNs || 0);
       aggregate.fail += Number(row.failDurationNs || 0);
-      aggregate.pending += Number(row.pendingDurationNs || 0);
-      aggregate.total += Number(row.totalDurationNs || 0);
+      aggregate.total = aggregate.pass + aggregate.fail;
     }
     const dates = [...byDate.values()].sort((a, b) => {
       if (a.date === "未知日期") return 1;
@@ -195,7 +194,7 @@
     const maxDuration = Math.max(1, ...visibleDates.map((item) => item.total));
     const legend = document.createElement("div");
     legend.className = "stats-chart-legend";
-    for (const [key, label] of [["pass", "合格"], ["fail", "不合格"], ["pending", "待质检"]]) {
+    for (const [key, label] of [["pass", "合格"], ["fail", "不合格"]]) {
       const item = document.createElement("span");
       item.className = "stats-legend-item";
       const swatch = document.createElement("i");
@@ -217,7 +216,7 @@
       track.className = "stats-daily-track";
       const stack = document.createElement("div");
       stack.className = "stats-daily-stack";
-      for (const key of ["pass", "fail", "pending"]) {
+      for (const key of ["pass", "fail"]) {
         const amount = item[key];
         if (amount <= 0) continue;
         const segment = document.createElement("span");

@@ -5,7 +5,7 @@ Go 版 [mcap-time](https://github.com/xuelangyun/mcap-time) 的 Rust 跨平台�
 ## 已实现
 
 - Linux / Windows x86_64 构建与本地 Web 服务；Linux 图形桌面双击启动时自动尝试打开独立终端，终端内启动不会重复拉起终端。
-- 自动识别 root / batch / item 目录层级，支持多个扫描根目录。
+- 自动识别 root / batch / item 目录层级，支持多个扫描根目录；选择采集根目录、data_original、任务目录或单条数据目录时自动联动同级 fail_data（可关闭），忽略 yujian 等无关目录。
 - 每个任务目录只识别一个 `*.FIN.mcap`，规划阶段记录文件路径，扫描阶段不再重复遍历目录。
 - 单文件直接解析并生成统计结果；不执行多 FIN 聚合和重复 Topic 合并。
 - 读取 MCAP Header / Footer / Summary，筛选视频 Channel。
@@ -13,7 +13,7 @@ Go 版 [mcap-time](https://github.com/xuelangyun/mcap-time) 的 Rust 跨平台�
 - 统计 Topic 首尾时间戳、时长、帧数及全局消息时长。
 - 默认单 worker 顺序扫描；启用多 worker 时使用统一线程池处理所有分组，并按原始目录顺序还原结果。
 - MCAP 文件大小随解析结果返回，避免扫描结束后再次查询文件元数据。
-- 与 Go 版对齐的 Web 页面布局：多路径标签、目录浏览、分组汇总、Topic 选择、状态/时长过滤、排序及结果操作。
+- 与 Go 版对齐的 Web 页面布局：多路径标签、目录浏览、分组汇总、按单条数据自动选择主视频 Topic、状态/时长过滤、排序及结果操作。
 - 目录浏览、打开目录、安全删除及安全退出 API；删除操作校验扫描根路径、层级和符号链接。支持 Ctrl+C、SIGTERM 及 Linux SIGHUP 优雅关闭。
 - 图像 Topic 播放：识别 JPEG / PNG / WebP、Protobuf、ROS1/ROS2 压缩图像及 ROS 原始 RGB/BGR/RGBA/BGRA/Mono 图像，并输出 MJPEG multipart 流。
 - H.264/H.265 视频 Topic：解析 Annex-B / 4 字节长度前缀 NALU，提取 SPS/PPS/VPS 与分辨率；两遍扫描 MCAP，第一遍仅保留编码参数和有界帧间隔样本，第二遍逐帧写入纯 Rust `muxide` 流式 MP4，不缓存完整视频样本；采用 `mdat` 在前、`moov` 在尾的布局，由 HTTP Range 支持浏览器读取索引和视频数据。
@@ -41,12 +41,11 @@ Rust 版本当前使用 Foxglove `mcap` crate 读取 Summary，并使用 mmap �
 - `GET /api/stats/summary` 提供 KPI、按人员统计、筛选选项；`GET /api/stats/daily` 提供人员 × 操作日期的二维时长汇总；`GET /api/stats/episodes` 提供筛选、排序和分页明细。
 - `GET /api/stats/episodes/{episode_id}` 提供单条数据详情，包括 SQLite 已保存的扫描/文件/任务/人员/质检/上传字段、完整元数据 JSON，以及全部视频 Topic 的 Channel、Schema、首末帧时间、时长和帧数；不存在的记录返回 404。
 - 新增「人员时长统计」页，支持日期、人员、任务、质检状态、扫描状态、上传状态、关键词及排班未覆盖筛选；人员汇总行可直接筛选明细。
-- 每日趋势图按日期合计合格、不合格及待质检时长；每日人员表展示各人员每天的条数、时长和合格率。
+- 每日趋势图按日期合计合格、不合格时长；待质检时长与条数仍保留在每日人员表。
 - `GET /api/stats/export/report.xlsx` 按当前统计筛选条件导出四个工作表：人员汇总、每日人员统计、每日时长柱状图、数据明细。当前导出字段以 Rust SQLite 已持久化的数据为准。
 
 ## 尚未完成的 Go 版功能
 
-- 新增数据库排班规则管理：支持选择/粘贴 `人员.txt`、新增/删除/编辑规则；磁盘有效排班优先，其次数据库规则，最后回退目录后缀或「未分配」。
 - 完整 B 帧 PTS/DTS 对齐（当前以 MCAP LogTime 构造单调时间轴，异常/重复时间戳按中位帧间隔修正）。
 - 音频轨道封装、音视频同步及多音轨支持。
 

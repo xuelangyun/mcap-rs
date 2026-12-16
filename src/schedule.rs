@@ -9,6 +9,13 @@ use std::{
 pub const SCHEDULE_FILE_NAME: &str = "人员.txt";
 pub const UNASSIGNED_OPERATOR: &str = "未分配";
 
+pub fn strip_drive_to_relative_path(raw_path: &str) -> String {
+    let normalized = raw_path.trim().replace('\\', "/");
+    let without_drive = if normalized.as_bytes().get(1) == Some(&b':') { &normalized[2..] } else { normalized.as_str() };
+    let relative = without_drive.trim_start_matches('/');
+    if relative.is_empty() { ".".into() } else { relative.to_string() }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rule {
@@ -475,6 +482,12 @@ pub fn apply_to_result_with_db(result: &mut crate::scanner::ResultData, db_rules
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_drive_and_normalizes_path_separators() {
+        assert_eq!(strip_drive_to_relative_path(r"E:\rosbagdata\data_original\task"), "rosbagdata/data_original/task");
+        assert_eq!(strip_drive_to_relative_path("/mnt/data/task"), "mnt/data/task");
+    }
 
     #[test]
     fn parses_default_and_date_specific_rules_with_multiple_ranges() {

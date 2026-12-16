@@ -34,17 +34,14 @@
             </section>
           </div>
           <div class="scan-actions">
+            <label class="scan-auto-fail"><input type="checkbox" id="autoIncludeFail" checked> 自动联动 fail_data</label>
             <button type="submit" id="scanBtn" class="btn btn-primary">开始统计</button>
             <button type="button" id="exitBtn" class="btn btn-ghost btn-sm" hidden>安全退出</button>
           </div>
         </form>
       </search>
 
-      <div class="controls-row" id="controlsRow" hidden>
-        <div class="topic-picker">
-          <select id="topicSelect" aria-label="选择视频流"></select>
-        </div>
-      </div>
+
 
       <p class="error-banner" id="errorBanner" role="alert" hidden></p>
       <p class="status-notice" id="statusNotice" aria-live="polite" hidden></p>

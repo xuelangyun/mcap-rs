@@ -3,7 +3,7 @@ use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, O
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Mutex, time::{SystemTime, UNIX_EPOCH}};
 
-use crate::{scanner::ResultData, schedule};
+use crate::{mcap_reader::TopicDuration, scanner::ResultData, schedule};
 
 pub struct Store {
     connection: Mutex<Connection>,
@@ -268,10 +268,12 @@ impl Store {
              CREATE TABLE IF NOT EXISTS episodes (
                episode_id TEXT PRIMARY KEY,
                path TEXT NOT NULL,
+               source_bucket TEXT NOT NULL DEFAULT '',
                group_name TEXT NOT NULL DEFAULT '',
                scan_status TEXT NOT NULL,
                fin_file TEXT NOT NULL DEFAULT '',
                file_size INTEGER NOT NULL DEFAULT 0,
+               fin_mtime_ns INTEGER NOT NULL DEFAULT 0,
                global_duration_ns INTEGER NOT NULL DEFAULT 0,
                primary_topic TEXT NOT NULL DEFAULT '',
                primary_duration_ns INTEGER NOT NULL DEFAULT 0,
@@ -339,6 +341,8 @@ impl Store {
         // Add assignment columns to databases created by earlier Rust versions.
         let mut needs_stats_backfill = false;
         for (name, definition) in [
+            ("source_bucket", "TEXT NOT NULL DEFAULT ''"),
+            ("fin_mtime_ns", "INTEGER NOT NULL DEFAULT 0"),
             ("task_dir", "TEXT NOT NULL DEFAULT ''"),
             ("task_code", "TEXT NOT NULL DEFAULT ''"),
             ("task_name", "TEXT NOT NULL DEFAULT ''"),
@@ -443,6 +447,33 @@ impl Store {
         Ok(())
     }
 
+    pub fn lookup_mcap_cache(&self, episode_id: &str, fin_file: &str, file_size: u64, fin_mtime_ns: u64) -> Result<Option<(u64, Vec<TopicDuration>)>> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let cached: Option<(i64, i64, i64)> = connection.query_row(
+            "SELECT file_size,fin_mtime_ns,global_duration_ns FROM episodes
+             WHERE episode_id=?1 AND fin_file=?2 AND scan_status='ok'",
+            params![episode_id, fin_file], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        let Some((stored_size, stored_mtime, duration)) = cached else { return Ok(None); };
+        if stored_size.max(0) as u64 != file_size || stored_mtime.max(0) as u64 != fin_mtime_ns { return Ok(None); }
+        let mut statement = connection.prepare(
+            "SELECT topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count
+             FROM episode_video_topics WHERE episode_id=?1 ORDER BY topic"
+        )?;
+        let rows = statement.query_map(params![episode_id], |row| {
+            let channel_id: i64 = row.get(1)?;
+            Ok(TopicDuration {
+                topic: row.get(0)?, channel_id: u16::try_from(channel_id).unwrap_or_default(),
+                schema_name: row.get(2)?, first_frame_ns: row.get::<_, i64>(3)?.max(0) as u64,
+                end_frame_ns: row.get::<_, i64>(4)?.max(0) as u64,
+                duration_ns: row.get::<_, i64>(5)?.max(0) as u64,
+                frame_count: row.get::<_, i64>(6)?.max(0) as u64,
+            })
+        })?;
+        let topics = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        if topics.is_empty() { Ok(None) } else { Ok(Some((duration.max(0) as u64, topics))) }
+    }
+
     pub fn count_episodes(&self) -> Result<i64> {
         let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
         Ok(connection.query_row("SELECT COUNT(*) FROM episodes", [], |row| row.get(0))?)
@@ -460,27 +491,27 @@ impl Store {
         tx.execute(
             "INSERT INTO scan_runs(root_path,total_count,ok_count,elapsed_ms,created_at)
              VALUES(?1,?2,?3,?4,?5)",
-            params![result.root_path, total_count as i64, ok_count as i64,
+            params![schedule::strip_drive_to_relative_path(&result.root_path), total_count as i64, ok_count as i64,
                 result.elapsed_ms.min(i64::MAX as u128) as i64, now],
         )?;
 
         {
             let mut episode_stmt = tx.prepare(
                 "INSERT INTO episodes(
-                   episode_id,path,group_name,scan_status,fin_file,file_size,
+                   episode_id,path,source_bucket,group_name,scan_status,fin_file,file_size,fin_mtime_ns,
                    global_duration_ns,primary_topic,primary_duration_ns,metadata_json,
                    task_dir,task_code,task_name,qc_status,uploaded,inspector_username,device_sn,
                    operate_time,operate_unix_ns,operate_date,operate_time_source,
                    operator_code,operator_source,matched_schedule_rule,schedule_uncovered,schedule_warning,
                    primary_frame_count,first_seen_at,last_seen_at
                  ) VALUES(
-                   ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,
-                   ?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?28
+                   ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
+                   ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?30
                  )
                  ON CONFLICT(episode_id) DO UPDATE SET
-                   path=excluded.path,group_name=excluded.group_name,
+                   path=excluded.path,source_bucket=excluded.source_bucket,group_name=excluded.group_name,
                    scan_status=excluded.scan_status,fin_file=excluded.fin_file,
-                   file_size=excluded.file_size,global_duration_ns=excluded.global_duration_ns,
+                   file_size=excluded.file_size,fin_mtime_ns=excluded.fin_mtime_ns,global_duration_ns=excluded.global_duration_ns,
                    primary_topic=excluded.primary_topic,primary_duration_ns=excluded.primary_duration_ns,
                    metadata_json=excluded.metadata_json,
                    task_dir=excluded.task_dir,task_code=excluded.task_code,task_name=excluded.task_name,
@@ -502,7 +533,12 @@ impl Store {
             for group in &result.groups {
                 for item in &group.items {
                     let primary = item.video_topics.iter()
-                        .find(|topic| topic.topic == result.default_topic)
+                        .find(|topic| {
+                            let lower = topic.topic.to_ascii_lowercase();
+                            lower.contains("/cam_head_f/") && lower.contains("/video")
+                        })
+                        .or_else(|| item.video_topics.iter().find(|topic| topic.topic.to_ascii_lowercase().contains("/video")))
+                        .or_else(|| item.video_topics.iter().find(|topic| topic.topic.to_ascii_lowercase().contains("video")))
                         .or_else(|| item.video_topics.first());
                     let primary_topic = primary.map(|topic| topic.topic.as_str()).unwrap_or("");
                     let primary_duration = primary.map(|topic| topic.duration_ns).unwrap_or(0);
@@ -533,10 +569,12 @@ impl Store {
                     let matched_schedule_rule = item.qc_metadata.get("matchedScheduleRule").and_then(|v| v.as_str()).unwrap_or("");
                     let schedule_uncovered = item.qc_metadata.get("scheduleUncovered").and_then(|v| v.as_bool()).unwrap_or(false);
                     let schedule_warning = item.qc_metadata.get("scheduleWarning").and_then(|v| v.as_str()).unwrap_or("");
+                    let relative_path = schedule::strip_drive_to_relative_path(&item.path);
                     episode_stmt.execute(params![
-                        item.name, item.path, group.name, item.status,
+                        item.name, relative_path, item.source_bucket, group.name, item.status,
                         item.fin_files.first().map(String::as_str).unwrap_or(""),
                         item.file_size.min(i64::MAX as u64) as i64,
+                        item.fin_mtime_ns.min(i64::MAX as u64) as i64,
                         item.global_duration_ns.min(i64::MAX as u64) as i64,
                         primary_topic,
                         primary_duration.min(i64::MAX as u64) as i64,

@@ -2,11 +2,16 @@ use crate::{mcap_reader::{self,TopicDuration}, qcmeta};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::{collections::BTreeSet,fs,path::{Path,PathBuf},time::Instant};
-#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub global_duration_ns:u64,pub video_topics:Vec<TopicDuration>,pub qc_metadata:serde_json::Value,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
+pub type McapCacheLookup = dyn Fn(&str, &str, u64, u64) -> Option<(u64, Vec<TopicDuration>)> + Sync;
+#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub fin_mtime_ns:u64,pub cache_hit:bool,pub global_duration_ns:u64,pub video_topics:Vec<TopicDuration>,pub source_bucket:String,pub qc_metadata:serde_json::Value,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Group{pub name:String,pub path:String,pub root_path:String,pub level:String,pub is_empty:bool,pub items:Vec<Item>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct ResultData{pub root_path:String,pub level:String,pub elapsed_ms:u128,pub workers:usize,pub available_topics:Vec<String>,pub default_topic:String,pub groups:Vec<Group>,pub schedule_info:String,pub schedule_uncovered_count:usize,pub schedule_warnings:Vec<serde_json::Value>}
 fn fin(n:&str)->bool{n=="FIN.mcap"||n.ends_with(".FIN.mcap")}
 fn base(p:&Path)->String{p.file_name().unwrap_or_default().to_string_lossy().to_string()}
+fn infer_source_bucket(path:&Path)->String{
+ for component in path.components(){let value=component.as_os_str().to_string_lossy();if value.eq_ignore_ascii_case("fail_data"){return "fail_data".into();}if value.eq_ignore_ascii_case("data_original"){return "data_original".into();}}
+ "custom".into()
+}
 // Directory planning records each item's FIN file and diagnostics once. The scan phase
 // never walks an item directory again.
 struct DirectoryInfo {
@@ -27,6 +32,7 @@ fn dirs(p: &Path) -> anyhow::Result<DirectoryInfo> {
         let entry = entry?;
         let kind = entry.file_type()?;
         if kind.is_dir() {
+            if entry.file_name().to_string_lossy().eq_ignore_ascii_case("yujian") { continue; }
             info.children.push(entry.path());
             continue;
         }
@@ -62,8 +68,11 @@ fn item(p: &Path, result: anyhow::Result<DirectoryInfo>) -> Item {
                 error_message: String::new(),
                 fin_files,
                 file_size: 0,
+                fin_mtime_ns: 0,
+                cache_hit: false,
                 global_duration_ns: 0,
                 video_topics: Vec::new(),
+                source_bucket: infer_source_bucket(p),
                 qc_metadata: serde_json::Value::Null,
                 fin_path: info.fin_path,
                 file_count: info.file_count,
@@ -78,8 +87,11 @@ fn item(p: &Path, result: anyhow::Result<DirectoryInfo>) -> Item {
             error_message: String::new(),
             fin_files: Vec::new(),
             file_size: 0,
+            fin_mtime_ns: 0,
+            cache_hit: false,
             global_duration_ns: 0,
             video_topics: Vec::new(),
+            source_bucket: infer_source_bucket(p),
             qc_metadata: serde_json::Value::Null,
             fin_path: None,
             file_count: 0,
@@ -160,7 +172,7 @@ fn plan(p: &Path) -> anyhow::Result<(String, Vec<Group>)> {
     Ok(("root".into(), groups))
 }
 
-fn scan_item(mut item: Item) -> Item {
+fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
     if let Some(error) = item.scan_error.take() {
         item.status = "invalid_mcap".into();
         item.error_message = format!("读取目录失败: {error}");
@@ -180,6 +192,26 @@ fn scan_item(mut item: Item) -> Item {
         item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics);
         return item;
     };
+
+    if let Ok(metadata) = fs::metadata(&path) {
+        item.file_size = metadata.len();
+        item.fin_mtime_ns = metadata.modified().ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
+            .unwrap_or_default();
+    }
+    let fin_file = base(&path);
+    if let Some((duration_ns, topics)) = cache_lookup.and_then(|lookup| {
+        lookup(&item.name, &fin_file, item.file_size, item.fin_mtime_ns)
+    }) {
+        item.global_duration_ns = duration_ns;
+        item.video_topics = topics;
+        item.cache_hit = true;
+        item.status = if item.video_topics.is_empty() { "no_video_topic" } else { "ok" }.into();
+        if item.status == "no_video_topic" { item.error_message = "MCAP 中未识别到视频 topic".into(); }
+        item.qc_metadata = qcmeta::enrich(&item.name, Path::new(&item.path), &item.video_topics);
+        return item;
+    }
 
     match mcap_reader::inspect(&path) {
         Err(error) => {
@@ -216,6 +248,10 @@ fn pick_default_topic(topics: &[String]) -> String {
         .unwrap_or_default()
 }
 pub fn scan_many(paths: &[PathBuf], workers: usize) -> anyhow::Result<ResultData> {
+    scan_many_with_cache(paths, workers, None)
+}
+
+pub fn scan_many_with_cache(paths: &[PathBuf], workers: usize, cache_lookup: Option<&McapCacheLookup>) -> anyhow::Result<ResultData> {
     let start = Instant::now();
     let effective_workers = workers.max(1);
     let mut groups = Vec::new();
@@ -254,9 +290,9 @@ pub fn scan_many(paths: &[PathBuf], workers: usize) -> anyhow::Result<ResultData
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(pool_workers)
             .build()?;
-        pool.install(|| tasks.into_par_iter().map(scan_item).collect())
+        pool.install(|| tasks.into_par_iter().map(|item| scan_item(item, cache_lookup)).collect())
     } else {
-        tasks.into_iter().map(scan_item).collect()
+        tasks.into_iter().map(|item| scan_item(item, cache_lookup)).collect()
     };
 
     let mut topics = BTreeSet::new();
@@ -312,12 +348,12 @@ mod tests {
     #[test]
     fn missing_fin_diagnostics_match_go() {
         let dir = test_dir("missing-fin");
-        let empty = scan_item(item(&dir, dirs(&dir)));
+        let empty = scan_item(item(&dir, dirs(&dir)), None);
         assert_eq!(empty.status, "missing_fin");
         assert_eq!(empty.error_message, "空目录，未找到 *.FIN.mcap");
 
         fs::write(dir.join("capture.mcap"), []).unwrap();
-        let missing = scan_item(item(&dir, dirs(&dir)));
+        let missing = scan_item(item(&dir, dirs(&dir)), None);
         assert_eq!(missing.status, "missing_fin");
         assert_eq!(
             missing.error_message,
@@ -339,7 +375,7 @@ mod tests {
         assert_eq!(groups[0].items.len(), 1);
         assert_eq!(groups[0].items[0].fin_files, vec!["episode.FIN.mcap"]);
         let planned_item = groups[0].items.pop().unwrap();
-        let scanned = scan_item(planned_item);
+        let scanned = scan_item(planned_item, None);
         assert_eq!(scanned.status, "invalid_mcap");
         assert!(!scanned.error_message.is_empty());
         let _ = fs::remove_dir_all(root);
@@ -373,6 +409,48 @@ mod tests {
         assert_eq!(result.groups[0].items[1].name, "task-b");
         assert_eq!(result.groups[0].items[0].status, "missing_fin");
         assert_eq!(result.groups[0].items[1].status, "missing_fin");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[test]
+    fn planner_ignores_yujian_directory() {
+        let root = test_dir("ignore-yujian");
+        fs::create_dir_all(root.join("yujian").join("unrelated")).unwrap();
+        fs::create_dir_all(root.join("task-001")).unwrap();
+        let (level, groups) = plan(&root).unwrap();
+        assert_eq!(level, "batch");
+        assert_eq!(groups[0].items.len(), 1);
+        assert_eq!(groups[0].items[0].name, "task-001");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cache_hit_skips_parsing_and_restores_cached_video_topics() {
+        let root = test_dir("cache-hit");
+        let task = root.join("task-001");
+        fs::create_dir_all(&task).unwrap();
+        fs::write(task.join("episode.FIN.mcap"), b"not an MCAP file").unwrap();
+        let lookup = |_episode: &str, fin_file: &str, size: u64, mtime: u64| {
+            assert_eq!(fin_file, "episode.FIN.mcap");
+            assert!(size > 0);
+            assert!(mtime > 0);
+            Some((9_000_000_000, vec![TopicDuration {
+                channel_id: 1,
+                topic: "/cam_head_f/stereo/video".into(),
+                schema_name: "foxglove.CompressedVideo".into(),
+                first_frame_ns: 1,
+                end_frame_ns: 9_000_000_001,
+                duration_ns: 9_000_000_000,
+                frame_count: 90,
+            }]))
+        };
+        let result = scan_many_with_cache(&[root.clone()], 1, Some(&lookup)).unwrap();
+        let item = &result.groups[0].items[0];
+        assert_eq!(item.status, "ok");
+        assert!(item.cache_hit);
+        assert_eq!(item.file_size, b"not an MCAP file".len() as u64);
+        assert_eq!(item.video_topics[0].frame_count, 90);
         let _ = fs::remove_dir_all(root);
     }
 
