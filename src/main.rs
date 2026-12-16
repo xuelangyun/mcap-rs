@@ -346,28 +346,29 @@ async fn config(State(state): State<StateData>, headers: HeaderMap) -> Json<Conf
 }
 
 async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) -> impl IntoResponse {
-    let paths: Vec<PathBuf> = request.path
-        .split([';', '；', '\n', '\r'])
-        .map(|part| PathBuf::from(part.trim().trim_matches('"').trim_matches(char::from(39)).to_string()))
-        .filter(|path| !path.as_os_str().is_empty())
-        .collect();
+    let paths = split_scan_paths(&request.path);
     if paths.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(ApiError { error: "请填写有效目录路径".into() })).into_response();
+        return (StatusCode::BAD_REQUEST, Json(ApiError { error: "请填写要统计的目录路径".into() })).into_response();
     }
     let workers = effective_scan_workers(request.workers, state.workers);
     let auto_include_fail = request.auto_include_fail.unwrap_or(true);
     let save_to_db = request.save_to_db.unwrap_or(true);
     let store = state.store.clone();
     match tokio::task::spawn_blocking(move || {
-        let targets = discover::discover_scan_targets(&paths, auto_include_fail)?;
-        if targets.is_empty() { anyhow::bail!("未发现有效的数据目录"); }
+        let targets = discover::discover_scan_targets(&paths, auto_include_fail)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+        if targets.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "未发现有效的数据目录".into()));
+        }
         let scan_paths = targets.iter().map(|target| target.path.clone()).collect::<Vec<_>>();
-        let db_rules = store.list_schedules()?;
+        // Go ignores schedule-list read failures and continues with directory suffix fallback.
+        let db_rules = store.list_schedules().unwrap_or_default();
         let cache_store = store.clone();
         let cache_lookup = move |episode_id: &str, fin_file: &str, size: u64, mtime_ns: u64| {
             cache_store.lookup_mcap_cache(episode_id, fin_file, size, mtime_ns).ok().flatten()
         };
-        let mut result = scanner::scan_many_with_cache(&scan_paths, workers, Some(&cache_lookup))?;
+        let mut result = scanner::scan_many_with_cache(&scan_paths, workers, Some(&cache_lookup))
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
         result.root_path = scan_response_root_path(&paths, &targets);
         for group in &mut result.groups {
             if let Some(target) = targets.iter().find(|target| target.path.to_string_lossy() == group.root_path) {
@@ -377,19 +378,33 @@ async fn scan(State(state): State<StateData>, Json(request): Json<ScanRequest>) 
         }
         schedule::apply_to_result_with_db(&mut result, &db_rules);
         let ingest_summary = if save_to_db && result.groups.iter().any(|group| !group.items.is_empty()) {
-            Some(store.save_scan_result(&result)?)
+            Some(store.save_scan_result(&result)
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?)
         } else {
             None
         };
-        Ok::<_, anyhow::Error>((result, ingest_summary))
+        Ok::<_, (StatusCode, String)>((result, ingest_summary))
     }).await {
         Ok(Ok((result, ingest_summary))) => (
             StatusCode::OK,
             Json(ScanApiResponse { result, ingest_summary }),
         ).into_response(),
-        Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+        Ok(Err((status, error))) => (status, Json(ApiError { error })).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
     }
+}
+
+fn split_scan_paths(raw: &str) -> Vec<PathBuf> {
+    raw.split([';', '；', '\\n', '\\r'])
+        .map(|part| {
+            PathBuf::from(
+                part.trim()
+                    .trim_matches(|ch| ch == '"' || ch == '\\'' || ch == '`')
+                    .to_string(),
+            )
+        })
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect()
 }
 
 fn scan_response_root_path(
@@ -735,6 +750,21 @@ mod tests {
         assert_eq!(effective_scan_workers(Some(8), 4), 8);
         assert_eq!(effective_scan_workers(Some(128), 4), 32);
         assert_eq!(effective_scan_workers(None, 128), 32);
+    }
+
+    #[test]
+    fn split_scan_paths_matches_go_quote_and_delimiter_handling() {
+        let paths = split_scan_paths(
+            r#" `C:\\data\\one` ; 'D:\\data\\two' ； "/mnt/data/three" "#,
+        );
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from(r"C:\\data\\one"),
+                PathBuf::from(r"D:\\data\\two"),
+                PathBuf::from("/mnt/data/three"),
+            ]
+        );
     }
 
     #[test]
