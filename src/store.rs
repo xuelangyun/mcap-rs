@@ -1027,7 +1027,7 @@ impl Store {
         value["qcMetadata"] = qc_metadata;
 
         let mut statement = connection.prepare(
-            "SELECT topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count
+            "SELECT topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count,is_primary
              FROM episode_video_topics WHERE episode_id=?1
              ORDER BY CASE WHEN topic=?2 THEN 0 ELSE 1 END, topic ASC"
         )?;
