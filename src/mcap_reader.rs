@@ -825,4 +825,53 @@ mod tests {
         assert!(is_video_channel("/compressed", "CompressedImage"));
         assert!(!is_video_channel("/cam_arm_l/meta", "std_msgs/String"));
     }
+
+    #[test]
+    fn inspect_uses_chunk_time_fallback_when_message_index_offset_is_zero() {
+        let mut bytes = synthetic_video_mcap();
+        let footer_offset = bytes.len() - TAIL_LEN;
+        let summary_start = u64::from_le_bytes(
+            bytes[footer_offset + 9..footer_offset + 17].try_into().unwrap(),
+        ) as usize;
+
+        let mut pos = summary_start;
+        let mut patched = false;
+        while pos < footer_offset {
+            assert!(pos + 9 <= footer_offset, "truncated synthetic Summary record");
+            let opcode = bytes[pos];
+            let record_len = u64::from_le_bytes(bytes[pos + 1..pos + 9].try_into().unwrap()) as usize;
+            let body_start = pos + 9;
+            let body_end = body_start + record_len;
+            assert!(body_end <= footer_offset, "synthetic Summary record exceeds Footer");
+            if opcode == 0x08 {
+                assert!(record_len >= 46, "ChunkIndex body is too short");
+                let map_len = u32::from_le_bytes(
+                    bytes[body_start + 32..body_start + 36].try_into().unwrap(),
+                ) as usize;
+                assert!(map_len >= 10, "ChunkIndex has no channel offset");
+                // ChunkIndex channel map: u16 channel ID followed by u64 MessageIndex offset.
+                bytes[body_start + 38..body_start + 46].copy_from_slice(&0u64.to_le_bytes());
+                patched = true;
+                break;
+            }
+            pos = body_end;
+        }
+        assert!(patched, "synthetic fixture must contain a ChunkIndex");
+
+        let path = std::env::temp_dir().join(format!(
+            "mcap-rs-zero-index-fallback-{}.mcap",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let result = inspect(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(result.video_topics.len(), 1);
+        let topic = &result.video_topics[0];
+        assert_eq!(topic.first_frame_ns, 100);
+        assert_eq!(topic.end_frame_ns, 200);
+        assert_eq!(topic.duration_ns, 100);
+        assert_eq!(topic.frame_count, 2);
+    }
+
 }
