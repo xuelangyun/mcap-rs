@@ -2,21 +2,58 @@ use serde_json::{json, Value};
 use chrono::{Local, TimeZone, Timelike};
 use std::{fs, path::Path};
 
-fn read_json(path: &Path, errors: &mut Vec<String>) -> Option<Value> {
+fn read_json_with_raw(path: &Path, errors: &mut Vec<String>) -> (Option<Value>, Option<String>) {
     match fs::read_to_string(path) {
-        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(value) => Some(value),
-            Err(error) => {
-                errors.push(format!("解析 {} 失败: {error}", path.file_name().unwrap_or_default().to_string_lossy()));
-                None
+        Ok(raw) => {
+            let raw = raw.trim().to_string();
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(value) => (Some(value), Some(raw)),
+                Err(error) => {
+                    errors.push(format!(
+                        "解析 {} 失败: {error}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    (None, Some(raw))
+                }
             }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
         Err(error) => {
-            errors.push(format!("读取 {} 失败: {error}", path.file_name().unwrap_or_default().to_string_lossy()));
-            None
+            errors.push(format!(
+                "读取 {} 失败: {error}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            (None, None)
         }
     }
+}
+
+fn string_value(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn object_string(object: Option<&Value>, key: &str) -> String {
+    string_value(object.and_then(|value| value.get(key)))
+}
+
+fn account_value(record: Option<&Value>, meta: Option<&Value>, account: &str, field: &str) -> String {
+    let first = object_string(record.and_then(|value| value.get(account)), field);
+    if first.is_empty() {
+        object_string(meta.and_then(|value| value.get(account)), field)
+    } else {
+        first
+    }
+}
+
+fn compact_json(value: Option<&Value>) -> String {
+    value
+        .filter(|value| !value.is_null())
+        .map(Value::to_string)
+        .unwrap_or_default()
 }
 
 fn marker(path: &Path, warnings: &mut Vec<String>) -> bool {
@@ -45,24 +82,48 @@ pub fn inspect(directory: &Path) -> Value {
     let mut warnings = Vec::new();
     let pass = marker(&directory.join(".qc_pass"), &mut warnings);
     let fail = marker(&directory.join(".qc_fail"), &mut warnings);
-    let record = read_json(&directory.join("qc_record.json"), &mut errors);
-    let meta = read_json(&directory.join("meta.json"), &mut errors);
-    let receipt = read_json(&directory.join(".qc_upload.json"), &mut errors);
+
+    // Keep the raw file text even when JSON decoding fails. Go's QC snapshot
+    // distinguishes "file exists but malformed" from "file does not exist".
+    let (record, record_raw) = read_json_with_raw(&directory.join("qc_record.json"), &mut errors);
+    let (meta, meta_raw) = read_json_with_raw(&directory.join("meta.json"), &mut errors);
+    let (receipt, receipt_raw) = read_json_with_raw(&directory.join(".qc_upload.json"), &mut errors);
+
     let is_in_fail_dir = directory.ancestors().any(|path| {
-        path.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("fail_data"))
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("fail_data"))
     });
-    let record_status = record.as_ref()
-        .and_then(|v| v.get("status"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let (status, source) = if is_in_fail_dir && fail {
+
+    let record_status = object_string(record.as_ref(), "status").to_ascii_lowercase();
+
+    let inspector_id = object_string(record.as_ref().and_then(|v| v.get("inspector")), "id");
+    let inspector_username = object_string(record.as_ref().and_then(|v| v.get("inspector")), "username");
+    let inspector_supplier = object_string(record.as_ref().and_then(|v| v.get("inspector")), "supplier");
+
+    let collector_id = account_value(record.as_ref(), meta.as_ref(), "collector", "id");
+    let collector_username = account_value(record.as_ref(), meta.as_ref(), "collector", "username");
+    let collector_supplier = account_value(record.as_ref(), meta.as_ref(), "collector", "supplier");
+
+    let mut task_id = object_string(record.as_ref(), "task_id");
+    let meta_task_id = object_string(meta.as_ref(), "task-id");
+    if !meta_task_id.is_empty() {
+        task_id = meta_task_id.clone();
+    }
+
+    let mut source_recording_id = object_string(record.as_ref(), "source_recording_id");
+    let meta_source_recording_id = object_string(meta.as_ref(), "source_recording_id");
+    if !meta_source_recording_id.is_empty() {
+        source_recording_id = meta_source_recording_id.clone();
+    }
+
+    // The directory bucket takes precedence over record status. A fail marker
+    // remains the stronger source when both fail_data and .qc_fail are present.
+    let (status, status_source) = if is_in_fail_dir && fail {
         ("fail", "fail_dir+.qc_fail")
-    } else if is_in_fail_dir {
-        ("fail", "fail_dir")
     } else if fail {
         ("fail", ".qc_fail")
+    } else if is_in_fail_dir {
+        ("fail", "fail_dir")
     } else if pass {
         ("pass", ".qc_pass")
     } else if matches!(record_status.as_str(), "pass" | "fail" | "pending") {
@@ -70,52 +131,99 @@ pub fn inspect(directory: &Path) -> Value {
     } else {
         ("pending", "default_pending")
     };
+
     if pass && fail {
         warnings.push("同时存在 .qc_pass 与 .qc_fail，按不合格优先处理".into());
     }
-    let qc_start_ns = record.as_ref().and_then(|v| v.get("start_time_ns"))
-        .map(|v| match v { Value::String(s) => s.clone(), other => other.to_string() })
-        .unwrap_or_default();
-    let upload_status = receipt.as_ref()
-        .and_then(|v| v.get("status"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let upload_id = receipt.as_ref()
-        .and_then(|v| v.get("uploadId"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let upload_prefix = receipt.as_ref()
-        .and_then(|v| v.get("prefix"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+
+    let upload_status = object_string(receipt.as_ref(), "status");
+    let upload_id = object_string(receipt.as_ref(), "uploadId");
+    let upload_prefix = object_string(receipt.as_ref(), "prefix");
+    let identity = receipt.as_ref().and_then(|value| value.get("identity"));
+    let upload_final_size = identity
+        .and_then(|value| value.get("size"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+
     json!({
         "qcStatus": status,
-        "qcStatusSource": source,
+        "qcStatusSource": status_source,
         "isInFailDir": is_in_fail_dir,
         "hasPassMarker": pass,
         "hasFailMarker": fail,
-        "hasQcRecord": record.is_some(),
-        "hasMetaJson": meta.is_some(),
+        "markerWarning": warnings.join("; "),
+        "hasQcRecord": record_raw.is_some(),
+        "hasMetaJson": meta_raw.is_some(),
         "hasMetaBeforeQc": directory.join("meta.before-qc.json").is_file(),
         "hasMetadataYaml": directory.join("metadata.yaml").is_file(),
-        "hasUploadReceipt": receipt.is_some(),
+        "hasUploadReceipt": receipt_raw.is_some(),
         "uploaded": upload_status == "complete" && !upload_id.is_empty() && !upload_prefix.is_empty(),
+
+        "inspectorId": inspector_id,
+        "inspectorUsername": inspector_username,
+        "inspectorSupplier": inspector_supplier,
+        "collectorId": collector_id,
+        "collectorUsername": collector_username,
+        "collectorSupplier": collector_supplier,
+
+        "inspectionStartedAt": object_string(record.as_ref(), "inspection_started_at"),
+        "inspectionUpdatedAt": object_string(record.as_ref(), "inspection_updated_at"),
+        "inspectionEndedAt": object_string(record.as_ref(), "inspection_ended_at"),
+        "qcStartTimeUnix": string_value(record.as_ref().and_then(|v| v.get("start_time_unix"))),
+        "qcEndTimeUnix": string_value(record.as_ref().and_then(|v| v.get("end_time_unix"))),
+        "qcStartTimeNs": string_value(record.as_ref().and_then(|v| v.get("start_time_ns"))),
+        "qcEndTimeNs": string_value(record.as_ref().and_then(|v| v.get("end_time_ns"))),
+        "qcDurationSeconds": record.as_ref()
+            .and_then(|v| v.get("collection_duration_seconds"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        "qcTimingSource": object_string(record.as_ref(), "timing_source"),
+        "qcIncompleteFieldsJson": compact_json(record.as_ref().and_then(|v| v.get("incomplete_fields"))),
+        "qcSelectedItemsJson": compact_json(record.as_ref().and_then(|v| v.get("selected_items"))),
+        "qcRecordRaw": record_raw.unwrap_or_default(),
+
+        "taskId": task_id.clone(),
+        "metaTaskId": task_id,
+        "taskName": object_string(meta.as_ref(), "task_name"),
+        "taskInstruction": object_string(meta.as_ref(), "task_instruction"),
+        "taskVariation": object_string(meta.as_ref(), "task_variation"),
+        "environmentId": object_string(meta.as_ref(), "environment-id"),
+        "sceneName": object_string(meta.as_ref(), "scene_name"),
+        "metaOperatorId": object_string(meta.as_ref(), "operator-id"),
+        "sourceRecordingId": source_recording_id,
+
+        "deviceSn": object_string(meta.as_ref(), "device_sn"),
+        "robotId": object_string(meta.as_ref(), "robot-id"),
+        "robotModel": object_string(meta.as_ref(), "robot_model"),
+        "deviceKitId": object_string(meta.as_ref(), "device_kit_id"),
+        "softwareBaseline": object_string(meta.as_ref(), "software_baseline"),
+        "sopVersion": object_string(meta.as_ref(), "sop_version"),
+        "taskListVersion": object_string(meta.as_ref(), "task_list_version"),
+        "city": object_string(meta.as_ref(), "city"),
+        "stateProvince": object_string(meta.as_ref(), "state_province"),
+        "country": object_string(meta.as_ref(), "country"),
+        "collectionItemsJson": compact_json(meta.as_ref().and_then(|v| v.get("collection_items"))),
+        "versionsJson": compact_json(meta.as_ref().and_then(|v| v.get("versions"))),
+        "metaJsonRaw": meta_raw.unwrap_or_default(),
+
+        "uploadStatus": upload_status,
+        "uploadId": upload_id,
+        "uploadPrefix": upload_prefix,
+        "uploadCompletedAt": object_string(receipt.as_ref(), "completedAt"),
+        "uploadFinalFile": object_string(identity, "finalFile"),
+        "uploadFinalSize": upload_final_size,
+        "uploadRecordSha256": object_string(identity, "recordSha256"),
+        "uploadReceiptRaw": receipt_raw.unwrap_or_default(),
+
+        // Keep the original nested objects for callers that already use them.
         "collector": record.as_ref().and_then(|v| v.get("collector"))
-            .or_else(|| meta.as_ref().and_then(|v| v.get("collector"))).cloned().unwrap_or(Value::Null),
-        "inspector": record.as_ref().and_then(|v| v.get("inspector")).cloned().unwrap_or(Value::Null),
-        "taskId": meta.as_ref().and_then(|v| v.get("task-id"))
-            .or_else(|| record.as_ref().and_then(|v| v.get("task_id"))).cloned().unwrap_or(Value::Null),
-        "taskName": meta.as_ref().and_then(|v| v.get("task_name")).cloned().unwrap_or(Value::Null),
-        "operatorId": meta.as_ref().and_then(|v| v.get("operator-id")).cloned().unwrap_or(Value::Null),
-        "sourceRecordingId": meta.as_ref().and_then(|v| v.get("source_recording_id"))
-            .or_else(|| record.as_ref().and_then(|v| v.get("source_recording_id"))).cloned().unwrap_or(Value::Null),
-        "inspectionStartedAt": record.as_ref().and_then(|v| v.get("inspection_started_at")).cloned().unwrap_or(Value::Null),
-        "inspectionEndedAt": record.as_ref().and_then(|v| v.get("inspection_ended_at")).cloned().unwrap_or(Value::Null),
-        "qcStartTimeNs": qc_start_ns,
-        "qcRecord": record.unwrap_or(Value::Null),
+            .or_else(|| meta.as_ref().and_then(|v| v.get("collector")))
+            .cloned().unwrap_or(Value::Null),
+        "inspector": record.as_ref().and_then(|v| v.get("inspector"))
+            .cloned().unwrap_or(Value::Null),
         "meta": meta.unwrap_or(Value::Null),
+        "qcRecord": record.unwrap_or(Value::Null),
         "uploadReceipt": receipt.unwrap_or(Value::Null),
-        "markerWarning": warnings.join("; "),
         "metadataParseError": errors.join("; ")
     })
 }
@@ -158,6 +266,131 @@ mod tests {
         assert_eq!(value["qcStatus"], "fail");
         assert_eq!(value["qcStatusSource"], "fail_dir");
         assert_eq!(value["isInFailDir"], true);
+    }
+
+    #[test]
+    fn parses_complete_go_qc_metadata_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("qc_record.json"),
+            r#"{
+                "status":"pass",
+                "inspection_started_at":"2026-12-15T09:00:00Z",
+                "inspection_updated_at":"2026-12-15T09:01:00Z",
+                "inspection_ended_at":"2026-12-15T09:02:00Z",
+                "start_time_unix":1760000000,
+                "end_time_unix":"1760000060",
+                "start_time_ns":1760000000000000000,
+                "end_time_ns":"1760000060000000000",
+                "collection_duration_seconds":60.5,
+                "timing_source":"statistics",
+                "incomplete_fields":["field_a","field_b"],
+                "selected_items":[{"id":"item-1"}],
+                "task_id":"PRT-001",
+                "source_recording_id":"record-from-qc",
+                "inspector":{"id":"ins-1","username":"inspector-a","supplier":"supplier-qc"},
+                "collector":{"id":"col-1","username":"collector-a","supplier":"supplier-col"}
+            }"#,
+        ).unwrap();
+        fs::write(
+            dir.path().join("meta.json"),
+            r#"{
+                "device_sn":"SN-001","robot-id":"robot-1","robot_model":"model-x",
+                "device_kit_id":"kit-1","software_baseline":"baseline-1","sop_version":"sop-2",
+                "task_list_version":"tasks-3","city":"Shanghai","state_province":"Shanghai",
+                "country":"China","task-id":"PRT-002","task_name":"pick-and-place",
+                "task_instruction":"move item","task_variation":"variant-a","environment-id":"env-1",
+                "scene_name":"living-room","operator-id":"op-meta","source_recording_id":"record-from-meta",
+                "collector":{"id":"col-meta","username":"collector-meta","supplier":"supplier-meta"},
+                "collection_items":[{"name":"cup"}],"versions":{"app":"1.2"}
+            }"#,
+        ).unwrap();
+        fs::write(
+            dir.path().join(".qc_upload.json"),
+            r#"{
+                "status":"complete","uploadId":"upload-1","prefix":"oss/prefix",
+                "completedAt":"2026-12-15T09:03:00Z",
+                "identity":{"finalFile":"main.FIN.mcap","size":12345,"recordSha256":"abc123"}
+            }"#,
+        ).unwrap();
+        fs::write(dir.path().join("meta.before-qc.json"), "{}").unwrap();
+        fs::write(dir.path().join("metadata.yaml"), "key: value").unwrap();
+
+        let value = inspect(dir.path());
+        assert_eq!(value["qcStatus"], "pass");
+        assert_eq!(value["qcStatusSource"], "qc_record");
+        assert_eq!(value["inspectorId"], "ins-1");
+        assert_eq!(value["inspectorUsername"], "inspector-a");
+        assert_eq!(value["inspectorSupplier"], "supplier-qc");
+        assert_eq!(value["collectorId"], "col-1");
+        assert_eq!(value["collectorUsername"], "collector-a");
+        assert_eq!(value["collectorSupplier"], "supplier-col");
+        assert_eq!(value["inspectionStartedAt"], "2026-12-15T09:00:00Z");
+        assert_eq!(value["inspectionUpdatedAt"], "2026-12-15T09:01:00Z");
+        assert_eq!(value["inspectionEndedAt"], "2026-12-15T09:02:00Z");
+        assert_eq!(value["qcStartTimeUnix"], "1760000000");
+        assert_eq!(value["qcEndTimeUnix"], "1760000060");
+        assert_eq!(value["qcStartTimeNs"], "1760000000000000000");
+        assert_eq!(value["qcEndTimeNs"], "1760000060000000000");
+        assert_eq!(value["qcDurationSeconds"], 60.5);
+        assert_eq!(value["qcTimingSource"], "statistics");
+        assert_eq!(value["qcIncompleteFieldsJson"], r#"["field_a","field_b"]"#);
+        assert_eq!(value["qcSelectedItemsJson"], r#"[{"id":"item-1"}]"#);
+        assert_eq!(value["taskId"], "PRT-002");
+        assert_eq!(value["taskName"], "pick-and-place");
+        assert_eq!(value["taskInstruction"], "move item");
+        assert_eq!(value["taskVariation"], "variant-a");
+        assert_eq!(value["environmentId"], "env-1");
+        assert_eq!(value["sceneName"], "living-room");
+        assert_eq!(value["metaOperatorId"], "op-meta");
+        assert_eq!(value["sourceRecordingId"], "record-from-meta");
+        assert_eq!(value["deviceSn"], "SN-001");
+        assert_eq!(value["robotId"], "robot-1");
+        assert_eq!(value["robotModel"], "model-x");
+        assert_eq!(value["deviceKitId"], "kit-1");
+        assert_eq!(value["softwareBaseline"], "baseline-1");
+        assert_eq!(value["sopVersion"], "sop-2");
+        assert_eq!(value["taskListVersion"], "tasks-3");
+        assert_eq!(value["city"], "Shanghai");
+        assert_eq!(value["stateProvince"], "Shanghai");
+        assert_eq!(value["country"], "China");
+        assert_eq!(value["collectionItemsJson"], r#"[{"name":"cup"}]"#);
+        assert_eq!(value["versionsJson"], r#"{"app":"1.2"}"#);
+        assert_eq!(value["hasMetaBeforeQc"], true);
+        assert_eq!(value["hasMetadataYaml"], true);
+        assert_eq!(value["uploaded"], true);
+        assert_eq!(value["uploadStatus"], "complete");
+        assert_eq!(value["uploadId"], "upload-1");
+        assert_eq!(value["uploadPrefix"], "oss/prefix");
+        assert_eq!(value["uploadCompletedAt"], "2026-12-15T09:03:00Z");
+        assert_eq!(value["uploadFinalFile"], "main.FIN.mcap");
+        assert_eq!(value["uploadFinalSize"], 12345);
+        assert_eq!(value["uploadRecordSha256"], "abc123");
+        assert!(value["qcRecordRaw"].as_str().unwrap().contains("inspection_started_at"));
+        assert!(value["metaJsonRaw"].as_str().unwrap().contains("device_sn"));
+        assert!(value["uploadReceiptRaw"].as_str().unwrap().contains("uploadId"));
+        assert_eq!(value["metadataParseError"], "");
+    }
+
+    #[test]
+    fn malformed_json_still_reports_file_presence_and_raw_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = r#"{"status":"pass""#;
+        fs::write(dir.path().join("qc_record.json"), raw).unwrap();
+        fs::write(dir.path().join("meta.json"), "{bad json").unwrap();
+        fs::write(dir.path().join(".qc_upload.json"), "{bad receipt").unwrap();
+
+        let value = inspect(dir.path());
+        assert_eq!(value["hasQcRecord"], true);
+        assert_eq!(value["hasMetaJson"], true);
+        assert_eq!(value["hasUploadReceipt"], true);
+        assert_eq!(value["qcRecordRaw"], raw);
+        assert_eq!(value["metaJsonRaw"], "{bad json");
+        assert_eq!(value["uploadReceiptRaw"], "{bad receipt");
+        let errors = value["metadataParseError"].as_str().unwrap();
+        assert!(errors.contains("qc_record.json"));
+        assert!(errors.contains("meta.json"));
+        assert!(errors.contains(".qc_upload.json"));
     }
 
     #[test]

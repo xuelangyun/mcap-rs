@@ -893,7 +893,7 @@ impl Store {
                     task_dir,task_code,task_name,qc_status,uploaded,inspector_username,device_sn,
                     operate_time,operate_unix_ns,operate_date,operate_time_source,
                     operator_code,operator_source,matched_schedule_rule,schedule_uncovered,
-                    schedule_warning,primary_frame_count,first_seen_at,last_seen_at
+                    schedule_warning,primary_frame_count,first_seen_at,last_seen_at,source_bucket
              FROM episodes WHERE episode_id=?1",
             [episode_id],
             |row| {
@@ -934,11 +934,33 @@ impl Store {
                     "scheduleWarning": row.get::<_, String>(25)?,
                     "primaryFrameCount": row.get::<_, i64>(26)?,
                     "firstSeenAt": to_iso(first_seen),
-                    "lastSeenAt": to_iso(last_seen)
+                    "lastSeenAt": to_iso(last_seen),
+                    "sourceBucket": row.get::<_, String>(29)?
                 }))
             },
         ).optional()?;
         let Some(ref mut value) = detail else { return Ok(None); };
+
+        // The Go detail endpoint exposes the QC snapshot as flat fields. Keep
+        // the Rust metadata JSON for forward compatibility, while also
+        // promoting all parsed QC/meta/upload fields to the same top-level
+        // response contract.
+        let qc_metadata = value.get("metadata").cloned().unwrap_or(serde_json::Value::Null);
+        if let (Some(target), Some(source)) = (value.as_object_mut(), qc_metadata.as_object()) {
+            for (key, field) in source {
+                target.entry(key.clone()).or_insert_with(|| field.clone());
+            }
+            if let Some(task_dir) = source.get("taskDir").and_then(serde_json::Value::as_object) {
+                if let Some(site_code) = task_dir.get("siteCode") {
+                    target.entry("siteCode".into()).or_insert_with(|| site_code.clone());
+                }
+                if let Some(operator_suffix) = task_dir.get("operatorSuffix") {
+                    target.entry("dirOperatorSuffix".into()).or_insert_with(|| operator_suffix.clone());
+                }
+            }
+        }
+        value["qcMetadata"] = qc_metadata;
+
         let mut statement = connection.prepare(
             "SELECT topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count
              FROM episode_video_topics WHERE episode_id=?1
@@ -1139,6 +1161,58 @@ mod tests {
         assert_eq!(store.count_episodes().unwrap(), 0);
         assert_eq!(store.overview().unwrap(), Overview::default());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn episode_detail_promotes_structured_qc_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("detail.sqlite")).unwrap();
+        let connection = store.connection.lock().unwrap();
+        connection.execute(
+            "INSERT INTO episodes(
+                episode_id,path,scan_status,fin_file,file_size,global_duration_ns,
+                primary_topic,primary_duration_ns,metadata_json,task_dir,task_code,
+                task_name,qc_status,uploaded,inspector_username,device_sn,
+                operate_time,operate_unix_ns,operate_date,operate_time_source,
+                operator_code,operator_source,matched_schedule_rule,schedule_uncovered,
+                schedule_warning,primary_frame_count,first_seen_at,last_seen_at
+             ) VALUES(
+                'episode-qc-detail','data/episode-qc-detail','ok','episode.FIN.mcap',10,100,
+                '/cam_head_f/video',100,'{
+                  "qcStatus":"pass","qcStatusSource":".qc_pass",
+                  "inspectorId":"ins-01","inspectorUsername":"inspector-a",
+                  "inspectorSupplier":"supplier-qc","collectorId":"col-01",
+                  "collectorUsername":"collector-a","collectorSupplier":"supplier-col",
+                  "qcStartTimeUnix":"1760000000","qcEndTimeUnix":"1760000060",
+                  "qcStartTimeNs":"1760000000000000000","qcEndTimeNs":"1760000060000000000",
+                  "qcDurationSeconds":60.0,"qcTimingSource":"statistics",
+                  "qcRecordRaw":"{ \"status\": \"pass\" }",
+                  "metaTaskId":"PRT-001","taskInstruction":"move object",
+                  "environmentId":"env-1","deviceSn":"SN-01",
+                  "uploadStatus":"complete","uploadId":"upload-1",
+                  "uploadPrefix":"oss/prefix","uploadFinalFile":"episode.FIN.mcap",
+                  "uploadFinalSize":10,"uploadRecordSha256":"sha256-value",
+                  "uploaded":true
+                }',
+                'PRT-001_op01','PRT-001','task-a','pass',1,'inspector-a','SN-01',
+                '2026-12-15 09:00:00.000',1760000000000000000,'2026-12-15',
+                'folder_name','op01','dir_suffix','','0','',90,1760000000,1760000001
+             )",
+            [],
+        ).unwrap();
+        drop(connection);
+
+        let detail = store.query_episode_detail("episode-qc-detail").unwrap().unwrap();
+        assert_eq!(detail["qcStatus"], "pass");
+        assert_eq!(detail["inspectorId"], "ins-01");
+        assert_eq!(detail["collectorUsername"], "collector-a");
+        assert_eq!(detail["qcStartTimeUnix"], "1760000000");
+        assert_eq!(detail["qcEndTimeNs"], "1760000060000000000");
+        assert_eq!(detail["taskInstruction"], "move object");
+        assert_eq!(detail["environmentId"], "env-1");
+        assert_eq!(detail["uploadId"], "upload-1");
+        assert_eq!(detail["uploadFinalSize"], 10);
+        assert_eq!(detail["qcMetadata"]["qcRecordRaw"], r#"{ "status": "pass" }"#);
     }
 
     #[test]
