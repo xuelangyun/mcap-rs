@@ -195,7 +195,8 @@ fn parse_clock_minute(raw: &str, allow_24: bool) -> Result<(u16, String), String
 }
 
 fn load_disk_schedule(scan_path: &Path) -> LoadedSchedule {
-    let clean_scan = fs::canonicalize(scan_path).unwrap_or_else(|_| scan_path.to_path_buf());
+    let clean_scan = crate::discover::absolute_clean(scan_path)
+        .unwrap_or_else(|_| scan_path.to_path_buf());
     let ancestors: Vec<PathBuf> = clean_scan.ancestors().map(Path::to_path_buf).collect();
     let mut candidates = Vec::new();
 
@@ -615,6 +616,27 @@ mod tests {
         let no_disk = LoadedSchedule::default();
         assert_eq!(schedule_label(&no_disk, &db_rules), "库内排班(1条)");
         assert_eq!(schedule_label(&no_disk, &[]), "目录后缀/未分配");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn schedule_lookup_keeps_symlink_ancestors_like_go() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real-store");
+        let real_schedule = real.join(SCHEDULE_FILE_NAME);
+        let real_data = real.join("data_original");
+        let alias_data = root.path().join("data_original");
+        fs::create_dir_all(&real_data).unwrap();
+        symlink(&real_data, &alias_data).unwrap();
+
+        fs::write(root.path().join(SCHEDULE_FILE_NAME), "op-parent 08:00-12:00\n").unwrap();
+        fs::write(&real_schedule, "op-real 08:00-12:00\n").unwrap();
+
+        let schedule = load_disk_schedule(&alias_data);
+        assert!(schedule.found);
+        assert_eq!(schedule.rules[0].operator_code, "op-parent");
+        assert_eq!(Path::new(&schedule.path), root.path().join(SCHEDULE_FILE_NAME));
     }
 
     #[test]

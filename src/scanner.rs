@@ -526,7 +526,8 @@ pub fn scan_many_with_cache(paths: &[PathBuf], workers: usize, cache_lookup: Opt
     let mut level = "multi".to_string();
 
     for path in paths {
-        let root = path.canonicalize().map_err(|error| anyhow::anyhow!("访问路径失败 {}: {error}", path.display()))?;
+        let root = crate::discover::absolute_clean(path)
+            .map_err(|error| anyhow::anyhow!("访问路径失败 {}: {error}", path.display()))?;
         if !root.is_dir() {
             anyhow::bail!("指定路径不是目录: {}", root.display());
         }
@@ -682,6 +683,21 @@ mod tests {
         assert_eq!(value["sourceBucket"], "data_original");
         let empty = Group { source_bucket: String::new(), ..group };
         assert!(serde_json::to_value(empty).unwrap().get("sourceBucket").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_result_preserves_symlink_root_path_like_go() {
+        use std::os::unix::fs::symlink;
+        let root = test_dir("symlink-root");
+        let real = root.join("real");
+        let alias = root.join("alias");
+        fs::create_dir_all(&real).unwrap();
+        symlink(&real, &alias).unwrap();
+
+        let result = scan_many(&[alias.clone()], 1).unwrap();
+        assert_eq!(result.root_path, alias.to_string_lossy());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
