@@ -222,7 +222,10 @@ struct VideoChannel {
 
 pub struct FileStats {
     pub file_size: u64,
+    pub global_start_ns: u64,
+    pub global_end_ns: u64,
     pub global_duration_ns: u64,
+    pub total_messages: u64,
     pub video_topics: Vec<TopicDuration>,
 }
 
@@ -284,11 +287,16 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
     let summary = mcap::read::Summary::read(&mmap)?
         .ok_or_else(|| anyhow!("MCAP 文件缺少 Summary，无法进行索引扫描"))?;
 
-    let global_duration_ns = summary
+    let (global_start_ns, global_end_ns, global_duration_ns, total_messages) = summary
         .stats
         .as_ref()
-        .map(|stats| stats.message_end_time.saturating_sub(stats.message_start_time))
-        .unwrap_or(0);
+        .map(|stats| (
+            stats.message_start_time,
+            stats.message_end_time,
+            stats.message_end_time.saturating_sub(stats.message_start_time),
+            stats.message_count,
+        ))
+        .unwrap_or_default();
 
     let mut video_channels = BTreeMap::<u16, VideoChannel>::new();
     for (channel_id, channel) in &summary.channels {
@@ -311,7 +319,10 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
     if video_channels.is_empty() {
         return Ok(FileStats {
             file_size: file_len,
+            global_start_ns,
+            global_end_ns,
             global_duration_ns,
+            total_messages,
             video_topics: Vec::new(),
         });
     }
@@ -434,7 +445,10 @@ pub fn inspect(path: &Path) -> anyhow::Result<FileStats> {
 
     Ok(FileStats {
         file_size: file_len,
+        global_start_ns,
+        global_end_ns,
         global_duration_ns,
+        total_messages,
         video_topics,
     })
 }

@@ -2,8 +2,8 @@ use crate::{mcap_reader::{self,TopicDuration}, qcmeta};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::{collections::BTreeSet,fs,path::{Path,PathBuf},time::Instant};
-pub type McapCacheLookup = dyn Fn(&str, &str, u64, u64) -> Option<(u64, Vec<TopicDuration>)> + Sync;
-#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub fin_mtime_ns:u64,pub cache_hit:bool,pub global_duration_ns:u64,pub video_topics:Vec<TopicDuration>,pub source_bucket:String,pub qc_metadata:serde_json::Value,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
+pub type McapCacheLookup = dyn Fn(&str, &str, u64, u64) -> Option<(u64, u64, u64, u64, Vec<TopicDuration>)> + Sync;
+#[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Item{pub name:String,pub path:String,pub status:String,pub error_message:String,pub fin_files:Vec<String>,pub file_size:u64,pub fin_mtime_ns:u64,pub cache_hit:bool,pub global_start_ns:u64,pub global_end_ns:u64,pub global_duration_ns:u64,pub total_messages:u64,pub video_topics:Vec<TopicDuration>,pub source_bucket:String,pub qc_metadata:serde_json::Value,#[serde(skip)] fin_path:Option<PathBuf>,#[serde(skip)] file_count:usize,#[serde(skip)] other_mcap:Vec<String>,#[serde(skip)] scan_error:Option<String>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct Group{pub name:String,pub path:String,pub root_path:String,pub level:String,pub is_empty:bool,pub items:Vec<Item>}
 #[derive(Serialize)] #[serde(rename_all="camelCase")] pub struct ResultData{pub root_path:String,pub level:String,pub elapsed_ms:u128,pub workers:usize,pub available_topics:Vec<String>,pub default_topic:String,pub groups:Vec<Group>,pub schedule_info:String,pub schedule_uncovered_count:usize,pub schedule_warnings:Vec<serde_json::Value>}
 fn fin(n:&str)->bool{n=="FIN.mcap"||n.ends_with(".FIN.mcap")}
@@ -70,7 +70,10 @@ fn item(p: &Path, result: anyhow::Result<DirectoryInfo>) -> Item {
                 file_size: 0,
                 fin_mtime_ns: 0,
                 cache_hit: false,
+                global_start_ns: 0,
+                global_end_ns: 0,
                 global_duration_ns: 0,
+                total_messages: 0,
                 video_topics: Vec::new(),
                 source_bucket: infer_source_bucket(p),
                 qc_metadata: serde_json::Value::Null,
@@ -89,7 +92,10 @@ fn item(p: &Path, result: anyhow::Result<DirectoryInfo>) -> Item {
             file_size: 0,
             fin_mtime_ns: 0,
             cache_hit: false,
+            global_start_ns: 0,
+            global_end_ns: 0,
             global_duration_ns: 0,
+            total_messages: 0,
             video_topics: Vec::new(),
             source_bucket: infer_source_bucket(p),
             qc_metadata: serde_json::Value::Null,
@@ -201,10 +207,13 @@ fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
             .unwrap_or_default();
     }
     let fin_file = base(&path);
-    if let Some((duration_ns, topics)) = cache_lookup.and_then(|lookup| {
+    if let Some((global_start_ns, global_end_ns, duration_ns, total_messages, topics)) = cache_lookup.and_then(|lookup| {
         lookup(&item.name, &fin_file, item.file_size, item.fin_mtime_ns)
     }) {
+        item.global_start_ns = global_start_ns;
+        item.global_end_ns = global_end_ns;
         item.global_duration_ns = duration_ns;
+        item.total_messages = total_messages;
         item.video_topics = topics;
         item.cache_hit = true;
         item.status = if item.video_topics.is_empty() { "no_video_topic" } else { "ok" }.into();
@@ -220,7 +229,10 @@ fn scan_item(mut item: Item, cache_lookup: Option<&McapCacheLookup>) -> Item {
         }
         Ok(stats) => {
             item.file_size = stats.file_size;
+            item.global_start_ns = stats.global_start_ns;
+            item.global_end_ns = stats.global_end_ns;
             item.global_duration_ns = stats.global_duration_ns;
+            item.total_messages = stats.total_messages;
             item.video_topics = stats.video_topics;
             if item.video_topics.is_empty() {
                 item.status = "no_video_topic".into();
@@ -434,7 +446,7 @@ mod tests {
             assert_eq!(fin_file, "episode.FIN.mcap");
             assert!(size > 0);
             assert!(mtime > 0);
-            Some((9_000_000_000, vec![TopicDuration {
+            Some((1_000_000_000, 10_000_000_000, 9_000_000_000, 90, vec![TopicDuration {
                 channel_id: 1,
                 topic: "/cam_head_f/stereo/video".into(),
                 schema_name: "foxglove.CompressedVideo".into(),

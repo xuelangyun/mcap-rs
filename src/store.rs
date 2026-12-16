@@ -328,15 +328,23 @@ impl Store {
                source_bucket TEXT NOT NULL DEFAULT '',
                group_name TEXT NOT NULL DEFAULT '',
                scan_status TEXT NOT NULL,
+               scan_error TEXT NOT NULL DEFAULT '',
                fin_file TEXT NOT NULL DEFAULT '',
+               fin_files_json TEXT NOT NULL DEFAULT '[]',
                file_size INTEGER NOT NULL DEFAULT 0,
                fin_mtime_ns INTEGER NOT NULL DEFAULT 0,
+               global_start_ns INTEGER NOT NULL DEFAULT 0,
+               global_end_ns INTEGER NOT NULL DEFAULT 0,
                global_duration_ns INTEGER NOT NULL DEFAULT 0,
+               total_messages INTEGER NOT NULL DEFAULT 0,
+               video_topic_count INTEGER NOT NULL DEFAULT 0,
                primary_topic TEXT NOT NULL DEFAULT '',
                primary_duration_ns INTEGER NOT NULL DEFAULT 0,
                metadata_json TEXT NOT NULL DEFAULT '{}',
                task_dir TEXT NOT NULL DEFAULT '',
                task_code TEXT NOT NULL DEFAULT '',
+               site_code TEXT NOT NULL DEFAULT '',
+               dir_operator_suffix TEXT NOT NULL DEFAULT '',
                task_name TEXT NOT NULL DEFAULT '',
                qc_status TEXT NOT NULL DEFAULT 'pending',
                uploaded INTEGER NOT NULL DEFAULT 0,
@@ -380,6 +388,7 @@ impl Store {
                end_frame_ns INTEGER NOT NULL DEFAULT 0,
                duration_ns INTEGER NOT NULL DEFAULT 0,
                frame_count INTEGER NOT NULL DEFAULT 0,
+               is_primary INTEGER NOT NULL DEFAULT 0,
                PRIMARY KEY (episode_id, topic)
              );
              CREATE INDEX IF NOT EXISTS idx_video_topics_topic ON episode_video_topics(topic);"
@@ -417,6 +426,14 @@ impl Store {
         for (name, definition) in [
             ("source_bucket", "TEXT NOT NULL DEFAULT ''"),
             ("fin_mtime_ns", "INTEGER NOT NULL DEFAULT 0"),
+            ("scan_error", "TEXT NOT NULL DEFAULT ''"),
+            ("fin_files_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("global_start_ns", "INTEGER NOT NULL DEFAULT 0"),
+            ("global_end_ns", "INTEGER NOT NULL DEFAULT 0"),
+            ("total_messages", "INTEGER NOT NULL DEFAULT 0"),
+            ("video_topic_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("site_code", "TEXT NOT NULL DEFAULT ''"),
+            ("dir_operator_suffix", "TEXT NOT NULL DEFAULT ''"),
             ("task_dir", "TEXT NOT NULL DEFAULT ''"),
             ("task_code", "TEXT NOT NULL DEFAULT ''"),
             ("task_name", "TEXT NOT NULL DEFAULT ''"),
@@ -448,6 +465,17 @@ impl Store {
                     "ALTER TABLE episodes ADD COLUMN {name} {definition}"
                 ))?;
             }
+        }
+        let has_primary_topic_column: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('episode_video_topics') WHERE name='is_primary'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_primary_topic_column == 0 {
+            connection.execute(
+                "ALTER TABLE episode_video_topics ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_episodes_operator ON episodes(operator_code);
@@ -521,17 +549,17 @@ impl Store {
         Ok(())
     }
 
-    pub fn lookup_mcap_cache(&self, episode_id: &str, fin_file: &str, file_size: u64, fin_mtime_ns: u64) -> Result<Option<(u64, Vec<TopicDuration>)>> {
+    pub fn lookup_mcap_cache(&self, episode_id: &str, fin_file: &str, file_size: u64, fin_mtime_ns: u64) -> Result<Option<(u64, u64, u64, u64, Vec<TopicDuration>)>> {
         let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
-        let cached: Option<(i64, i64, i64)> = connection.query_row(
-            "SELECT file_size,fin_mtime_ns,global_duration_ns FROM episodes
+        let cached: Option<(i64, i64, i64, i64, i64, i64)> = connection.query_row(
+            "SELECT file_size,fin_mtime_ns,global_start_ns,global_end_ns,global_duration_ns,total_messages FROM episodes
              WHERE episode_id=?1 AND fin_file=?2 AND scan_status='ok'",
-            params![episode_id, fin_file], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            params![episode_id, fin_file], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         ).optional()?;
-        let Some((stored_size, stored_mtime, duration)) = cached else { return Ok(None); };
+        let Some((stored_size, stored_mtime, global_start, global_end, duration, total_messages)) = cached else { return Ok(None); };
         if stored_size.max(0) as u64 != file_size || stored_mtime.max(0) as u64 != fin_mtime_ns { return Ok(None); }
         let mut statement = connection.prepare(
-            "SELECT topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count
+            "SELECT topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count,is_primary
              FROM episode_video_topics WHERE episode_id=?1 ORDER BY topic"
         )?;
         let rows = statement.query_map(params![episode_id], |row| {
@@ -545,7 +573,17 @@ impl Store {
             })
         })?;
         let topics = rows.collect::<std::result::Result<Vec<_>, _>>()?;
-        if topics.is_empty() { Ok(None) } else { Ok(Some((duration.max(0) as u64, topics))) }
+        if topics.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some((
+                global_start.max(0) as u64,
+                global_end.max(0) as u64,
+                duration.max(0) as u64,
+                total_messages.max(0) as u64,
+                topics,
+            )))
+        }
     }
 
     pub fn count_episodes(&self) -> Result<i64> {
@@ -583,23 +621,28 @@ impl Store {
         {
             let mut episode_stmt = tx.prepare(
                 "INSERT INTO episodes(
-                   episode_id,path,source_bucket,group_name,scan_status,fin_file,file_size,fin_mtime_ns,
-                   global_duration_ns,primary_topic,primary_duration_ns,metadata_json,
-                   task_dir,task_code,task_name,qc_status,uploaded,inspector_username,device_sn,
+                   episode_id,path,source_bucket,group_name,scan_status,scan_error,fin_file,fin_files_json,
+                   file_size,fin_mtime_ns,global_start_ns,global_end_ns,global_duration_ns,total_messages,video_topic_count,
+                   primary_topic,primary_duration_ns,metadata_json,
+                   task_dir,task_code,site_code,dir_operator_suffix,task_name,qc_status,uploaded,inspector_username,device_sn,
                    operate_time,operate_unix_ns,operate_date,operate_time_source,
                    operator_code,operator_source,matched_schedule_rule,schedule_uncovered,schedule_warning,
                    primary_frame_count,first_seen_at,last_seen_at
                  ) VALUES(
-                   ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
-                   ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31
+                   ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
+                   ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39
                  )
                  ON CONFLICT(episode_id) DO UPDATE SET
                    path=excluded.path,source_bucket=excluded.source_bucket,group_name=excluded.group_name,
-                   scan_status=excluded.scan_status,fin_file=excluded.fin_file,
-                   file_size=excluded.file_size,fin_mtime_ns=excluded.fin_mtime_ns,global_duration_ns=excluded.global_duration_ns,
+                   scan_status=excluded.scan_status,scan_error=excluded.scan_error,fin_file=excluded.fin_file,
+                   fin_files_json=excluded.fin_files_json,file_size=excluded.file_size,
+                   fin_mtime_ns=excluded.fin_mtime_ns,global_start_ns=excluded.global_start_ns,
+                   global_end_ns=excluded.global_end_ns,global_duration_ns=excluded.global_duration_ns,
+                   total_messages=excluded.total_messages,video_topic_count=excluded.video_topic_count,
                    primary_topic=excluded.primary_topic,primary_duration_ns=excluded.primary_duration_ns,
                    metadata_json=excluded.metadata_json,
-                   task_dir=excluded.task_dir,task_code=excluded.task_code,task_name=excluded.task_name,
+                   task_dir=excluded.task_dir,task_code=excluded.task_code,site_code=excluded.site_code,
+                   dir_operator_suffix=excluded.dir_operator_suffix,task_name=excluded.task_name,
                    qc_status=excluded.qc_status,uploaded=excluded.uploaded,
                    inspector_username=excluded.inspector_username,device_sn=excluded.device_sn,
                    operate_time=excluded.operate_time,operate_unix_ns=excluded.operate_unix_ns,
@@ -611,8 +654,8 @@ impl Store {
             )?;
             let mut topic_stmt = tx.prepare(
                 "INSERT INTO episode_video_topics(
-                   episode_id,topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
+                   episode_id,topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count,is_primary
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)"
             )?;
 
             for group in &result.groups {
@@ -663,7 +706,12 @@ impl Store {
                         .filter(|value| !value.is_empty())
                         .or_else(|| item.qc_metadata.get("taskId").and_then(|v| v.as_str()))
                         .unwrap_or("");
+                    let site_code = task_info.and_then(|v| v.get("siteCode")).and_then(|v| v.as_str()).unwrap_or("");
+                    let dir_operator_suffix = task_info.and_then(|v| v.get("operatorSuffix")).and_then(|v| v.as_str()).unwrap_or("");
                     let task_name = item.qc_metadata.get("taskName").and_then(|v| v.as_str()).unwrap_or("");
+                    let fin_files_json = serde_json::to_string(&item.fin_files)?;
+                    let scan_error = item.error_message.as_str();
+                    let video_topic_count = item.video_topics.len() as i64;
                     let qc_status = item.qc_metadata.get("qcStatus").and_then(|v| v.as_str()).unwrap_or("pending");
                     let uploaded = item.qc_metadata.get("uploaded").and_then(|v| v.as_bool()).unwrap_or(false);
                     let inspector_username = item.qc_metadata.get("inspector")
@@ -676,15 +724,19 @@ impl Store {
                     let schedule_uncovered = item.qc_metadata.get("scheduleUncovered").and_then(|v| v.as_bool()).unwrap_or(false);
                     let schedule_warning = item.qc_metadata.get("scheduleWarning").and_then(|v| v.as_str()).unwrap_or("");
                     episode_stmt.execute(params![
-                        item.name, relative_path, item.source_bucket, group.name, item.status,
-                        item.fin_files.first().map(String::as_str).unwrap_or(""),
+                        item.name, relative_path, item.source_bucket, group.name, item.status, scan_error,
+                        item.fin_files.first().map(String::as_str).unwrap_or(""), fin_files_json,
                         item.file_size.min(i64::MAX as u64) as i64,
                         item.fin_mtime_ns.min(i64::MAX as u64) as i64,
+                        item.global_start_ns.min(i64::MAX as u64) as i64,
+                        item.global_end_ns.min(i64::MAX as u64) as i64,
                         item.global_duration_ns.min(i64::MAX as u64) as i64,
+                        item.total_messages.min(i64::MAX as u64) as i64,
+                        video_topic_count,
                         primary_topic,
                         primary_duration.min(i64::MAX as u64) as i64,
                         serde_json::to_string(&item.qc_metadata)?,
-                        task_dir, task_code, task_name, qc_status, if uploaded { 1i64 } else { 0i64 },
+                        task_dir, task_code, site_code, dir_operator_suffix, task_name, qc_status, if uploaded { 1i64 } else { 0i64 },
                         inspector_username, device_sn, operate_time, operate_unix_ns, operate_date,
                         operate_time_source, operator_code, operator_source, matched_schedule_rule,
                         if schedule_uncovered { 1i64 } else { 0i64 }, schedule_warning,
@@ -700,7 +752,8 @@ impl Store {
                             topic.first_frame_ns.min(i64::MAX as u64) as i64,
                             topic.end_frame_ns.min(i64::MAX as u64) as i64,
                             topic.duration_ns.min(i64::MAX as u64) as i64,
-                            topic.frame_count.min(i64::MAX as u64) as i64
+                            topic.frame_count.min(i64::MAX as u64) as i64,
+                            if topic.topic == primary_topic && !primary_topic.is_empty() { 1i64 } else { 0i64 }
                         ])?;
                     }
                 }
@@ -893,7 +946,9 @@ impl Store {
                     task_dir,task_code,task_name,qc_status,uploaded,inspector_username,device_sn,
                     operate_time,operate_unix_ns,operate_date,operate_time_source,
                     operator_code,operator_source,matched_schedule_rule,schedule_uncovered,
-                    schedule_warning,primary_frame_count,first_seen_at,last_seen_at,source_bucket
+                    schedule_warning,primary_frame_count,first_seen_at,last_seen_at,source_bucket,
+                    scan_error,fin_files_json,fin_mtime_ns,global_start_ns,global_end_ns,total_messages,
+                    video_topic_count,site_code,dir_operator_suffix
              FROM episodes WHERE episode_id=?1",
             [episode_id],
             |row| {
@@ -935,7 +990,17 @@ impl Store {
                     "primaryFrameCount": row.get::<_, i64>(26)?,
                     "firstSeenAt": to_iso(first_seen),
                     "lastSeenAt": to_iso(last_seen),
-                    "sourceBucket": row.get::<_, String>(29)?
+                    "sourceBucket": row.get::<_, String>(29)?,
+                    "scanError": row.get::<_, String>(30)?,
+                    "finFilesJson": row.get::<_, String>(31)?,
+                    "primaryFinFile": row.get::<_, String>(4)?,
+                    "finMtimeNs": row.get::<_, i64>(32)?,
+                    "globalStartNs": row.get::<_, i64>(33)?,
+                    "globalEndNs": row.get::<_, i64>(34)?,
+                    "totalMessages": row.get::<_, i64>(35)?,
+                    "videoTopicCount": row.get::<_, i64>(36)?,
+                    "siteCode": row.get::<_, String>(37)?,
+                    "dirOperatorSuffix": row.get::<_, String>(38)?
                 }))
             },
         ).optional()?;
@@ -975,7 +1040,7 @@ impl Store {
                 "endFrameNs": row.get::<_, i64>(4)?,
                 "durationNs": row.get::<_, i64>(5)?,
                 "frameCount": row.get::<_, i64>(6)?,
-                "isPrimary": row.get::<_, String>(0)? == value["primaryTopic"].as_str().unwrap_or("")
+                "isPrimary": row.get::<_, i64>(7)? == 1
             }))
         })?;
         let video_topics = topics.collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1161,6 +1226,19 @@ mod tests {
         assert_eq!(store.count_episodes().unwrap(), 0);
         assert_eq!(store.overview().unwrap(), Overview::default());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn episode_video_topics_schema_persists_primary_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("primary-topic.sqlite")).unwrap();
+        let connection = store.connection.lock().unwrap();
+        let exists: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('episode_video_topics') WHERE name='is_primary'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(exists, 1);
     }
 
     #[test]
