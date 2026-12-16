@@ -139,7 +139,6 @@ fn dirs(p: &Path) -> anyhow::Result<DirectoryInfo> {
         let entry = entry?;
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            if entry.file_name().to_string_lossy().eq_ignore_ascii_case("yujian") { continue; }
             info.children.push(entry.path());
             continue;
         }
@@ -609,6 +608,22 @@ mod tests {
             "缺失 *.FIN.mcap（仅存在: capture.mcap）"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn custom_root_keeps_yujian_subdirectory_like_go() {
+        let root = test_dir("custom-yujian");
+        let task = root.join("yujian").join("task-001");
+        fs::create_dir_all(&task).unwrap();
+        fs::write(task.join("episode.FIN.mcap"), []).unwrap();
+
+        let (level, groups) = plan(&root).unwrap();
+        assert_eq!(level, "root");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "yujian");
+        assert_eq!(groups[0].items.len(), 1);
+        assert_eq!(groups[0].items[0].name, "task-001");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
