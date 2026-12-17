@@ -1414,6 +1414,33 @@ mod tests {
     }
 
     #[test]
+    fn maps_video_probe_errors_to_go_http_statuses() {
+        assert_eq!(
+            video_error_status(&anyhow::anyhow!("缺少 MCAP 文件或视频 Topic")),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            video_error_status(&anyhow::anyhow!("仅支持播放 .mcap 文件")),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            video_error_status(&anyhow::anyhow!("读取 MCAP 失败: invalid magic")),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            video_error_status(&anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing",
+            ))),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            video_error_status(&anyhow::anyhow!("无法解析 Topic")),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[test]
     fn parses_single_and_suffix_byte_ranges() {
         assert_eq!(parse_byte_range(None, 100).unwrap(), (0, 99, false));
         assert_eq!(parse_byte_range(Some("bytes=10-19"), 100).unwrap(), (10, 19, true));
