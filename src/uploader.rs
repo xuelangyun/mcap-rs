@@ -108,7 +108,7 @@ pub fn valid_upload_prefix(prefix: &str) -> bool {
     if prefix.chars().any(|ch| ch == '\\' || ch == ':' || ch.is_control()) {
         return false;
     }
-    let trimmed = prefix.trim_end_matches('/');
+    let trimmed = prefix.strip_suffix('/').unwrap_or_default();
     !trimmed.is_empty()
         && trimmed
             .split('/')
