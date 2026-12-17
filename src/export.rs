@@ -219,7 +219,7 @@ fn write_chart_sheet(workbook: &mut Workbook, rows: &[DailyOperatorRow], spans: 
         let mut chart = Chart::new(ChartType::ColumnStacked);
         let title = format!("{} 每日合格 / 不合格时长（小时，堆积）", span.operator);
         chart.title().set_name(&title);
-        chart.x_axis().set_name("操作日期").set_date_axis(true).set_num_format("yyyy-mm-dd");
+        chart.x_axis().set_num_format("yyyy-mm-dd");
         chart.y_axis().set_name("时长（小时）").set_num_format("0.0");
         chart.legend().set_position(ChartLegendPosition::Top);
         chart.add_series().set_name("合格时长")
