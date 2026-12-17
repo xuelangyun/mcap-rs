@@ -197,7 +197,6 @@ fn write_chart_sheet(workbook: &mut Workbook, rows: &[DailyOperatorRow], spans: 
     let last_row = rows.len() as u32;
     let mut overall = Chart::new(ChartType::ColumnStacked);
     overall.title().set_name("各采集人员每日合格 / 不合格时长（小时，堆积）");
-    overall.x_axis().set_name("人员 | 日期");
     overall.y_axis().set_name("时长（小时）");
     overall.legend().set_position(ChartLegendPosition::Top);
     overall.y_axis().set_num_format("0.0");
@@ -213,7 +212,6 @@ fn write_chart_sheet(workbook: &mut Workbook, rows: &[DailyOperatorRow], spans: 
         .set_data_label(ChartDataLabel::new().show_value().set_num_format("0.0"));
     overall.set_width(960);
     overall.set_height(380);
-    overall.set_style(12);
     ws.insert_chart(1, 1, &overall)?;
 
     let mut anchor = 22u32;
@@ -236,7 +234,6 @@ fn write_chart_sheet(workbook: &mut Workbook, rows: &[DailyOperatorRow], spans: 
             .set_data_label(ChartDataLabel::new().show_value().set_num_format("0.0"));
         chart.set_width(860);
         chart.set_height(320);
-        chart.set_style(12);
         ws.insert_chart(anchor, 1, &chart)?;
         anchor = anchor.saturating_add(18);
     }
@@ -356,8 +353,9 @@ mod tests {
     fn chart_configuration_matches_go_value_and_date_labels() {
         let source = include_str!("export.rs");
         assert!(source.contains("ChartDataLabel::new().show_value().set_num_format(\"0.0\")"));
-        assert!(source.contains(".set_date_axis(true)"));
         assert!(source.contains(".set_num_format(\"yyyy-mm-dd\")"));
+        assert!(!source.contains(".set_date_axis(true)"));
+        assert!(!source.contains(".set_style(12)"));
         assert!(source.contains("overall.y_axis().set_num_format(\"0.0\")"));
     }
 
