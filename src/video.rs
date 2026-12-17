@@ -110,31 +110,42 @@ fn probe_file(path: &str, topic: &str) -> anyhow::Result<ProbeResponse> {
     let (_file, mmap) = open_messages(path)?;
     let messages = mcap::MessageStream::new(&mmap[..])
         .map_err(|error| anyhow::anyhow!("读取 MCAP 失败: {error}"))?;
+    let mut matched = 0usize;
+    let mut last_schema = "";
+    let mut last_encoding = "";
+    let mut last_error = None;
     for item in messages {
         let message = item?;
         if message.channel.topic != topic {
             continue;
         }
-        let schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
-        let media = match decode_media(&message.data, schema, &message.channel.message_encoding) {
-            Ok(media) => media,
-            Err(_) => continue,
-        };
-        if let Some(media) = media {
-            let (mode, codec) = match media {
-                Media::Image(frame) => ("mjpeg", frame.codec),
-                Media::Video { codec, .. } => ("mp4", codec),
-            };
-            return Ok(ProbeResponse {
-                mode: mode.into(),
-                schema: schema.into(),
-                encoding: message.channel.message_encoding.clone(),
-                codec: codec.into(),
-                ffmpeg_available: detect_ffmpeg(),
-            });
+        matched += 1;
+        last_schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
+        last_encoding = &message.channel.message_encoding;
+        match decode_media(&message.data, last_schema, last_encoding) {
+            Ok(Some(media)) => {
+                let (mode, codec) = match media {
+                    Media::Image(frame) => ("mjpeg", frame.codec),
+                    Media::Video { codec, .. } => ("mp4", codec),
+                };
+                return Ok(ProbeResponse {
+                    mode: mode.into(),
+                    schema: last_schema.into(),
+                    encoding: last_encoding.clone(),
+                    codec: codec.into(),
+                    ffmpeg_available: detect_ffmpeg(),
+                });
+            }
+            Ok(None) => {}
+            Err(error) => last_error = Some(error),
         }
     }
-    anyhow::bail!("Topic {topic} 中未找到可识别的图像或视频消息")
+    if matched == 0 {
+        anyhow::bail!("Topic {topic} 中未找到任何视频消息");
+    }
+    let reason = last_error.map(|error| error.to_string())
+        .unwrap_or_else(|| "未识别到可播放的图像或视频帧".into());
+    anyhow::bail!("无法解析 Topic {topic}（schema: {last_schema}, encoding: {last_encoding}）: {reason}")
 }
 
 pub async fn probe(Query(query): Query<VideoQuery>) -> Response {
@@ -189,7 +200,9 @@ fn stream_mjpeg_frames(
     sender: &tokio::sync::mpsc::Sender<Result<Frame, String>>,
 ) -> anyhow::Result<()> {
     let (_file, mmap) = open_messages(path)?;
-    let mut count = 0usize;
+    let mut matched = 0usize;
+    let mut last_encoding = String::new();
+    let mut last_error = None;
     for item in mcap::MessageStream::new(&mmap[..])? {
         if sender.is_closed() { return Ok(()); }
         let message = item?;
@@ -197,8 +210,9 @@ fn stream_mjpeg_frames(
             continue;
         }
         let schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
-        count += 1;
-        match decode_media(&message.data, schema, &message.channel.message_encoding) {
+        matched += 1;
+        last_encoding = message.channel.message_encoding.clone();
+        match decode_media(&message.data, schema, &last_encoding) {
             Ok(Some(Media::Image(mut frame))) => {
                 frame.timestamp = message.log_time;
                 if sender.blocking_send(Ok(frame)).is_err() {
@@ -207,13 +221,15 @@ fn stream_mjpeg_frames(
             }
             Ok(Some(Media::Video { codec, .. })) => anyhow::bail!("{codec} 视频 Topic 不能作为 MJPEG 图像流播放"),
             Ok(None) => {}
-            Err(_) => {}
+            Err(error) => last_error = Some(error),
         }
     }
-    if count == 0 {
-        anyhow::bail!("该 Topic 没有可播放的 JPEG、PNG 或 WebP 图像帧");
+    if matched == 0 {
+        anyhow::bail!("Topic {topic} 中未找到任何视频消息");
     }
-    Ok(())
+    let reason = last_error.map(|error| error.to_string())
+        .unwrap_or_else(|| "未识别到可播放的图像帧".into());
+    anyhow::bail!("无法解码 Topic {topic}（编码: {last_encoding}）的图像帧: {reason}")
 }
 
 fn serve_mjpeg_receiver(receiver: tokio::sync::mpsc::Receiver<Result<Frame, String>>) -> Response {
