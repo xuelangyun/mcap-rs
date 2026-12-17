@@ -1306,6 +1306,8 @@ fn build_stats_where(filter: &StatsFilter) -> (String, Vec<SqlValue>) {
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone;
+
     #[test]
     fn timestamp_format_preserves_epoch_and_uses_local_offset() {
         let timestamp = 1_765_000_000_i64;
