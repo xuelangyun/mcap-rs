@@ -255,26 +255,33 @@ fn write_episodes_sheet(
     Ok(())
 }
 
+fn normalize_datetime_for_excel(value: &str) -> Option<String> {
+    if let Ok(datetime) = DateTime::parse_from_rfc3339(value) {
+        return Some(
+            datetime
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string(),
+        );
+    }
+    if let Ok(datetime) = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f"))
+    {
+        return Some(datetime.format("%Y-%m-%d %H:%M:%S").to_string());
+    }
+    if chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok() {
+        return Some(value.to_string());
+    }
+    None
+}
+
 fn write_datetime_or_text(ws: &mut Worksheet, row: u32, col: u16, raw: &str, format: &Format) -> Result<()> {
     let value = raw.trim();
     if value.is_empty() {
         ws.write_string(row, col, "")?;
         return Ok(());
     }
-    let normalized = if let Ok(datetime) = DateTime::parse_from_rfc3339(value) {
-        Some(
-            datetime
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string(),
-        )
-    } else {
-        chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
-            .or_else(|_| chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f"))
-            .ok()
-            .map(|datetime| datetime.format("%Y-%m-%d %H:%M:%S").to_string())
-    };
-    match normalized
+    match normalize_datetime_for_excel(value)
         .as_deref()
         .and_then(|value| ExcelDateTime::parse_from_str(value).ok())
     {
@@ -308,6 +315,11 @@ mod tests {
             value.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string().len(),
             19
         );
+        assert_eq!(
+            normalize_datetime_for_excel("2026-12-01").as_deref(),
+            Some("2026-12-01")
+        );
+        assert!(ExcelDateTime::parse_from_str("2026-12-01").is_ok());
         assert!(chrono::NaiveDateTime::parse_from_str(
             "2026-12-01 08:00:00.942",
             "%Y-%m-%d %H:%M:%S%.f"
