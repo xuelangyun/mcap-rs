@@ -181,7 +181,19 @@ pub async fn play(Query(query): Query<VideoQuery>, headers: HeaderMap) -> Respon
                 let _ = sender.blocking_send(Err(error.to_string()));
             }
         });
-        return serve_mjpeg_receiver(receiver);
+        let first_frame = match receiver.recv().await {
+            Some(Ok(frame)) => frame,
+            Some(Err(error)) => {
+                return (StatusCode::UNPROCESSABLE_ENTITY, Json(ApiError { error })).into_response();
+            }
+            None => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(ApiError { error: "未找到可播放的图像帧".into() }),
+                ).into_response();
+            }
+        };
+        return serve_mjpeg_receiver(receiver, first_frame);
     }
 
     let transcode = query.transcode.unwrap_or_default();
@@ -234,9 +246,16 @@ fn stream_mjpeg_frames(
     anyhow::bail!("无法解码 Topic {topic}（编码: {last_encoding}）的图像帧: {reason}")
 }
 
-fn serve_mjpeg_receiver(receiver: tokio::sync::mpsc::Receiver<Result<Frame, String>>) -> Response {
-    let parts = stream::unfold((receiver, None::<u64>), |(mut receiver, previous)| async move {
-        match receiver.recv().await {
+fn serve_mjpeg_receiver(
+    receiver: tokio::sync::mpsc::Receiver<Result<Frame, String>>,
+    first_frame: Frame,
+) -> Response {
+    let parts = stream::unfold((receiver, Some(first_frame), None::<u64>), |(mut receiver, first, previous)| async move {
+        let next = match first {
+            Some(frame) => Some(Ok(frame)),
+            None => receiver.recv().await,
+        };
+        match next {
             Some(Ok(frame)) => {
                 if let Some(last) = previous {
                     if frame.timestamp > last {
@@ -253,11 +272,11 @@ fn serve_mjpeg_receiver(receiver: tokio::sync::mpsc::Receiver<Result<Frame, Stri
                 bytes.extend_from_slice(header.as_bytes());
                 bytes.extend_from_slice(&frame.data);
                 bytes.extend_from_slice(b"\r\n");
-                Some((Ok::<_, std::io::Error>(bytes), (receiver, Some(frame.timestamp))))
+                Some((Ok::<_, std::io::Error>(bytes), (receiver, None, Some(frame.timestamp))))
             }
             Some(Err(error)) => Some((
                 Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
-                (receiver, previous),
+                (receiver, None, previous),
             )),
             None => None,
         }
