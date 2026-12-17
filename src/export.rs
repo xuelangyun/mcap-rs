@@ -353,7 +353,9 @@ mod tests {
     fn chart_configuration_matches_go_value_and_date_labels() {
         let source = include_str!("export.rs");
         assert!(source.contains("ChartDataLabel::new().show_value().set_num_format(\"0.0\")"));
-        let chart_source = source.split("#[cfg(test)]").next().unwrap();
+        let chart_start = source.find("fn write_chart_sheet").unwrap();
+        let chart_end = source[chart_start..].find("fn write_episodes_sheet").unwrap() + chart_start;
+        let chart_source = &source[chart_start..chart_end];
         assert!(chart_source.contains(".set_num_format(\"yyyy-mm-dd\")"));
         assert!(!chart_source.contains(".set_date_axis(true)"));
         assert!(!chart_source.contains(".set_style(12)"));
