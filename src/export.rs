@@ -331,7 +331,6 @@ fn normalize_datetime_for_excel(value: &str) -> Option<String> {
 fn write_datetime_or_text(ws: &mut Worksheet, row: u32, col: u16, raw: &str, format: &Format, text: &Format) -> Result<()> {
     let value = raw.trim();
     if value.is_empty() {
-        ws.write_string(row, col, "")?;
         return Ok(());
     }
     match normalize_datetime_for_excel(value)
