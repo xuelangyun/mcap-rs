@@ -1,9 +1,18 @@
 use anyhow::{Context, Result};
+use chrono::TimeZone;
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Mutex, time::{SystemTime, UNIX_EPOCH}};
 
 use crate::{mcap_reader::TopicDuration, scanner::ResultData, schedule};
+
+fn timestamp_to_local_rfc3339(timestamp: i64) -> String {
+    chrono::Local
+        .timestamp_opt(timestamp, 0)
+        .single()
+        .map(|value| value.to_rfc3339())
+        .unwrap_or_default()
+}
 
 pub struct Store {
     connection: Mutex<Connection>,
@@ -991,8 +1000,7 @@ impl Store {
                     .unwrap_or_else(|_| serde_json::json!({ "raw": metadata_raw }));
                 let first_seen: i64 = row.get(27)?;
                 let last_seen: i64 = row.get(28)?;
-                let to_iso = |value: i64| chrono::DateTime::from_timestamp(value, 0)
-                    .map(|time| time.to_rfc3339()).unwrap_or_default();
+                let to_iso = timestamp_to_local_rfc3339;
                 Ok(serde_json::json!({
                     "episodeId": row.get::<_, String>(0)?,
                     "relativePath": row.get::<_, String>(1)?,
@@ -1140,9 +1148,7 @@ impl Store {
                 inspector_username: row.get(16)?,
                 matched_schedule_rule: row.get(17)?,
                 schedule_warning: row.get(18)?,
-                last_seen_at: chrono::DateTime::from_timestamp(timestamp, 0)
-                    .map(|value| value.to_rfc3339())
-                    .unwrap_or_default(),
+                last_seen_at: timestamp_to_local_rfc3339(timestamp),
             })
         })?;
         let items = rows.collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1169,11 +1175,7 @@ impl Store {
                 .unwrap_or(serde_json::Value::Null);
             let first_seen: i64 = row.get(22)?;
             let last_seen: i64 = row.get(23)?;
-            let timestamp = |seconds: i64| {
-                chrono::DateTime::from_timestamp(seconds, 0)
-                    .map(|value| value.to_rfc3339())
-                    .unwrap_or_default()
-            };
+            let timestamp = timestamp_to_local_rfc3339;
             let text = |key: &str| {
                 metadata.get(key).and_then(serde_json::Value::as_str)
                     .unwrap_or("")
@@ -1304,6 +1306,17 @@ fn build_stats_where(filter: &StatsFilter) -> (String, Vec<SqlValue>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timestamp_format_preserves_epoch_and_uses_local_offset() {
+        let timestamp = 1_765_000_000_i64;
+        let formatted = super::timestamp_to_local_rfc3339(timestamp);
+        let parsed = chrono::DateTime::parse_from_rfc3339(&formatted).unwrap();
+        let expected_offset = chrono::Local.timestamp_opt(timestamp, 0).single().unwrap()
+            .offset().local_minus_utc();
+        assert_eq!(parsed.timestamp(), timestamp);
+        assert_eq!(parsed.offset().local_minus_utc(), expected_offset);
+    }
+
     use super::*;
 
 
