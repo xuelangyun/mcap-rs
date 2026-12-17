@@ -1,0 +1,386 @@
+use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{Read, BufReader},
+    path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::UNIX_EPOCH,
+};
+
+const FAIL_MARKER_FILE: &str = ".qc_fail";
+const QC_RECORD_FILE: &str = "qc_record.json";
+const UPLOAD_RECEIPT_FILE: &str = ".qc_upload.json";
+const HASH_BUFFER_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestEntry {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingIdentity {
+    pub final_file: String,
+    pub size: u64,
+    pub mtime_ms: f64,
+    pub record_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadReceipt {
+    pub status: String,
+    pub upload_id: String,
+    pub prefix: String,
+    pub completed_at: String,
+    pub identity: RecordingIdentity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    size: u64,
+    modified_ns: u128,
+}
+
+fn file_identity(metadata: &fs::Metadata) -> Result<FileIdentity> {
+    let modified_ns = metadata
+        .modified()
+        .context("读取文件修改时间失败")?
+        .duration_since(UNIX_EPOCH)
+        .context("文件修改时间早于 Unix epoch")?
+        .as_nanos();
+    Ok(FileIdentity {
+        size: metadata.len(),
+        modified_ns,
+    })
+}
+
+fn ignored_upload_entry(name: &str) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "meta.before-qc.json"
+            | "thumbs.db"
+            | "desktop.ini"
+            | "__macosx"
+            | "node_modules"
+            | "log"
+            | "logs"
+            | "cache"
+            | "tmp"
+            | "temp"
+    ) || [".tmp", ".temp", ".bak", ".log", ".part", ".crdownload"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+pub fn validate_episode_id(id: &str, uuid: &str, directory: &Path) -> Result<()> {
+    let normalized = id.trim().replace('\\', "/");
+    let parts = normalized.split('/').collect::<Vec<_>>();
+    if parts.len() != 2
+        || parts.iter().any(|part| part.is_empty() || *part == "." || *part == "..")
+        || parts[1] != uuid
+        || directory.file_name().and_then(|v| v.to_str()) != Some(uuid)
+        || directory.parent().and_then(Path::file_name).and_then(|v| v.to_str())
+            != Some(parts[0])
+    {
+        bail!("上传目录必须保持“任务名称/采集数据目录”的两级结构，不能上传根目录或无关目录");
+    }
+    Ok(())
+}
+
+pub fn valid_upload_prefix(prefix: &str) -> bool {
+    if !prefix.ends_with('/') || prefix.starts_with('/') {
+        return false;
+    }
+    if prefix.chars().any(|ch| ch == '\\' || ch == ':' || ch.is_control()) {
+        return false;
+    }
+    let trimmed = prefix.trim_end_matches('/');
+    !trimmed.is_empty()
+        && trimmed
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+pub fn validate_upload_path(directory: &Path, relative: &str) -> Result<PathBuf> {
+    let root = directory.canonicalize().context("解析采集目录失败")?;
+    let parts = relative.split('/').collect::<Vec<_>>();
+    if parts.is_empty()
+        || parts.iter().any(|part| {
+            part.is_empty() || *part == "." || *part == ".." || part.contains('\\')
+        })
+    {
+        bail!("上传文件路径无效");
+    }
+
+    let mut current = directory.to_path_buf();
+    for (index, part) in parts.iter().enumerate() {
+        current.push(part);
+        let metadata = fs::symlink_metadata(&current).context("检查上传文件路径失败")?;
+        if metadata.file_type().is_symlink()
+            || (index + 1 == parts.len() && !metadata.is_file())
+            || (index + 1 < parts.len() && !metadata.is_dir())
+        {
+            bail!("上传文件已被替换为链接或不支持的文件类型");
+        }
+        let resolved = current.canonicalize().context("解析上传文件路径失败")?;
+        if resolved == root || !resolved.starts_with(&root) {
+            bail!("上传文件已离开采集目录");
+        }
+    }
+    Ok(current)
+}
+
+pub fn compute_file_sha256(path: &Path, cancelled: Option<&AtomicBool>) -> Result<String> {
+    let before = fs::symlink_metadata(path).context("读取待哈希文件信息失败")?;
+    if before.file_type().is_symlink() || !before.is_file() {
+        bail!("不支持的文件类型: {}", path.display());
+    }
+    let identity = file_identity(&before)?;
+    let file = File::open(path).context("打开待哈希文件失败")?;
+    let mut reader = BufReader::with_capacity(HASH_BUFFER_BYTES, file);
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; HASH_BUFFER_BYTES];
+    loop {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            bail!("操作已取消");
+        }
+        let count = reader.read(&mut buffer).context("读取待哈希文件失败")?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let after = fs::symlink_metadata(path).context("复查待哈希文件信息失败")?;
+    if after.file_type().is_symlink() || file_identity(&after)? != identity {
+        bail!("读取期间文件发生变化，请重试");
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn collect_manifest_files(
+    root: &Path,
+    current: &Path,
+    output: &mut Vec<(String, PathBuf, u64)>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<()> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        bail!("操作已取消");
+    }
+    let mut entries = fs::read_dir(current)
+        .with_context(|| format!("读取目录失败: {}", current.display()))?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == FAIL_MARKER_FILE {
+            bail!("数据目录包含不合格标记，禁止上传");
+        }
+        if ignored_upload_entry(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("读取文件信息失败: {}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            bail!("数据目录包含符号链接，禁止上传");
+        }
+        if metadata.is_dir() {
+            collect_manifest_files(root, &path, output, cancelled)?;
+        } else if metadata.is_file() {
+            let relative = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+            output.push((relative, path, metadata.len()));
+        } else {
+            bail!("数据目录包含不支持的文件类型");
+        }
+    }
+    Ok(())
+}
+
+pub fn create_manifest(directory: &Path, cancelled: Option<&AtomicBool>) -> Result<Vec<ManifestEntry>> {
+    let root = directory.canonicalize().context("解析采集目录失败")?;
+    let mut pending = Vec::new();
+    collect_manifest_files(&root, &root, &mut pending, cancelled)?;
+    let results = Mutex::new(Vec::with_capacity(pending.len()));
+    let first_error = Mutex::new(None::<String>);
+
+    pending.par_iter().for_each(|(relative, path, size)| {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return;
+        }
+        if first_error.lock().expect("manifest error mutex poisoned").is_some() {
+            return;
+        }
+        match compute_file_sha256(path, cancelled) {
+            Ok(sha256) => results.lock().expect("manifest result mutex poisoned").push(
+                ManifestEntry {
+                    path: relative.clone(),
+                    size: *size,
+                    sha256,
+                },
+            ),
+            Err(error) => {
+                let mut slot = first_error.lock().expect("manifest error mutex poisoned");
+                if slot.is_none() {
+                    *slot = Some(error.to_string());
+                }
+            }
+        }
+    });
+
+    if let Some(error) = first_error.into_inner().expect("manifest error mutex poisoned") {
+        bail!("{error}");
+    }
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        bail!("操作已取消");
+    }
+    let mut manifest = results.into_inner().expect("manifest result mutex poisoned");
+    manifest.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(manifest)
+}
+
+pub fn compute_recording_identity(directory: &Path, final_file: &Path) -> Result<RecordingIdentity> {
+    let root = directory.canonicalize().context("解析采集目录失败")?;
+    let file = validate_upload_path(
+        directory,
+        &final_file
+            .strip_prefix(directory)
+            .context("主 FIN 文件不在采集目录内")?
+            .to_string_lossy()
+            .replace('\\', "/"),
+    )?;
+    let metadata = fs::metadata(&file)?;
+    let modified_ns = metadata
+        .modified()?
+        .duration_since(UNIX_EPOCH)?
+        .as_nanos();
+    let record_path = root.join(QC_RECORD_FILE);
+    let record_sha256 = match fs::symlink_metadata(&record_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            bail!("qc_record.json 不是普通文件");
+        }
+        Ok(_) => Some(compute_file_sha256(&record_path, None)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let relative = file.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
+    Ok(RecordingIdentity {
+        final_file: relative,
+        size: metadata.len(),
+        mtime_ms: modified_ns as f64 / 1_000_000.0,
+        record_sha256,
+    })
+}
+
+pub fn read_upload_receipt(directory: &Path, final_file: &Path) -> Result<Option<UploadReceipt>> {
+    let path = directory.join(UPLOAD_RECEIPT_FILE);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            bail!("上传回执不是普通文件");
+        }
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let _ = metadata;
+    let receipt: UploadReceipt = serde_json::from_slice(&fs::read(&path)?)
+        .context("解析上传回执失败")?;
+    if receipt.status != "complete" || receipt.upload_id.is_empty() || receipt.prefix.is_empty() {
+        return Ok(None);
+    }
+    let identity = compute_recording_identity(directory, final_file)?;
+    if identity != receipt.identity {
+        return Ok(None);
+    }
+    Ok(Some(receipt))
+}
+
+pub fn manifest_equal(left: &[ManifestEntry], right: &[ManifestEntry]) -> bool {
+    left == right
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Write, sync::atomic::AtomicBool};
+
+    #[test]
+    fn validates_two_level_episode_id() {
+        let root = Path::new("/data/task/episode-1");
+        assert!(validate_episode_id("task/episode-1", "episode-1", root).is_ok());
+        assert!(validate_episode_id("task/../episode-1", "episode-1", root).is_err());
+        assert!(validate_episode_id("task/episode-1/extra", "episode-1", root).is_err());
+    }
+
+    #[test]
+    fn validates_upload_prefix() {
+        for valid in ["supplier/task/episode/", "a/"] {
+            assert!(valid_upload_prefix(valid), "{valid}");
+        }
+        for invalid in ["", "/", "/a/", "a", "a//b/", "a/../b/", "a\\b/", "a:b/"] {
+            assert!(!valid_upload_prefix(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn creates_sorted_manifest_and_hashes_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("nested")).unwrap();
+        fs::write(temp.path().join("z.txt"), b"z").unwrap();
+        fs::write(temp.path().join("nested/a.txt"), b"a").unwrap();
+        fs::write(temp.path().join(".hidden"), b"ignored").unwrap();
+        let manifest = create_manifest(temp.path(), None).unwrap();
+        assert_eq!(manifest.iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(),
+            vec!["nested/a.txt", "z.txt"]);
+        assert_eq!(manifest[0].sha256, "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb");
+    }
+
+    #[test]
+    fn rejects_symlinks_and_fail_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("bad.txt"), b"bad").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(temp.path().join("bad.txt"), temp.path().join("link")).unwrap();
+        #[cfg(unix)]
+        assert!(create_manifest(temp.path(), None).is_err());
+        fs::remove_file(temp.path().join("bad.txt")).unwrap();
+        fs::write(temp.path().join(FAIL_MARKER_FILE), b"").unwrap();
+        assert!(create_manifest(temp.path(), None).is_err());
+    }
+
+    #[test]
+    fn cancellation_is_observed() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("data.bin"), vec![1u8; 64]).unwrap();
+        let cancelled = AtomicBool::new(true);
+        assert!(create_manifest(temp.path(), Some(&cancelled)).is_err());
+    }
+
+    #[test]
+    fn receipt_identity_roundtrip() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("data.FIN.mcap");
+        let mut handle = File::create(&file).unwrap();
+        handle.write_all(b"mcap").unwrap();
+        drop(handle);
+        let identity = compute_recording_identity(temp.path(), &file).unwrap();
+        assert_eq!(identity.final_file, "data.FIN.mcap");
+        assert_eq!(identity.size, 4);
+        assert_eq!(identity.record_sha256, None);
+    }
+}
