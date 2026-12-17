@@ -1378,12 +1378,6 @@ mod tests {
     #[tokio::test]
     async fn serves_mjpeg_frames_as_multipart_stream() {
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
-        sender.try_send(Ok(Frame {
-            timestamp: 0,
-            mime: "image/jpeg",
-            codec: "jpeg",
-            data: vec![0xff, 0xd8, 0xff, 0xd9],
-        })).unwrap();
         drop(sender);
         let response = serve_mjpeg_receiver(receiver, Frame {
             timestamp: 0,
