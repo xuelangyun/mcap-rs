@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::DateTime;
-use rust_xlsxwriter::{Chart, ChartLegendPosition, ChartType, ExcelDateTime, Format, Workbook, Worksheet};
+use rust_xlsxwriter::{Chart, ChartDataLabel, ChartLegendPosition, ChartType, ExcelDateTime, Format, Workbook, Worksheet};
 
 use crate::store::{DailyOperatorRow, OperatorSummaryRow, StatsExportRow, StatsFilter, Store};
 
@@ -161,12 +161,15 @@ fn write_chart_sheet(workbook: &mut Workbook, rows: &[DailyOperatorRow], spans: 
     overall.x_axis().set_name("人员 | 日期");
     overall.y_axis().set_name("时长（小时）");
     overall.legend().set_position(ChartLegendPosition::Top);
+    overall.y_axis().set_num_format("0.0");
     overall.add_series().set_name("合格时长")
         .set_categories(("每日人员统计", 1, 2, last_row, 2))
-        .set_values(("每日人员统计", 1, 7, last_row, 7));
+        .set_values(("每日人员统计", 1, 7, last_row, 7))
+        .set_data_label(ChartDataLabel::new().show_value().set_num_format("0.0"));
     overall.add_series().set_name("不合格时长")
         .set_categories(("每日人员统计", 1, 2, last_row, 2))
-        .set_values(("每日人员统计", 1, 8, last_row, 8));
+        .set_values(("每日人员统计", 1, 8, last_row, 8))
+        .set_data_label(ChartDataLabel::new().show_value().set_num_format("0.0"));
     overall.set_width(960);
     overall.set_height(380);
     overall.set_style(12);
@@ -177,15 +180,17 @@ fn write_chart_sheet(workbook: &mut Workbook, rows: &[DailyOperatorRow], spans: 
         let mut chart = Chart::new(ChartType::ColumnStacked);
         let title = format!("{} 每日合格 / 不合格时长（小时，堆积）", span.operator);
         chart.title().set_name(&title);
-        chart.x_axis().set_name("操作日期");
-        chart.y_axis().set_name("时长（小时）");
+        chart.x_axis().set_name("操作日期").set_date_axis(true).set_num_format("yyyy-mm-dd");
+        chart.y_axis().set_name("时长（小时）").set_num_format("0.0");
         chart.legend().set_position(ChartLegendPosition::Top);
         chart.add_series().set_name("合格时长")
             .set_categories(("每日人员统计", span.start_row, 1, span.end_row, 1))
-            .set_values(("每日人员统计", span.start_row, 7, span.end_row, 7));
+            .set_values(("每日人员统计", span.start_row, 7, span.end_row, 7))
+            .set_data_label(ChartDataLabel::new().show_value().set_num_format("0.0"));
         chart.add_series().set_name("不合格时长")
             .set_categories(("每日人员统计", span.start_row, 1, span.end_row, 1))
-            .set_values(("每日人员统计", span.start_row, 8, span.end_row, 8));
+            .set_values(("每日人员统计", span.start_row, 8, span.end_row, 8))
+            .set_data_label(ChartDataLabel::new().show_value().set_num_format("0.0"));
         chart.set_width(860);
         chart.set_height(320);
         chart.set_style(12);
@@ -294,6 +299,14 @@ fn write_datetime_or_text(ws: &mut Worksheet, row: u32, col: u16, raw: &str, for
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chart_configuration_matches_go_value_and_date_labels() {
+        let source = include_str!("export.rs");
+        assert!(source.contains("ChartDataLabel::new().show_value().set_num_format(\"0.0\")"));
+        assert!(source.contains(".set_date_axis(true).set_num_format(\"yyyy-mm-dd\")"));
+        assert!(source.contains("overall.y_axis().set_num_format(\"0.0\")"));
+    }
 
     #[test]
     fn export_columns_match_go_contract() {
