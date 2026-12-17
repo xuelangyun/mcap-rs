@@ -4,7 +4,7 @@
   const state = {
     page: 1, pageSize: 50, total: 0, loaded: false, controller: null, detailController: null,
     filter: { dateFrom: "", dateTo: "", operatorCode: "", taskCode: "", qcStatus: "", scanStatus: "", uploaded: "", keyword: "", onlyUncovered: false },
-    sortBy: "operateTime", sortOrder: "desc", scheduleRows: []
+    sortBy: "operate_time", sortOrder: "desc", scheduleRows: []
   };
   const el = {
     scanPanel: $("scanPanel"), statsPanel: $("statsPanel"), scanTab: $("tabScanBtn"), statsTab: $("tabStatsBtn"),
