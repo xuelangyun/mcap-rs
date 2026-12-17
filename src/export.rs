@@ -319,7 +319,12 @@ fn normalize_datetime_for_excel(value: &str) -> Option<String> {
                 .to_string(),
         );
     }
-    if let Ok(datetime) = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f") {
+    let has_go_fraction = value
+        .split_once('.')
+        .is_some_and(|(_, fraction)| fraction.len() == 3 && fraction.bytes().all(|byte| byte.is_ascii_digit()));
+    if (!value.contains('.') || has_go_fraction)
+        && let Ok(datetime) = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
+    {
         return Some(datetime.format("%Y-%m-%d %H:%M:%S").to_string());
     }
     if chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok() {
@@ -385,6 +390,8 @@ mod tests {
             Some("2026-12-01 08:00:00")
         );
         assert!(normalize_datetime_for_excel("2026-12-01T08:00:00").is_none());
+        assert!(normalize_datetime_for_excel("2026-12-01 08:00:00.1").is_none());
+        assert!(normalize_datetime_for_excel("2026-12-01 08:00:00.1234").is_none());
         assert!(ExcelDateTime::parse_from_str("2026-12-01").is_ok());
         assert!(chrono::NaiveDateTime::parse_from_str(
             "2026-12-01 08:00:00.942",
