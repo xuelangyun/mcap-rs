@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::DateTime;
-use rust_xlsxwriter::{Chart, ChartDataLabel, ChartLegendPosition, ChartType, ExcelDateTime, Format, Workbook, Worksheet};
+use rust_xlsxwriter::{Chart, ChartDataLabel, ChartLegendPosition, ChartSolidFill, ChartType, Color, ExcelDateTime, Format, FormatAlign, FormatBorder, Workbook, Worksheet};
 
 use crate::store::{DailyOperatorRow, OperatorSummaryRow, StatsExportRow, StatsFilter, Store};
 
@@ -44,18 +44,53 @@ pub fn generate(store: &Store, filter: &StatsFilter) -> Result<Vec<u8>> {
     let daily = store.query_daily_operator_summary(filter)?.rows;
     let episodes = store.query_export_episodes(filter)?;
     let mut workbook = Workbook::new();
-    let header = Format::new().set_bold();
-    let duration = Format::new().set_num_format("[h]:mm:ss");
-    let seconds = Format::new().set_num_format("0.000");
-    let hours = Format::new().set_num_format("0.0");
-    let percent = Format::new().set_num_format("0.00%");
-    let datetime = Format::new().set_num_format("yyyy-mm-dd hh:mm:ss");
-    let date = Format::new().set_num_format("yyyy-mm-dd");
+    let header = Format::new()
+        .set_bold()
+        .set_font_color(Color::RGB(0x151B26))
+        .set_font_size(11)
+        .set_background_color(Color::RGB(0xEAF1FF))
+        .set_align(FormatAlign::Center)
+        .set_align(FormatAlign::VerticalCenter)
+        .set_border_bottom(FormatBorder::Thin)
+        .set_border_bottom_color(Color::RGB(0xB8C7E0));
+    let text = Format::new().set_align(FormatAlign::VerticalCenter);
+    let integer = Format::new()
+        .set_num_format("#,##0")
+        .set_align(FormatAlign::Right)
+        .set_align(FormatAlign::VerticalCenter);
+    let duration = Format::new()
+        .set_num_format("[h]:mm:ss")
+        .set_align(FormatAlign::Right)
+        .set_align(FormatAlign::VerticalCenter);
+    let seconds = Format::new()
+        .set_num_format("0.000")
+        .set_align(FormatAlign::Right)
+        .set_align(FormatAlign::VerticalCenter);
+    let hours = Format::new()
+        .set_num_format("0.0")
+        .set_align(FormatAlign::Right)
+        .set_align(FormatAlign::VerticalCenter);
+    let percent = Format::new()
+        .set_num_format("0.00%")
+        .set_align(FormatAlign::Right)
+        .set_align(FormatAlign::VerticalCenter);
+    let datetime = Format::new()
+        .set_num_format("yyyy-mm-dd hh:mm:ss")
+        .set_align(FormatAlign::Center)
+        .set_align(FormatAlign::VerticalCenter);
+    let date = Format::new()
+        .set_num_format("yyyy-mm-dd")
+        .set_align(FormatAlign::Center)
+        .set_align(FormatAlign::VerticalCenter);
+    let warning = Format::new()
+        .set_font_color(Color::RGB(0x995400))
+        .set_background_color(Color::RGB(0xFFF4E5))
+        .set_align(FormatAlign::VerticalCenter);
 
-    write_operator_sheet(&mut workbook, &header, &duration, &seconds, &percent, &summary.operators)?;
-    let spans = write_daily_sheet(&mut workbook, &header, &duration, &hours, &percent, &date, &daily)?;
+    write_operator_sheet(&mut workbook, &header, &text, &integer, &duration, &seconds, &percent, &summary.operators)?;
+    let spans = write_daily_sheet(&mut workbook, &header, &text, &integer, &duration, &hours, &percent, &date, &daily)?;
     write_chart_sheet(&mut workbook, &daily, &spans)?;
-    write_episodes_sheet(&mut workbook, &header, &duration, &seconds, &datetime, &date, &episodes)?;
+    write_episodes_sheet(&mut workbook, &header, &text, &integer, &warning, &duration, &seconds, &datetime, &date, &episodes)?;
     workbook.save_to_buffer().map_err(Into::into)
 }
 
@@ -71,6 +106,8 @@ fn header_row(ws: &mut Worksheet, headers: &[&str], format: &Format) -> Result<(
 fn write_operator_sheet(
     workbook: &mut Workbook,
     header: &Format,
+    text: &Format,
+    integer: &Format,
     duration: &Format,
     seconds: &Format,
     percent: &Format,
@@ -81,25 +118,25 @@ fn write_operator_sheet(
     header_row(ws, &OPERATOR_HEADERS, header)?;
     for (idx, row) in rows.iter().enumerate() {
         let r = idx as u32 + 1;
-        ws.write_string(r, 0, &row.operator_code)?;
-        ws.write_number(r, 1, row.total_count as f64)?;
+        ws.write_string_with_format(r, 0, &row.operator_code, text)?;
+        ws.write_number_with_format(r, 1, row.total_count as f64, integer)?;
         ws.write_number_with_format(r, 2, row.total_duration_ns as f64 / NS_PER_DAY, duration)?;
         ws.write_number_with_format(r, 3, row.total_duration_ns as f64 / 1e9, seconds)?;
-        ws.write_number(r, 4, row.pass_count as f64)?;
+        ws.write_number_with_format(r, 4, row.pass_count as f64, integer)?;
         ws.write_number_with_format(r, 5, row.pass_duration_ns as f64 / NS_PER_DAY, duration)?;
         ws.write_number_with_format(r, 6, row.pass_duration_ns as f64 / 1e9, seconds)?;
-        ws.write_number(r, 7, row.fail_count as f64)?;
+        ws.write_number_with_format(r, 7, row.fail_count as f64, integer)?;
         ws.write_number_with_format(r, 8, row.fail_duration_ns as f64 / NS_PER_DAY, duration)?;
         ws.write_number_with_format(r, 9, row.fail_duration_ns as f64 / 1e9, seconds)?;
-        ws.write_number(r, 10, row.pending_count as f64)?;
+        ws.write_number_with_format(r, 10, row.pending_count as f64, integer)?;
         ws.write_number_with_format(r, 11, row.pending_duration_ns as f64 / NS_PER_DAY, duration)?;
         ws.write_number_with_format(r, 12, row.pending_duration_ns as f64 / 1e9, seconds)?;
         ws.write_number_with_format(r, 13, row.inspected_pass_rate / 100.0, percent)?;
         ws.write_number_with_format(r, 14, row.total_pass_ratio / 100.0, percent)?;
-        ws.write_number(r, 15, row.uploaded_count as f64)?;
+        ws.write_number_with_format(r, 15, row.uploaded_count as f64, integer)?;
         ws.write_number_with_format(r, 16, row.uploaded_duration_ns as f64 / NS_PER_DAY, duration)?;
-        ws.write_number(r, 17, row.work_days as f64)?;
-        ws.write_number(r, 18, row.task_count as f64)?;
+        ws.write_number_with_format(r, 17, row.work_days as f64, integer)?;
+        ws.write_number_with_format(r, 18, row.task_count as f64, integer)?;
     }
     let widths = [16.0,10.0,14.0,14.0,10.0,14.0,14.0,12.0,14.0,14.0,12.0,14.0,14.0,14.0,18.0,12.0,14.0,10.0,12.0];
     for (col, width) in widths.iter().enumerate() { ws.set_column_width(col as u16, *width)?; }
@@ -109,6 +146,8 @@ fn write_operator_sheet(
 fn write_daily_sheet(
     workbook: &mut Workbook,
     header: &Format,
+    text: &Format,
+    integer: &Format,
     duration: &Format,
     hours: &Format,
     percent: &Format,
@@ -126,22 +165,22 @@ fn write_daily_sheet(
         } else if let Some(span) = spans.last_mut() {
             span.end_row = r;
         }
-        ws.write_string(r, 0, &row.operator_code)?;
-        write_datetime_or_text(ws, r, 1, &row.operate_date, date)?;
-        ws.write_string(r, 2, format!("{} | {}", row.operator_code, row.operate_date))?;
+        ws.write_string_with_format(r, 0, &row.operator_code, text)?;
+        write_datetime_or_text(ws, r, 1, &row.operate_date, date, text)?;
+        ws.write_string_with_format(r, 2, format!("{} | {}", row.operator_code, row.operate_date), text)?;
         ws.write_number_with_format(r, 3, row.pass_duration_ns as f64 / NS_PER_DAY, duration)?;
         ws.write_number_with_format(r, 4, row.fail_duration_ns as f64 / NS_PER_DAY, duration)?;
         ws.write_number_with_format(r, 5, row.pending_duration_ns as f64 / NS_PER_DAY, duration)?;
         ws.write_number_with_format(r, 6, row.total_duration_ns as f64 / NS_PER_DAY, duration)?;
         ws.write_number_with_format(r, 7, row.pass_duration_ns as f64 / NS_PER_HOUR, hours)?;
         ws.write_number_with_format(r, 8, row.fail_duration_ns as f64 / NS_PER_HOUR, hours)?;
-        ws.write_number(r, 9, row.pass_count as f64)?;
-        ws.write_number(r, 10, row.fail_count as f64)?;
-        ws.write_number(r, 11, row.pending_count as f64)?;
-        ws.write_number(r, 12, row.total_count as f64)?;
+        ws.write_number_with_format(r, 9, row.pass_count as f64, integer)?;
+        ws.write_number_with_format(r, 10, row.fail_count as f64, integer)?;
+        ws.write_number_with_format(r, 11, row.pending_count as f64, integer)?;
+        ws.write_number_with_format(r, 12, row.total_count as f64, integer)?;
         ws.write_number_with_format(r, 13, row.inspected_pass_rate / 100.0, percent)?;
     }
-    let widths = [14.0,14.0,24.0,14.0,14.0,14.0,14.0,16.0,18.0,10.0,12.0,12.0,10.0,14.0];
+    let widths = [14.0,14.0,22.0,14.0,14.0,14.0,14.0,16.0,18.0,10.0,12.0,12.0,10.0,14.0];
     for (col, width) in widths.iter().enumerate() { ws.set_column_width(col as u16, *width)?; }
     Ok(spans)
 }
@@ -149,12 +188,12 @@ fn write_daily_sheet(
 fn write_chart_sheet(workbook: &mut Workbook, rows: &[DailyOperatorRow], spans: &[OperatorChartSpan]) -> Result<()> {
     let ws = workbook.add_worksheet();
     ws.set_name("每日时长柱状图")?;
-    ws.write_string(0, 0, "按人员和日期拆分的合格 / 不合格时长（小时，堆积）")?;
     if rows.is_empty() {
-        ws.write_string(2, 0, "当前筛选条件下暂无每日采集数据，无法生成柱状图。")?;
+        ws.write_string(0, 0, "当前筛选条件下暂无每日采集数据，无法生成柱状图。")?;
         return Ok(());
     }
 
+    ws.write_string(0, 0, "按人员和日期拆分的合格 / 不合格时长（小时，堆积）")?;
     let last_row = rows.len() as u32;
     let mut overall = Chart::new(ChartType::ColumnStacked);
     overall.title().set_name("各采集人员每日合格 / 不合格时长（小时，堆积）");
@@ -165,10 +204,12 @@ fn write_chart_sheet(workbook: &mut Workbook, rows: &[DailyOperatorRow], spans: 
     overall.add_series().set_name("合格时长")
         .set_categories(("每日人员统计", 1, 2, last_row, 2))
         .set_values(("每日人员统计", 1, 7, last_row, 7))
+        .set_format(ChartSolidFill::new().set_color("#2E7D32"))
         .set_data_label(ChartDataLabel::new().show_value().set_num_format("0.0"));
     overall.add_series().set_name("不合格时长")
         .set_categories(("每日人员统计", 1, 2, last_row, 2))
         .set_values(("每日人员统计", 1, 8, last_row, 8))
+        .set_format(ChartSolidFill::new().set_color("#C62828"))
         .set_data_label(ChartDataLabel::new().show_value().set_num_format("0.0"));
     overall.set_width(960);
     overall.set_height(380);
@@ -186,10 +227,12 @@ fn write_chart_sheet(workbook: &mut Workbook, rows: &[DailyOperatorRow], spans: 
         chart.add_series().set_name("合格时长")
             .set_categories(("每日人员统计", span.start_row, 1, span.end_row, 1))
             .set_values(("每日人员统计", span.start_row, 7, span.end_row, 7))
+            .set_format(ChartSolidFill::new().set_color("#2E7D32"))
             .set_data_label(ChartDataLabel::new().show_value().set_num_format("0.0"));
         chart.add_series().set_name("不合格时长")
             .set_categories(("每日人员统计", span.start_row, 1, span.end_row, 1))
             .set_values(("每日人员统计", span.start_row, 8, span.end_row, 8))
+            .set_format(ChartSolidFill::new().set_color("#C62828"))
             .set_data_label(ChartDataLabel::new().show_value().set_num_format("0.0"));
         chart.set_width(860);
         chart.set_height(320);
@@ -203,6 +246,11 @@ fn write_chart_sheet(workbook: &mut Workbook, rows: &[DailyOperatorRow], spans: 
 fn write_episodes_sheet(
     workbook: &mut Workbook,
     header: &Format,
+    duration: &Format,
+    seconds: &Format,
+    text: &Format,
+    integer: &Format,
+    warning: &Format,
     duration: &Format,
     seconds: &Format,
     datetime: &Format,
@@ -219,11 +267,15 @@ fn write_episodes_sheet(
         ws.write_string(r, 2, &row.task_code)?;
         ws.write_string(r, 3, &row.task_name)?;
         ws.write_string(r, 4, &row.site_code)?;
-        write_datetime_or_text(ws, r, 5, &row.operate_time, datetime)?;
-        write_datetime_or_text(ws, r, 6, &row.operate_date, date)?;
+        write_datetime_or_text(ws, r, 5, &row.operate_time, datetime, text)?;
+        write_datetime_or_text(ws, r, 6, &row.operate_date, date, text)?;
         ws.write_string(r, 7, &row.operator_code)?;
         ws.write_string(r, 8, &row.matched_schedule_rule)?;
-        ws.write_string(r, 9, &row.schedule_warning)?;
+        if row.schedule_warning.is_empty() {
+            ws.write_string(r, 9, &row.schedule_warning)?;
+        } else {
+            ws.write_string_with_format(r, 9, &row.schedule_warning, warning)?;
+        }
         ws.write_string(r, 10, &row.dir_operator_suffix)?;
         ws.write_string(r, 11, &row.qc_status)?;
         ws.write_string(r, 12, &row.qc_status_source)?;
@@ -231,25 +283,25 @@ fn write_episodes_sheet(
         ws.write_string(r, 14, &row.primary_topic)?;
         ws.write_number_with_format(r, 15, row.primary_duration_ns as f64 / NS_PER_DAY, duration)?;
         ws.write_number_with_format(r, 16, row.primary_duration_ns as f64 / 1e9, seconds)?;
-        ws.write_number(r, 17, row.primary_frame_count as f64)?;
+        ws.write_number_with_format(r, 17, row.primary_frame_count as f64, integer)?;
         ws.write_number_with_format(r, 18, row.global_duration_ns as f64 / 1e9, seconds)?;
         ws.write_number_with_format(r, 19, row.qc_duration_seconds, seconds)?;
         ws.write_string(r, 20, &row.scan_status)?;
         ws.write_string(r, 21, &row.scan_error)?;
         ws.write_string(r, 22, &row.primary_fin_file)?;
-        ws.write_number(r, 23, row.fin_file_size as f64)?;
+        ws.write_number_with_format(r, 23, row.fin_file_size as f64, integer)?;
         ws.write_string(r, 24, &row.inspector_username)?;
         ws.write_string(r, 25, &row.inspector_supplier)?;
-        write_datetime_or_text(ws, r, 26, &row.inspection_started_at, datetime)?;
-        write_datetime_or_text(ws, r, 27, &row.inspection_ended_at, datetime)?;
+        write_datetime_or_text(ws, r, 26, &row.inspection_started_at, datetime, text)?;
+        write_datetime_or_text(ws, r, 27, &row.inspection_ended_at, datetime, text)?;
         ws.write_string(r, 28, &row.upload_id)?;
         ws.write_string(r, 29, &row.upload_prefix)?;
-        write_datetime_or_text(ws, r, 30, &row.upload_completed_at, datetime)?;
+        write_datetime_or_text(ws, r, 30, &row.upload_completed_at, datetime, text)?;
         ws.write_string(r, 31, &row.device_sn)?;
         ws.write_string(r, 32, &row.robot_id)?;
         ws.write_string(r, 33, &row.scene_name)?;
-        write_datetime_or_text(ws, r, 34, &row.first_seen_at, datetime)?;
-        write_datetime_or_text(ws, r, 35, &row.last_seen_at, datetime)?;
+        write_datetime_or_text(ws, r, 34, &row.first_seen_at, datetime, text)?;
+        write_datetime_or_text(ws, r, 35, &row.last_seen_at, datetime, text)?;
     }
     let widths = [
         36.0,22.0,12.0,18.0,10.0,20.0,13.0,12.0,22.0,32.0,12.0,10.0,
@@ -278,7 +330,7 @@ fn normalize_datetime_for_excel(value: &str) -> Option<String> {
     None
 }
 
-fn write_datetime_or_text(ws: &mut Worksheet, row: u32, col: u16, raw: &str, format: &Format) -> Result<()> {
+fn write_datetime_or_text(ws: &mut Worksheet, row: u32, col: u16, raw: &str, format: &Format, text: &Format) -> Result<()> {
     let value = raw.trim();
     if value.is_empty() {
         ws.write_string(row, col, "")?;
@@ -289,7 +341,7 @@ fn write_datetime_or_text(ws: &mut Worksheet, row: u32, col: u16, raw: &str, for
         .and_then(|value| ExcelDateTime::parse_from_str(value).ok())
     {
         Some(datetime) => { ws.write_datetime_with_format(row, col, &datetime, format)?; }
-        None => { ws.write_string(row, col, value)?; }
+        None => { ws.write_string_with_format(row, col, value, text)?; }
     }
     Ok(())
 }
