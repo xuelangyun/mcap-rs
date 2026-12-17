@@ -157,7 +157,6 @@ pub struct StatsEpisodeItem {
     pub primary_frame_count: i64,
     pub fin_file_size: i64,
     pub inspector_username: String,
-    pub matched_schedule_rule: String,
     pub schedule_warning: String,
     pub last_seen_at: String,
 }
@@ -1101,16 +1100,7 @@ impl Store {
         let page = filter.page.max(1);
         let page_size = if filter.page_size == 0 { 50 } else { filter.page_size.clamp(1, 500) };
         let offset = (page.saturating_sub(1)).saturating_mul(page_size);
-        let direction = if filter.sort_order.eq_ignore_ascii_case("asc") { "ASC" } else { "DESC" };
-        let order = match filter.sort_by.as_str() {
-            "primaryDurationNs" | "primary_duration_ns" => format!("primary_duration_ns {direction}, operate_unix_ns DESC"),
-            "operatorCode" | "operator_code" => format!("operator_code {direction}, operate_unix_ns DESC"),
-            "qcStatus" | "qc_status" => format!("qc_status {direction}, operate_unix_ns DESC"),
-            "taskDir" | "task_dir" => format!("task_dir {direction}, operate_unix_ns DESC"),
-            "operateDate" | "operate_date" => format!("operate_date {direction}, episode_id {direction}"),
-            "operateTime" | "operate_time" => format!("operate_unix_ns {direction}, episode_id {direction}"),
-            _ => "operate_unix_ns DESC, episode_id DESC".to_string(),
-        };
+        let order = resolve_stats_episode_order(&filter.sort_by, &filter.sort_order);
 
         let mut query_args = args.clone();
         query_args.push(SqlValue::Integer(page_size as i64));
@@ -1119,7 +1109,7 @@ impl Store {
             "SELECT episode_id,path,task_dir,task_code,task_name,operate_time,operate_date,
                     operator_code,operator_source,scan_status,qc_status,uploaded,primary_topic,
                     primary_duration_ns,primary_frame_count,file_size,inspector_username,
-                    matched_schedule_rule,schedule_warning,last_seen_at,source_bucket
+                    schedule_warning,last_seen_at,source_bucket
              FROM episodes {where_sql}
              ORDER BY {order}
              LIMIT ? OFFSET ?"
@@ -1146,8 +1136,7 @@ impl Store {
                 primary_frame_count: row.get(14)?,
                 fin_file_size: row.get(15)?,
                 inspector_username: row.get(16)?,
-                matched_schedule_rule: row.get(17)?,
-                schedule_warning: row.get(18)?,
+                schedule_warning: row.get(17)?,
                 last_seen_at: timestamp_to_local_rfc3339(timestamp),
             })
         })?;
@@ -1256,6 +1245,22 @@ fn push_text_filter(conditions: &mut Vec<String>, args: &mut Vec<SqlValue>, cond
     args.push(SqlValue::Text(value.to_string()));
 }
 
+fn resolve_stats_episode_order(sort_by: &str, sort_order: &str) -> String {
+    let direction = if sort_order.trim().eq_ignore_ascii_case("asc") {
+        "ASC"
+    } else {
+        "DESC"
+    };
+    match sort_by.trim() {
+        "primary_duration_ns" => format!("primary_duration_ns {direction}, operate_unix_ns DESC"),
+        "operator_code" => format!("operator_code {direction}, operate_unix_ns DESC"),
+        "qc_status" => format!("qc_status {direction}, operate_unix_ns DESC"),
+        "task_dir" => format!("task_dir {direction}, operate_unix_ns DESC"),
+        "operate_time" => format!("operate_unix_ns {direction}, episode_id {direction}"),
+        _ => "operate_unix_ns DESC, episode_id DESC".to_string(),
+    }
+}
+
 fn build_stats_where(filter: &StatsFilter) -> (String, Vec<SqlValue>) {
     let mut conditions = Vec::new();
     let mut args = Vec::new();
@@ -1307,6 +1312,30 @@ fn build_stats_where(filter: &StatsFilter) -> (String, Vec<SqlValue>) {
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
+
+    #[test]
+    fn episode_sorting_matches_go_supported_fields_and_whitespace() {
+        assert_eq!(
+            super::resolve_stats_episode_order(" primary_duration_ns ", " asc "),
+            "primary_duration_ns ASC, operate_unix_ns DESC"
+        );
+        assert_eq!(
+            super::resolve_stats_episode_order("operate_time", "ASC"),
+            "operate_unix_ns ASC, episode_id ASC"
+        );
+        assert_eq!(
+            super::resolve_stats_episode_order("operate_date", "asc"),
+            "operate_unix_ns DESC, episode_id DESC"
+        );
+        assert_eq!(
+            super::resolve_stats_episode_order("primaryDurationNs", "asc"),
+            "operate_unix_ns DESC, episode_id DESC"
+        );
+        assert_eq!(
+            super::resolve_stats_episode_order("operator_code", " asc "),
+            "operator_code ASC, operate_unix_ns DESC"
+        );
+    }
 
     #[test]
     fn timestamp_format_preserves_epoch_and_uses_local_offset() {
