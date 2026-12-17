@@ -111,8 +111,8 @@ fn probe_file(path: &str, topic: &str) -> anyhow::Result<ProbeResponse> {
     let messages = mcap::MessageStream::new(&mmap[..])
         .map_err(|error| anyhow::anyhow!("读取 MCAP 失败: {error}"))?;
     let mut matched = 0usize;
-    let mut last_schema = "";
-    let mut last_encoding = "";
+    let mut last_schema = String::new();
+    let mut last_encoding = String::new();
     let mut last_error = None;
     for item in messages {
         let message = item?;
@@ -120,9 +120,9 @@ fn probe_file(path: &str, topic: &str) -> anyhow::Result<ProbeResponse> {
             continue;
         }
         matched += 1;
-        last_schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
-        last_encoding = &message.channel.message_encoding;
-        match decode_media(&message.data, last_schema, last_encoding) {
+        last_schema = message.channel.schema.as_ref().map(|s| s.name.clone()).unwrap_or_default();
+        last_encoding = message.channel.message_encoding.clone();
+        match decode_media(&message.data, &last_schema, &last_encoding) {
             Ok(Some(media)) => {
                 let (mode, codec) = match media {
                     Media::Image(frame) => ("mjpeg", frame.codec),
@@ -130,7 +130,7 @@ fn probe_file(path: &str, topic: &str) -> anyhow::Result<ProbeResponse> {
                 };
                 return Ok(ProbeResponse {
                     mode: mode.into(),
-                    schema: last_schema.into(),
+                    schema: last_schema.clone(),
                     encoding: last_encoding.clone(),
                     codec: codec.into(),
                     ffmpeg_available: detect_ffmpeg(),
