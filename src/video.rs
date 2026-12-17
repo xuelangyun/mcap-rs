@@ -219,7 +219,9 @@ fn stream_mjpeg_frames(
                     return Ok(());
                 }
             }
-            Ok(Some(Media::Video { codec, .. })) => anyhow::bail!("{codec} 视频 Topic 不能作为 MJPEG 图像流播放"),
+            Ok(Some(Media::Video { codec, .. })) => {
+                last_error = Some(anyhow::anyhow!("{codec} 视频帧不能作为 MJPEG 图像帧播放"));
+            },
             Ok(None) => {}
             Err(error) => last_error = Some(error),
         }
