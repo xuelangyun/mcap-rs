@@ -140,6 +140,9 @@ fn probe_file(path: &str, topic: &str) -> anyhow::Result<ProbeResponse> {
             Err(error) => last_error = Some(error),
         }
     }
+    if frames_sent > 0 {
+        return Ok(());
+    }
     if matched == 0 {
         anyhow::bail!("Topic {topic} 中未找到任何视频消息");
     }
@@ -213,6 +216,7 @@ fn stream_mjpeg_frames(
 ) -> anyhow::Result<()> {
     let (_file, mmap) = open_messages(path)?;
     let mut matched = 0usize;
+    let mut frames_sent = 0usize;
     let mut last_encoding = String::new();
     let mut last_error = None;
     for item in mcap::MessageStream::new(&mmap[..])? {
@@ -230,6 +234,7 @@ fn stream_mjpeg_frames(
                 if sender.blocking_send(Ok(frame)).is_err() {
                     return Ok(());
                 }
+                frames_sent += 1;
             }
             Ok(Some(Media::Video { codec, .. })) => {
                 last_error = Some(anyhow::anyhow!("{codec} 视频帧不能作为 MJPEG 图像帧播放"));
