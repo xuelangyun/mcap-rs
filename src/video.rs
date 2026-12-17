@@ -65,13 +65,35 @@ fn open_messages(path: &str) -> anyhow::Result<(File, memmap2::Mmap)> {
     if !p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mcap")) {
         anyhow::bail!("仅支持播放 .mcap 文件");
     }
-    let file = File::open(p)?;
+    let file = File::open(p).map_err(|error| anyhow::anyhow!("打开 MCAP 文件失败: {error}"))?;
     if !file.metadata()?.is_file() {
-        anyhow::bail!("MCAP 文件不存在或不可访问");
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "MCAP 文件不存在或不可访问",
+        ).into());
     }
     // The mapping is read-only; MessageStream validates and decompresses MCAP chunks.
-    let mmap = unsafe { MmapOptions::new().map(&file)? };
+    let mmap = unsafe { MmapOptions::new().map(&file) }
+        .map_err(|error| anyhow::anyhow!("读取 MCAP 失败: {error}"))?;
     Ok((file, mmap))
+}
+
+
+fn video_error_status(error: &anyhow::Error) -> StatusCode {
+    if error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>()
+            .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound)
+    }) {
+        StatusCode::NOT_FOUND
+    } else if error.to_string().starts_with("仅支持播放 .mcap 文件")
+        || error.to_string().starts_with("缺少 MCAP 文件或视频 Topic")
+        || error.to_string().starts_with("打开 MCAP 文件失败:")
+        || error.to_string().starts_with("读取 MCAP 失败:")
+    {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    }
 }
 
 fn detect_ffmpeg() -> bool {
@@ -82,11 +104,13 @@ fn detect_ffmpeg() -> bool {
 }
 
 fn probe_file(path: &str, topic: &str) -> anyhow::Result<ProbeResponse> {
-    if topic.trim().is_empty() {
-        anyhow::bail!("缺少视频 Topic");
+    if path.trim().is_empty() || topic.trim().is_empty() {
+        anyhow::bail!("缺少 MCAP 文件或视频 Topic");
     }
     let (_file, mmap) = open_messages(path)?;
-    for item in mcap::MessageStream::new(&mmap[..])? {
+    let messages = mcap::MessageStream::new(&mmap[..])
+        .map_err(|error| anyhow::anyhow!("读取 MCAP 失败: {error}"))?;
+    for item in messages {
         let message = item?;
         if message.channel.topic != topic {
             continue;
@@ -114,7 +138,7 @@ pub async fn probe(Query(query): Query<VideoQuery>) -> Response {
     match result {
         Ok(Ok(value)) => Json(value).into_response(),
         Ok(Err(error)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
+            video_error_status(&error),
             Json(ApiError { error: error.to_string() }),
         ).into_response(),
         Err(error) => (
@@ -129,7 +153,7 @@ pub async fn play(Query(query): Query<VideoQuery>, headers: HeaderMap) -> Respon
     let topic = query.topic.clone();
     let probe = match tokio::task::spawn_blocking(move || probe_file(&file_path, &topic)).await {
         Ok(Ok(value)) => value,
-        Ok(Err(error)) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(ApiError { error: error.to_string() })).into_response(),
+        Ok(Err(error)) => return (video_error_status(&error), Json(ApiError { error: error.to_string() })).into_response(),
         Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
     };
 
