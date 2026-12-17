@@ -1063,9 +1063,9 @@ impl Store {
         let mut statement = connection.prepare(
             "SELECT topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count,is_primary
              FROM episode_video_topics WHERE episode_id=?1
-             ORDER BY CASE WHEN topic=?2 THEN 0 ELSE 1 END, topic ASC"
+             ORDER BY is_primary DESC, topic ASC"
         )?;
-        let topics = statement.query_map(params![episode_id, value["primaryTopic"].as_str().unwrap_or("")], |row| {
+        let topics = statement.query_map([episode_id], |row| {
             Ok(serde_json::json!({
                 "topic": row.get::<_, String>(0)?,
                 "channelId": row.get::<_, i64>(1)?,
@@ -1613,16 +1613,26 @@ mod tests {
             connection.execute(
                 "INSERT INTO episode_video_topics(
                     episode_id,topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count,is_primary
-                 ) VALUES('episode-detail','/cam_arm_l/color/video',1,'schema',1000,5000001000,5000000000,12,1)",
+                 ) VALUES('episode-detail','/cam_arm_l/color/video',1,'schema',1000,5000001000,5000000000,12,0)",
+                [],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO episode_video_topics(
+                    episode_id,topic,channel_id,schema_name,first_frame_ns,end_frame_ns,duration_ns,frame_count,is_primary
+                 ) VALUES('episode-detail','/aaa/secondary',2,'schema',1000,3000001000,3000000000,8,1)",
                 [],
             ).unwrap();
         }
         let detail = store.query_episode_detail("episode-detail").unwrap().unwrap();
         assert_eq!(detail["episodeId"], "episode-detail");
         assert_eq!(detail["metadata"]["qcStatus"], "pass");
-        assert_eq!(detail["videoTopics"][0]["topic"], "/cam_arm_l/color/video");
-        assert_eq!(detail["videoTopics"][0]["frameCount"], 12);
+        // Go orders the topic list by the persisted is_primary flag,
+        // independently of the episode's primary_topic string.
+        assert_eq!(detail["videoTopics"][0]["topic"], "/aaa/secondary");
+        assert_eq!(detail["videoTopics"][0]["frameCount"], 8);
         assert_eq!(detail["videoTopics"][0]["isPrimary"], true);
+        assert_eq!(detail["videoTopics"][1]["topic"], "/cam_arm_l/color/video");
+        assert_eq!(detail["videoTopics"][1]["isPrimary"], false);
         assert!(store.query_episode_detail("missing").unwrap().is_none());
     }
 
