@@ -1564,7 +1564,7 @@ mod tests {
     #[test]
     fn decode_media_preserves_malformed_protobuf_error() {
         let error = decode_media(&[0x0a, 0x05, 1, 2], "image", "protobuf")
-            .expect_err("malformed protobuf should retain its decoder error");
+            .err().expect("malformed protobuf should retain its decoder error");
         assert!(error.to_string().contains("越界"));
     }
 
