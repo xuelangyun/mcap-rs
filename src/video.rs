@@ -140,9 +140,6 @@ fn probe_file(path: &str, topic: &str) -> anyhow::Result<ProbeResponse> {
             Err(error) => last_error = Some(error),
         }
     }
-    if frames_sent > 0 {
-        return Ok(());
-    }
     if matched == 0 {
         anyhow::bail!("Topic {topic} 中未找到任何视频消息");
     }
@@ -176,7 +173,7 @@ pub async fn play(Query(query): Query<VideoQuery>, headers: HeaderMap) -> Respon
     };
 
     if probe.mode == "mjpeg" {
-        let (sender, receiver) = tokio::sync::mpsc::channel(2);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
         let file_path = query.file;
         let topic = query.topic;
         tokio::task::spawn_blocking(move || {
@@ -242,6 +239,9 @@ fn stream_mjpeg_frames(
             Ok(None) => {}
             Err(error) => last_error = Some(error),
         }
+    }
+    if frames_sent > 0 {
+        return Ok(());
     }
     if matched == 0 {
         anyhow::bail!("Topic {topic} 中未找到任何视频消息");
@@ -1385,7 +1385,12 @@ mod tests {
             data: vec![0xff, 0xd8, 0xff, 0xd9],
         })).unwrap();
         drop(sender);
-        let response = serve_mjpeg_receiver(receiver);
+        let response = serve_mjpeg_receiver(receiver, Frame {
+            timestamp: 0,
+            mime: "image/jpeg",
+            codec: "jpeg",
+            data: vec![0xff, 0xd8, 0xff, 0xd9],
+        });
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("multipart/x-mixed-replace"));
         let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
