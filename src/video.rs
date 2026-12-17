@@ -116,7 +116,11 @@ fn probe_file(path: &str, topic: &str) -> anyhow::Result<ProbeResponse> {
             continue;
         }
         let schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
-        if let Some(media) = decode_media(&message.data, schema, &message.channel.message_encoding)? {
+        let media = match decode_media(&message.data, schema, &message.channel.message_encoding) {
+            Ok(media) => media,
+            Err(_) => continue,
+        };
+        if let Some(media) = media {
             let (mode, codec) = match media {
                 Media::Image(frame) => ("mjpeg", frame.codec),
                 Media::Video { codec, .. } => ("mp4", codec),
@@ -193,16 +197,17 @@ fn stream_mjpeg_frames(
             continue;
         }
         let schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
-        match decode_media(&message.data, schema, &message.channel.message_encoding)? {
-            Some(Media::Image(mut frame)) => {
+        count += 1;
+        match decode_media(&message.data, schema, &message.channel.message_encoding) {
+            Ok(Some(Media::Image(mut frame))) => {
                 frame.timestamp = message.log_time;
                 if sender.blocking_send(Ok(frame)).is_err() {
                     return Ok(());
                 }
-                count += 1;
             }
-            Some(Media::Video { codec, .. }) => anyhow::bail!("{codec} 视频 Topic 不能作为 MJPEG 图像流播放"),
-            None => {}
+            Ok(Some(Media::Video { codec, .. })) => anyhow::bail!("{codec} 视频 Topic 不能作为 MJPEG 图像流播放"),
+            Ok(None) => {}
+            Err(_) => {}
         }
     }
     if count == 0 {
@@ -328,20 +333,18 @@ fn decode_media(data: &[u8], schema: &str, encoding: &str) -> anyhow::Result<Opt
     }
     let enc = encoding.trim().to_ascii_lowercase();
     let schema = schema.trim().to_ascii_lowercase();
-    if enc == "protobuf" {
-        if let Ok(Some(media)) = decode_protobuf(data, &schema, 0) {
-            return Ok(Some(media));
-        }
+    let primary_error = if enc == "protobuf" {
+        decode_protobuf(data, &schema, 0).err()
     } else if enc == "cdr" || enc == "ros1msg" {
         if is_raw_image_schema(&schema) {
-            if let Ok(Some(frame)) = decode_ros_raw_image(data, enc == "cdr") {
-                return Ok(Some(Media::Image(frame)));
-            }
+            decode_ros_raw_image(data, enc == "cdr")
+                .map(|frame| frame.map(Media::Image)).err()
+        } else {
+            decode_ros_compressed(data, enc == "cdr", &schema).err()
         }
-        if let Ok(Some(media)) = decode_ros_compressed(data, enc == "cdr", &schema) {
-            return Ok(Some(media));
-        }
-    }
+    } else {
+        None
+    };
     if let Some(frame) = embedded_image_frame(data) {
         return Ok(Some(Media::Image(frame)));
     }
@@ -349,6 +352,9 @@ fn decode_media(data: &[u8], schema: &str, encoding: &str) -> anyhow::Result<Opt
         if let Some(codec) = infer_h26x(data) {
             return Ok(Some(Media::Video { codec, data: data.to_vec() }));
         }
+    }
+    if let Some(error) = primary_error {
+        return Err(error);
     }
     Ok(None)
 }
@@ -849,8 +855,8 @@ fn scan_video_metadata(path: &str, topic: &str) -> anyhow::Result<VideoMetadata>
             continue;
         }
         let schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
-        match decode_media(&message.data, schema, &message.channel.message_encoding)? {
-            Some(Media::Video { codec: found, data }) => {
+        match decode_media(&message.data, schema, &message.channel.message_encoding) {
+            Ok(Some(Media::Video { codec: found, data })) => {
                 if codec.is_some_and(|existing| existing != found) {
                     anyhow::bail!("同一 Topic 混合了 H.264/H.265 编码，拒绝生成错误 MP4");
                 }
@@ -893,8 +899,8 @@ fn scan_video_metadata(path: &str, topic: &str) -> anyhow::Result<VideoMetadata>
                 previous_timestamp = Some(message.log_time);
                 video_count += 1;
             }
-            Some(Media::Image(_)) => anyhow::bail!("同一 Topic 混合图像与视频消息，暂不支持混合播放"),
-            None => {}
+            Ok(Some(Media::Image(_))) => anyhow::bail!("同一 Topic 混合图像与视频消息，暂不支持混合播放"),
+            Ok(None) | Err(_) => {}
         }
     }
 
@@ -963,8 +969,8 @@ fn build_video_mp4(path: &str, topic: &str) -> anyhow::Result<(tempfile::NamedTe
             continue;
         }
         let schema = message.channel.schema.as_ref().map(|s| s.name.as_str()).unwrap_or("");
-        let Some(Media::Video { codec, data }) =
-            decode_media(&message.data, schema, &message.channel.message_encoding)?
+        let Ok(Some(Media::Video { codec, data })) =
+            decode_media(&message.data, schema, &message.channel.message_encoding)
         else {
             continue;
         };
