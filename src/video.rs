@@ -349,17 +349,21 @@ fn decode_media(data: &[u8], schema: &str, encoding: &str) -> anyhow::Result<Opt
     }
     let enc = encoding.trim().to_ascii_lowercase();
     let schema = schema.trim().to_ascii_lowercase();
-    let primary_error = if enc == "protobuf" {
-        decode_protobuf(data, &schema, 0).err()
+    let decoded = if enc == "protobuf" {
+        Some(decode_protobuf(data, &schema, 0))
     } else if enc == "cdr" || enc == "ros1msg" {
         if is_raw_image_schema(&schema) {
-            decode_ros_raw_image(data, enc == "cdr")
-                .map(|frame| frame.map(Media::Image)).err()
+            Some(decode_ros_raw_image(data, enc == "cdr").map(|frame| frame.map(Media::Image)))
         } else {
-            decode_ros_compressed(data, enc == "cdr", &schema).err()
+            Some(decode_ros_compressed(data, enc == "cdr", &schema))
         }
     } else {
         None
+    };
+    let primary_error = match decoded {
+        Some(Ok(Some(media))) => return Ok(Some(media)),
+        Some(Ok(None)) | None => None,
+        Some(Err(error)) => Some(error),
     };
     if let Some(frame) = embedded_image_frame(data) {
         return Ok(Some(Media::Image(frame)));
@@ -1555,6 +1559,13 @@ mod tests {
     fn classifies_length_prefixed_h264_payload() {
         let payload = [0, 0, 0, 2, 0x65, 0x88];
         assert_eq!(classify_video_payload(&payload, "h264", "video"), Some("h264"));
+    }
+
+    #[test]
+    fn decode_media_preserves_malformed_protobuf_error() {
+        let error = decode_media(&[0x0a, 0x05, 1, 2], "image", "protobuf")
+            .expect_err("malformed protobuf should retain its decoder error");
+        assert!(error.to_string().contains("越界"));
     }
 
     #[test]
