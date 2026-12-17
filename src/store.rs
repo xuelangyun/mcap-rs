@@ -1116,11 +1116,11 @@ impl Store {
         );
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(query_args.iter()), |row| {
-            let timestamp: i64 = row.get(19)?;
+            let timestamp: i64 = row.get(18)?;
             Ok(StatsEpisodeItem {
                 episode_id: row.get(0)?,
                 relative_path: row.get(1)?,
-                source_bucket: row.get(20)?,
+                source_bucket: row.get(19)?,
                 task_dir: row.get(2)?,
                 task_code: row.get(3)?,
                 task_name: row.get(4)?,
