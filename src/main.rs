@@ -1,5 +1,7 @@
 #![recursion_limit = "256"]
 
+mod uploader;
+
 mod scanner;
 mod discover;
 mod store;
