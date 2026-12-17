@@ -246,8 +246,6 @@ fn write_chart_sheet(workbook: &mut Workbook, rows: &[DailyOperatorRow], spans: 
 fn write_episodes_sheet(
     workbook: &mut Workbook,
     header: &Format,
-    duration: &Format,
-    seconds: &Format,
     text: &Format,
     integer: &Format,
     warning: &Format,
