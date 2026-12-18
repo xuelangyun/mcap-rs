@@ -199,11 +199,16 @@ pub fn inspect(directory: &Path) -> Value {
 
     // Keep the raw file text even when JSON decoding fails. Go's QC snapshot
     // distinguishes "file exists but malformed" from "file does not exist".
-    let (record, record_raw) = read_json_with_raw(&directory.join("qc_record.json"), &mut errors);
-    let (meta, meta_raw) = read_json_with_raw(&directory.join("meta.json"), &mut errors);
-    let (receipt, receipt_raw) = read_json_with_raw(&directory.join(".qc_upload.json"), &mut errors);
+    let (mut record, record_raw) = read_json_with_raw(&directory.join("qc_record.json"), &mut errors);
+    let (mut meta, meta_raw) = read_json_with_raw(&directory.join("meta.json"), &mut errors);
+    let (mut receipt, receipt_raw) = read_json_with_raw(&directory.join(".qc_upload.json"), &mut errors);
 
     validate_metadata_types(record.as_ref(), meta.as_ref(), receipt.as_ref(), &mut errors);
+    // Go json.Unmarshal into a typed struct rejects the whole file when any known
+    // field has the wrong type. Keep the raw text, but do not consume partial fields.
+    if errors.iter().any(|error| error.starts_with("解析 qc_record.json")) { record = None; }
+    if errors.iter().any(|error| error.starts_with("解析 meta.json")) { meta = None; }
+    if errors.iter().any(|error| error.starts_with("解析 .qc_upload.json")) { receipt = None; }
     let record_fields = raw_json_fields(record_raw.as_deref());
     let meta_fields = raw_json_fields(meta_raw.as_deref());
 
@@ -384,6 +389,37 @@ mod tests {
         assert_eq!(value["qcStatus"], "fail");
         assert_eq!(value["qcStatusSource"], "fail_dir");
         assert_eq!(value["isInFailDir"], true);
+    }
+
+    #[test]
+    fn rejects_partial_fields_when_known_json_types_are_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("qc_record.json"),
+            r#"{"status":"pass","inspector":42}"#,
+        ).unwrap();
+        fs::write(
+            dir.path().join("meta.json"),
+            r#"{"task-id":"meta-task","collector":{"username":"worker"}}"#,
+        ).unwrap();
+        fs::write(
+            dir.path().join(".qc_upload.json"),
+            r#"{"status":"complete","uploadId":"u1","prefix":"p1","identity":{"size":"123"}}"#,
+        ).unwrap();
+
+        let value = inspect(dir.path());
+        assert_eq!(value["qcStatus"], "pending");
+        assert_eq!(value["taskId"], "meta-task");
+        assert_eq!(value["inspectorId"], "");
+        assert_eq!(value["collectorUsername"], "worker");
+        assert_eq!(value["uploaded"], false);
+        assert_eq!(value["hasQcRecord"], true);
+        assert_eq!(value["hasMetaJson"], true);
+        assert_eq!(value["hasUploadReceipt"], true);
+        assert_eq!(value["qcRecord"], Value::Null);
+        assert_eq!(value["uploadReceipt"], Value::Null);
+        assert!(value["metadataParseError"].as_str().unwrap().contains("字段 inspector 类型错误"));
+        assert!(value["metadataParseError"].as_str().unwrap().contains("字段 size 类型错误"));
     }
 
     #[test]
