@@ -389,6 +389,46 @@ pub fn read_upload_receipt(directory: &Path, final_file: &Path) -> Result<Option
     Ok(Some(receipt))
 }
 
+pub fn write_upload_receipt(
+    directory: &Path,
+    final_file: &Path,
+    upload_id: &str,
+    prefix: &str,
+    completed_at: &str,
+) -> Result<UploadReceipt> {
+    if upload_id.trim().is_empty() {
+        bail!("云端上传 ID 为空，不能写入上传回执");
+    }
+    if !valid_upload_prefix(prefix) {
+        bail!("云端返回的 OSS 前缀无效，拒绝写入上传回执");
+    }
+    let identity = compute_recording_identity(directory, final_file)?;
+    let receipt = UploadReceipt {
+        status: "complete".to_owned(),
+        upload_id: upload_id.to_owned(),
+        prefix: prefix.to_owned(),
+        completed_at: if completed_at.trim().is_empty() {
+            // Cloud completion timestamp is authoritative; an absent value is retained as empty.
+            String::new()
+        } else {
+            completed_at.to_owned()
+        },
+        identity,
+    };
+    let path = directory.join(UPLOAD_RECEIPT_FILE);
+    let mut temp = tempfile::NamedTempFile::new_in(directory)
+        .context("创建上传回执临时文件失败")?;
+    serde_json::to_writer_pretty(&mut temp, &receipt)
+        .context("序列化上传回执失败")?;
+    use std::io::Write;
+    temp.write_all(b"\\n").context("写入上传回执换行失败")?;
+    temp.as_file().sync_all().context("同步上传回执失败")?;
+    temp.persist(&path)
+        .map_err(|error| error.error)
+        .context("保存上传回执失败")?;
+    Ok(receipt)
+}
+
 pub fn manifest_equal(left: &[ManifestEntry], right: &[ManifestEntry]) -> bool {
     left == right
 }
@@ -397,6 +437,22 @@ pub fn manifest_equal(left: &[ManifestEntry], right: &[ManifestEntry]) -> bool {
 mod tests {
     use super::*;
     use std::{io::Write, sync::atomic::AtomicBool};
+
+    #[test]
+    fn writes_and_validates_upload_receipt_atomically() {
+        let temp = tempfile::tempdir().unwrap();
+        let final_file = temp.path().join("data.FIN.mcap");
+        std::fs::write(&final_file, b"mcap payload").unwrap();
+        let receipt = write_upload_receipt(
+            temp.path(),
+            &final_file,
+            "upload-1",
+            "supplier/task/episode/",
+            "2026-12-18T06:00:00Z",
+        ).unwrap();
+        assert_eq!(receipt.status, "complete");
+        assert_eq!(read_upload_receipt(temp.path(), &final_file).unwrap(), Some(receipt));
+    }
 
     #[test]
     fn validates_two_level_episode_id() {
