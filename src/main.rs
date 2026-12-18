@@ -196,10 +196,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/upload/library/scan", post(upload_library_scan))
         .route("/api/upload/settings", get(get_upload_settings).post(update_upload_settings))
         .route("/api/upload/cloud", get(get_cloud_state))
-        .route("/api/upload/cloud/refresh", post(refresh_cloud_state))
-        .route("/api/upload/cloud/login", post(cloud_login))
-        .route("/api/upload/cloud/register", post(cloud_register))
-        .route("/api/upload/cloud/logout", post(cloud_logout))
+        .route("/api/upload/auth/refresh", post(refresh_cloud_state))
+        .route("/api/upload/auth/login", post(cloud_login))
+        .route("/api/upload/auth/register", post(cloud_register))
+        .route("/api/upload/auth/logout", post(cloud_logout))
         .route("/api/stats/overview", get(stats_overview))
         .route("/api/stats/schedules", get(stats_schedules).put(put_stats_schedules))
         .route("/api/stats/schedules/import", post(import_stats_schedules))
@@ -479,7 +479,7 @@ async fn refresh_cloud_state(State(state): State<StateData>) -> impl IntoRespons
     let settings = state.upload_settings.get();
     match state.cloud_auth.refresh(&settings.api_url, &settings.client_version).await {
         Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
-        Err(error) => (StatusCode::SERVICE_UNAVAILABLE, Json(ApiError { error: error.to_string() })).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(ApiError { error: error.to_string() })).into_response(),
     }
 }
 
