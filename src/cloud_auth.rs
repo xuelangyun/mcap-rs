@@ -62,6 +62,8 @@ pub struct CloudPolicy {
     #[serde(default)]
     pub latest_version: String,
     #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
     pub lease_seconds: f64,
     #[serde(default)]
     pub automatic_acceptance: bool,
@@ -93,12 +95,16 @@ pub struct DeviceCredential {
 pub struct CloudAuthSnapshot {
     pub configured: bool,
     pub api_url: String,
+    #[serde(default)]
+    pub app_version: String,
     pub online: bool,
     pub logged_in: bool,
     pub session: Option<CloudUser>,
     pub statistics: Option<CloudStatistics>,
     #[serde(rename = "connectionWarning")]
     pub warning: String,
+    #[serde(default)]
+    pub sync_error: String,
     pub locked: bool,
     pub lock_reason: String,
     pub policy: Option<CloudPolicy>,
@@ -272,6 +278,7 @@ struct AuthState {
     tasks: Vec<serde_json::Value>,
     items: Vec<serde_json::Value>,
     bootstrapped_at: Option<Instant>,
+    app_version: String,
 }
 
 pub struct CloudAuthClient {
@@ -298,6 +305,7 @@ impl CloudAuthClient {
             tasks: Vec::new(),
             items: Vec::new(),
             bootstrapped_at: None,
+            app_version: String::new(),
         };
         match fs::read(&device_path) {
             Ok(bytes) => {
@@ -336,11 +344,13 @@ impl CloudAuthClient {
         CloudAuthSnapshot {
             configured: !api_url.trim().is_empty(),
             api_url: api_url.to_owned(),
+            app_version: state.app_version.clone(),
             online: state.online,
             logged_in: state.device.as_ref().is_some_and(|d| !d.token.is_empty()),
             session: state.device.as_ref().map(|d| d.user.clone()),
             statistics: state.statistics.clone(),
             warning: state.warning.clone(),
+            sync_error: String::new(),
             locked: state.locked,
             lock_reason: state.lock_reason.clone(),
             policy: state.policy.clone(),
@@ -543,7 +553,8 @@ impl CloudAuthClient {
             return Ok(self.snapshot(api_url));
         };
         let token = {
-            let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.app_version = app_version.to_owned();
             state.device.as_ref().map(|device| device.token.clone())
         };
         let policy: CloudPolicy = self.request(
