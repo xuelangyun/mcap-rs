@@ -374,6 +374,11 @@ mod tests {
 
 
     #[test]
+    fn formats_capture_time_like_go_unix_timestamp() {
+        assert_eq!(format_unix_ns(1_700_000_000_123_456_789), "1700000000.123456789");
+    }
+
+    #[test]
     fn invalid_qc_marker_keeps_episode_visible_as_pending() {
         let temp = tempfile::tempdir().unwrap();
         let task_dir = temp.path().join("task");
