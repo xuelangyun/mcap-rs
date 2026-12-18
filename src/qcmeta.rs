@@ -558,13 +558,16 @@ mod tests {
         assert_eq!(value["qcStatus"], "pending");
         assert_eq!(value["taskId"], "");
         assert_eq!(value["inspectorUsername"], "");
-        assert_eq!(value["qcStartTimeNs"], "1760000000000000000");
-        assert_eq!(value["qcIncompleteFieldsJson"], r#"[ "field_a", { "field_b" : 2 } ]"#);
-        assert_eq!(value["qcSelectedItemsJson"], r#"{ "items" : [ 1, 2 ] }"#);
+        // Go only copies fields from the typed struct when json.Unmarshal succeeds.
+        // A type error invalidates all structured fields from that file, including
+        // json.RawMessage fields; the original raw file text remains available.
+        assert_eq!(value["qcStartTimeNs"], "");
+        assert_eq!(value["qcIncompleteFieldsJson"], "");
+        assert_eq!(value["qcSelectedItemsJson"], "");
         assert_eq!(value["deviceSn"], "");
         assert_eq!(value["taskName"], "");
-        assert_eq!(value["collectionItemsJson"], r#"[ "cup", { "count" : 2 } ]"#);
-        assert_eq!(value["versionsJson"], r#"{ "app" : [ 1, 2 ] }"#);
+        assert_eq!(value["collectionItemsJson"], "");
+        assert_eq!(value["versionsJson"], "");
         let errors = value["metadataParseError"].as_str().unwrap();
         assert!(errors.contains("qc_record.json"));
         assert!(errors.contains("字段 status"));
