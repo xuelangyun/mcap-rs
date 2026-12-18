@@ -334,6 +334,58 @@ pub fn scan_upload_library(raw_root: &Path) -> Result<LibrarySnapshot> {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn invalid_qc_marker_keeps_episode_visible_as_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        let task_dir = temp.path().join("task");
+        let episode_dir = task_dir.join("uuid");
+        fs::create_dir_all(&episode_dir).unwrap();
+        let fin = episode_dir.join("record.FIN.mcap");
+        fs::write(&fin, b"not an mcap file").unwrap();
+        fs::write(episode_dir.join(FAIL_MARKER), b"invalid non-empty marker").unwrap();
+
+        let row = build_row(temp.path(), "task", "uuid", &episode_dir, &[fin], false).unwrap();
+        assert_eq!(row.status, "pending");
+        assert!(row.error.contains("质检标记读取失败"));
+        assert!(!row.uploaded);
+    }
+
+    #[test]
+    fn upload_receipt_only_marks_pass_rows_as_uploaded() {
+        let temp = tempfile::tempdir().unwrap();
+        let task_dir = temp.path().join("task");
+        let episode_dir = task_dir.join("uuid");
+        fs::create_dir_all(&episode_dir).unwrap();
+        let fin = episode_dir.join("record.FIN.mcap");
+        fs::write(&fin, b"not an mcap file").unwrap();
+        let metadata = fs::metadata(&fin).unwrap();
+        let mtime_ms = metadata
+            .modified().unwrap()
+            .duration_since(UNIX_EPOCH).unwrap()
+            .as_nanos() as f64 / 1_000_000.0;
+        let receipt = serde_json::json!({
+            "status": "complete",
+            "uploadId": "upload-1",
+            "prefix": "supplier/task/uuid/",
+            "completedAt": "2026-12-18T00:00:00Z",
+            "identity": {
+                "finalFile": "record.FIN.mcap",
+                "size": metadata.len(),
+                "mtimeMs": mtime_ms,
+                "recordSha256": null
+            }
+        });
+        fs::write(episode_dir.join(crate::uploader::UPLOAD_RECEIPT_FILE), receipt.to_string()).unwrap();
+
+        let pending = build_row(temp.path(), "task", "uuid", &episode_dir, &[fin.clone()], false).unwrap();
+        assert!(!pending.uploaded);
+
+        fs::write(episode_dir.join(PASS_MARKER), b"").unwrap();
+        let passed = build_row(temp.path(), "task", "uuid", &episode_dir, &[fin], false).unwrap();
+        assert!(passed.uploaded);
+    }
+
     #[test]
     fn resolves_data_original_and_rejects_fail_data() {
         let temp = tempfile::tempdir().unwrap();
