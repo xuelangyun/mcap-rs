@@ -143,3 +143,102 @@ pub fn read_recording_timing(path: &Path) -> Result<RecordingTiming> {
     }
     selected.ok_or_else(|| anyhow::anyhow!("MCAP 没有消息时间，无法填写真实采集起止时间"))
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    fn record(op: u8, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![op];
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    fn make_file(data_records: &[u8], summary_records: &[u8], summary_start: u64) -> NamedTempFile {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(MAGIC).unwrap();
+        file.write_all(data_records).unwrap();
+        if !summary_records.is_empty() {
+            file.write_all(summary_records).unwrap();
+        }
+        let mut footer = Vec::with_capacity(FOOTER_SIZE as usize);
+        footer.push(2);
+        footer.extend_from_slice(&20u64.to_le_bytes());
+        footer.extend_from_slice(&summary_start.to_le_bytes());
+        footer.extend_from_slice(&0u64.to_le_bytes());
+        footer.extend_from_slice(&0u32.to_le_bytes());
+        footer.extend_from_slice(MAGIC);
+        assert_eq!(footer.len(), FOOTER_SIZE as usize);
+        file.write_all(&footer).unwrap();
+        file.flush().unwrap();
+        file
+    }
+
+    #[test]
+    fn reads_statistics_timing_and_prefers_it_over_chunk_index() {
+        let mut statistics = vec![0u8; 46];
+        statistics[0..8].copy_from_slice(&1u64.to_le_bytes());
+        // Keep these offsets aligned with the Go implementation's MCAP Inspector parser.
+        statistics[26..34].copy_from_slice(&1_700_000_000_000_000_000u64.to_le_bytes());
+        statistics[34..42].copy_from_slice(&1_700_000_005_500_000_000u64.to_le_bytes());
+
+        let mut chunk_index = vec![0u8; 32];
+        chunk_index[0..8].copy_from_slice(&10u64.to_le_bytes());
+        chunk_index[8..16].copy_from_slice(&20u64.to_le_bytes());
+
+        let mut summary = record(8, &chunk_index);
+        summary.extend(record(11, &statistics));
+        let file = make_file(&[], &summary, 8);
+        let timing = read_recording_timing(file.path()).unwrap();
+
+        assert_eq!(timing.start_ns, 1_700_000_000_000_000_000);
+        assert_eq!(timing.end_ns, 1_700_000_005_500_000_000);
+        assert_eq!(timing.source, "statistics");
+    }
+
+    #[test]
+    fn falls_back_to_chunk_index_bounds() {
+        let mut first = vec![0u8; 32];
+        first[0..8].copy_from_slice(&100u64.to_le_bytes());
+        first[8..16].copy_from_slice(&200u64.to_le_bytes());
+        let mut second = vec![0u8; 32];
+        second[0..8].copy_from_slice(&50u64.to_le_bytes());
+        second[8..16].copy_from_slice(&250u64.to_le_bytes());
+        let mut summary = record(8, &first);
+        summary.extend(record(8, &second));
+
+        let file = make_file(&[], &summary, 8);
+        let timing = read_recording_timing(file.path()).unwrap();
+        assert_eq!((timing.start_ns, timing.end_ns), (50, 250));
+        assert_eq!(timing.source, "chunk-index");
+    }
+
+    #[test]
+    fn falls_back_to_message_records_when_summary_is_absent() {
+        let mut message = vec![0u8; 22];
+        message[6..14].copy_from_slice(&123_456u64.to_le_bytes());
+        let mut later_message = vec![0u8; 22];
+        later_message[6..14].copy_from_slice(&789_012u64.to_le_bytes());
+        let mut records = record(5, &message);
+        records.extend(record(5, &later_message));
+        records.extend(record(15, &[]));
+
+        let file = make_file(&records, &[], 0);
+        let timing = read_recording_timing(file.path()).unwrap();
+        assert_eq!((timing.start_ns, timing.end_ns), (123_456, 789_012));
+        assert_eq!(timing.source, "data-records");
+    }
+
+    #[test]
+    fn rejects_invalid_footer() {
+        let file = make_file(&[], &[], 0);
+        let mut bytes = std::fs::read(file.path()).unwrap();
+        bytes[bytes.len() - FOOTER_SIZE as usize] = 0;
+        std::fs::write(file.path(), bytes).unwrap();
+        assert!(read_recording_timing(file.path()).is_err());
+    }
+}
