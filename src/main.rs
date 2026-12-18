@@ -2,6 +2,7 @@
 
 mod uploader;
 mod uploader_library;
+mod upload_settings;
 
 mod scanner;
 mod discover;
@@ -40,6 +41,7 @@ struct StateData {
     workers: usize,
     stop: Arc<Notify>,
     store: Arc<store::Store>,
+    upload_settings: Arc<upload_settings::UploadSettingsStore>,
 }
 
 #[derive(Serialize)]
@@ -169,12 +171,26 @@ async fn main() -> anyhow::Result<()> {
 
     let store = Arc::new(store::Store::open(&db_path)?);
     eprintln!("SQLite 统计数据库: {}", store.path());
+    let upload_state_dir = Path::new(&db_path)
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("mcap-time-upload");
+    let upload_settings = Arc::new(upload_settings::UploadSettingsStore::open(
+        upload_state_dir.join("upload-settings.json"),
+    )?);
     let stop = Arc::new(Notify::new());
-    let state = StateData { root, workers: workers.max(1), stop: stop.clone(), store };
+    let state = StateData {
+        root,
+        workers: workers.max(1),
+        stop: stop.clone(),
+        store,
+        upload_settings,
+    };
     let app = Router::new()
         .route("/api/config", get(config))
         .route("/api/scan", post(scan))
         .route("/api/upload/library/scan", post(upload_library_scan))
+        .route("/api/upload/settings", get(get_upload_settings).post(update_upload_settings))
         .route("/api/stats/overview", get(stats_overview))
         .route("/api/stats/schedules", get(stats_schedules).put(put_stats_schedules))
         .route("/api/stats/schedules/import", post(import_stats_schedules))
@@ -429,6 +445,24 @@ fn scan_response_root_path(
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>()
             .join("; ")
+    }
+}
+
+async fn get_upload_settings(State(state): State<StateData>) -> impl IntoResponse {
+    Json(state.upload_settings.get())
+}
+
+async fn update_upload_settings(
+    State(state): State<StateData>,
+    Json(request): Json<upload_settings::UploadSettings>,
+) -> impl IntoResponse {
+    match state.upload_settings.update(request) {
+        Ok(settings) => (StatusCode::OK, Json(settings)).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError { error: error.to_string() }),
+        )
+            .into_response(),
     }
 }
 
