@@ -196,6 +196,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/upload/library/scan", post(upload_library_scan))
         .route("/api/upload/settings", get(get_upload_settings).post(update_upload_settings))
         .route("/api/upload/cloud", get(get_cloud_state))
+        .route("/api/upload/state", get(get_upload_state))
         .route("/api/upload/auth/refresh", post(refresh_cloud_state))
         .route("/api/upload/auth/login", post(cloud_login))
         .route("/api/upload/auth/register", post(cloud_register))
@@ -468,6 +469,14 @@ struct CloudRegisterRequest {
     username: String,
     password: String,
     supplier: String,
+}
+
+async fn get_upload_state(State(state): State<StateData>) -> impl IntoResponse {
+    let settings = state.upload_settings.get();
+    Json(serde_json::json!({
+        "cloud": state.cloud_auth.snapshot(&settings.api_url),
+        "settings": settings,
+    }))
 }
 
 async fn get_cloud_state(State(state): State<StateData>) -> impl IntoResponse {
