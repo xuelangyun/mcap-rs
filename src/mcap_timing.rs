@@ -237,7 +237,8 @@ mod tests {
     fn rejects_invalid_footer() {
         let file = make_file(&[], &[], 0);
         let mut bytes = std::fs::read(file.path()).unwrap();
-        bytes[bytes.len() - FOOTER_SIZE as usize] = 0;
+        let footer_start = bytes.len() - FOOTER_SIZE as usize;
+        bytes[footer_start] = 0;
         std::fs::write(file.path(), bytes).unwrap();
         assert!(read_recording_timing(file.path()).is_err());
     }
