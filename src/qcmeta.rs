@@ -123,46 +123,6 @@ fn validate_i64_field(value: &Value, file: &str, field: &str, errors: &mut Vec<S
     }
 }
 
-fn validate_metadata_types(
-    record: Option<&Value>,
-    meta: Option<&Value>,
-    receipt: Option<&Value>,
-    errors: &mut Vec<String>,
-) {
-    if let Some(value) = record {
-        validate_string_fields(value, "qc_record.json", &[
-            "schema_version", "episode_uuid", "status", "inspection_started_at",
-            "inspection_updated_at", "inspection_ended_at", "timing_source",
-            "task_id", "source_recording_id",
-        ], errors);
-        validate_account_field(value, "qc_record.json", "inspector", errors);
-        validate_account_field(value, "qc_record.json", "collector", errors);
-        validate_number_field(value, "qc_record.json", "collection_duration_seconds", errors);
-    }
-    if let Some(value) = meta {
-        validate_string_fields(value, "meta.json", &[
-            "device_sn", "robot-id", "robot_model", "device_kit_id", "software_baseline",
-            "sop_version", "task_list_version", "city", "state_province", "country",
-            "task-id", "task_name", "task_instruction", "task_variation", "environment-id",
-            "scene_name", "operator-id", "source_recording_id",
-        ], errors);
-        validate_account_field(value, "meta.json", "collector", errors);
-    }
-    if let Some(value) = receipt {
-        validate_string_fields(value, ".qc_upload.json", &[
-            "status", "uploadId", "prefix", "completedAt",
-        ], errors);
-        match value.get("identity") {
-            None | Some(Value::Null) => {}
-            Some(identity @ Value::Object(_)) => {
-                validate_string_fields(identity, ".qc_upload.json", &["finalFile", "recordSha256"], errors);
-                validate_i64_field(identity, ".qc_upload.json", "size", errors);
-            }
-            Some(_) => errors.push("解析 .qc_upload.json 失败: 字段 identity 类型错误，期望对象".into()),
-        }
-    }
-}
-
 fn marker(path: &Path, warnings: &mut Vec<String>) -> bool {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
