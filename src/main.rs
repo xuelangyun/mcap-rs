@@ -62,6 +62,11 @@ struct ScanRequest {
     save_to_db: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct UploadLibraryScanRequest {
+    path: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ScanApiResponse {
@@ -168,6 +173,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/api/config", get(config))
         .route("/api/scan", post(scan))
+        .route("/api/upload/library/scan", post(upload_library_scan))
         .route("/api/stats/overview", get(stats_overview))
         .route("/api/stats/schedules", get(stats_schedules).put(put_stats_schedules))
         .route("/api/stats/schedules/import", post(import_stats_schedules))
@@ -422,6 +428,23 @@ fn scan_response_root_path(
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>()
             .join("; ")
+    }
+}
+
+async fn upload_library_scan(Json(request): Json<UploadLibraryScanRequest>) -> impl IntoResponse {
+    let path = PathBuf::from(request.path);
+    match tokio::task::spawn_blocking(move || uploader_library::scan_upload_library(&path)).await {
+        Ok(Ok(snapshot)) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError { error: error.to_string() }),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: format!("上传目录扫描任务失败: {error}") }),
+        )
+            .into_response(),
     }
 }
 
