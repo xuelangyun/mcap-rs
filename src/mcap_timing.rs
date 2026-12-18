@@ -186,7 +186,8 @@ mod tests {
         statistics[26..34].copy_from_slice(&1_700_000_000_000_000_000u64.to_le_bytes());
         statistics[34..42].copy_from_slice(&1_700_000_005_500_000_000u64.to_le_bytes());
 
-        let mut chunk_index = vec![0u8; 32];
+        let mut chunk_index = vec![0u8; 36];
+        chunk_index[32..36].copy_from_slice(&0u32.to_le_bytes());
         chunk_index[0..8].copy_from_slice(&10u64.to_le_bytes());
         chunk_index[8..16].copy_from_slice(&20u64.to_le_bytes());
 
@@ -202,10 +203,12 @@ mod tests {
 
     #[test]
     fn falls_back_to_chunk_index_bounds() {
-        let mut first = vec![0u8; 32];
+        let mut first = vec![0u8; 36];
+        first[32..36].copy_from_slice(&0u32.to_le_bytes());
         first[0..8].copy_from_slice(&100u64.to_le_bytes());
         first[8..16].copy_from_slice(&200u64.to_le_bytes());
-        let mut second = vec![0u8; 32];
+        let mut second = vec![0u8; 36];
+        second[32..36].copy_from_slice(&0u32.to_le_bytes());
         second[0..8].copy_from_slice(&50u64.to_le_bytes());
         second[8..16].copy_from_slice(&250u64.to_le_bytes());
         let mut summary = record(8, &first);
