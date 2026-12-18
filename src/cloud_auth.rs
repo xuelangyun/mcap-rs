@@ -344,7 +344,7 @@ impl CloudAuthClient {
                 .unwrap_or_else(|| required.clone())
         };
         let outdated = compare_semver(app_version, required).is_some_and(|cmp| cmp == std::cmp::Ordering::Less)
-            || compare_semver(app_version, &latest).is_some_and(|cmp| cmp < 0);
+            || compare_semver(app_version, &latest).is_some_and(|cmp| cmp == std::cmp::Ordering::Less);
         {
             let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             state.online = true;
