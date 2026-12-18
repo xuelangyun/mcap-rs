@@ -619,7 +619,7 @@ struct UploadRootRequest {
 
 fn upload_state_response(
     state: &StateData,
-    library: upload_library_store::LibrarySnapshot,
+    library: uploader_library::LibrarySnapshot,
 ) -> impl IntoResponse {
     let settings = state.upload_settings.get();
     Json(serde_json::json!({
