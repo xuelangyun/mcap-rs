@@ -360,12 +360,14 @@ impl CloudAuthClient {
                     "云端已停用当前设备，请联系管理员。".to_owned()
                 };
                 state.warning.clear();
+                drop(state);
                 return Ok(self.snapshot(api_url));
             }
             if token.is_none() {
                 state.locked = true;
                 state.lock_reason = "请登录或注册质检账号后继续。".to_owned();
                 state.warning.clear();
+                drop(state);
                 return Ok(self.snapshot(api_url));
             }
         }
@@ -400,6 +402,7 @@ impl CloudAuthClient {
         state.locked = false;
         state.lock_reason.clear();
         state.warning.clear();
+        drop(state);
         Ok(self.snapshot(api_url))
     }
 
