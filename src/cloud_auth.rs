@@ -77,7 +77,7 @@ struct RegisterRequest<'a> {
     supplier: &'a str,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct StoredDeviceFile {
     credential: String,
 }
