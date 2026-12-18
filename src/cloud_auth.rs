@@ -611,6 +611,37 @@ mod tests {
     }
 
     #[test]
+    fn upload_status_payload_matches_cloud_api_contract() {
+        let request = UploadStatusRequest {
+            sources: vec![UploadStatusSource {
+                source_id: "task/episode".to_owned(),
+                identity: RecordingIdentity {
+                    final_file: "capture.FIN.mcap".to_owned(),
+                    size: 1024,
+                    mtime_ms: 1_700_000_000_123.0,
+                    record_sha256: None,
+                },
+            }],
+        };
+        let value = serde_json::to_value(request).unwrap();
+        assert_eq!(value["sources"][0]["sourceId"], "task/episode");
+        assert_eq!(value["sources"][0]["identity"]["finalFile"], "capture.FIN.mcap");
+        assert_eq!(value["sources"][0]["identity"]["recordSha256"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn cloud_policy_decodes_go_compatibility_fields() {
+        let policy: CloudPolicy = serde_json::from_value(serde_json::json!({
+            "locked": false,
+            "requiredVersion": "1.2.19",
+            "automaticAcceptance": true,
+            "suppliers": [{"name": "Supplier A", "abbr": "SA"}]
+        })).unwrap();
+        assert!(policy.automatic_acceptance);
+        assert_eq!(policy.suppliers[0].abbr, "SA");
+    }
+
+    #[test]
     fn compares_three_part_cloud_versions() {
         assert_eq!(compare_semver("1.2.19", "1.2.20"), Some(std::cmp::Ordering::Less));
         assert_eq!(compare_semver("1.3.0", "1.2.99"), Some(std::cmp::Ordering::Greater));
