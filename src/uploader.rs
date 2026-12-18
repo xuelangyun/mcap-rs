@@ -82,7 +82,7 @@ impl HashCache {
     }
 
     fn get(&self, path: &Path, identity: &FileIdentity) -> Option<String> {
-        let mut entries = self.entries.lock().ok()?;
+        let entries = self.entries.lock().ok()?;
         let (cached_identity, hash) = entries.get(path)?;
         if cached_identity != identity {
             return None;
