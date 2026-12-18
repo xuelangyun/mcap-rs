@@ -156,6 +156,73 @@ pub struct CloudReviewRecord {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudManifestEntry {
+    pub path: String,
+    pub size: i64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadAuthorizeRequest {
+    pub review_id: String,
+    pub relative_directory: String,
+    pub manifest: Vec<CloudManifestEntry>,
+    pub resume: bool,
+    pub meta: serde_json::Value,
+    pub metadata_policy: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StsCredentials {
+    pub access_key_id: String,
+    pub access_key_secret: String,
+    pub security_token: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadAuthorizeResponse {
+    pub status: String,
+    pub upload_id: String,
+    pub bucket: String,
+    pub region: String,
+    pub endpoint: String,
+    pub prefix: String,
+    pub resumed: bool,
+    pub completed_at: String,
+    pub credentials: Option<StsCredentials>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadCompleteResponse {
+    pub ok: bool,
+    pub upload: Option<UploadCompleteInfo>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadCompleteInfo {
+    pub upload_id: String,
+    pub completed_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadProgressReport {
+    pub source_id: String,
+    pub upload_id: String,
+    pub status: String,
+    pub progress: f64,
+    pub transferred_bytes: i64,
+    pub total_bytes: i64,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UploadStatusResponse {
     #[serde(default)]
     pub uploads: Vec<UploadStatusConfirmed>,
@@ -338,6 +405,60 @@ impl CloudAuthClient {
             "/api/uploads/status",
             Some(&token),
             Some(serde_json::to_value(request)?),
+        ).await
+    }
+
+    pub async fn authorize_upload(
+        &self,
+        api_url: &str,
+        app_version: &str,
+        request: UploadAuthorizeRequest,
+    ) -> Result<UploadAuthorizeResponse> {
+        let token = {
+            let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.device.as_ref().map(|device| device.token.clone())
+        }.context("请先登录云端账号。")?;
+        self.request(
+            api_url, app_version, Method::POST, "/api/uploads/authorize",
+            Some(&token), Some(serde_json::to_value(request)?),
+        ).await
+    }
+
+    pub async fn complete_upload(
+        &self,
+        api_url: &str,
+        app_version: &str,
+        upload_id: &str,
+        resume: bool,
+    ) -> Result<UploadCompleteResponse> {
+        if upload_id.trim().is_empty()
+            || !upload_id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        {
+            bail!("云端上传 ID 格式无效。");
+        }
+        let token = {
+            let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.device.as_ref().map(|device| device.token.clone())
+        }.context("请先登录云端账号。")?;
+        self.request(
+            api_url, app_version, Method::POST, &format!("/api/uploads/{upload_id}/complete"),
+            Some(&token), Some(serde_json::json!({ "resume": resume })),
+        ).await
+    }
+
+    pub async fn report_upload_progress(
+        &self,
+        api_url: &str,
+        app_version: &str,
+        report: UploadProgressReport,
+    ) -> Result<serde_json::Value> {
+        let token = {
+            let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.device.as_ref().map(|device| device.token.clone())
+        }.context("请先登录云端账号。")?;
+        self.request(
+            api_url, app_version, Method::POST, "/api/uploads/progress",
+            Some(&token), Some(serde_json::to_value(report)?),
         ).await
     }
 
