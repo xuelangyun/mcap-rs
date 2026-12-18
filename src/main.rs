@@ -196,6 +196,29 @@ async fn main() -> anyhow::Result<()> {
         cloud_auth,
         upload_library,
     };
+
+    // Keep the cloud policy lease fresh while the app is running, matching Go's
+    // short refresh cadence without allowing overlapping refresh requests.
+    {
+        let cloud = state.cloud_auth.clone();
+        let settings = state.upload_settings.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3));
+            let mut ticks = 0u64;
+            loop {
+                ticker.tick().await;
+                ticks += 1;
+                let current = settings.get();
+                if current.api_url.trim().is_empty() {
+                    continue;
+                }
+                let snapshot = cloud.snapshot(&current.api_url);
+                if snapshot.logged_in || ticks % 5 == 0 {
+                    let _ = cloud.refresh(&current.api_url, &current.client_version).await;
+                }
+            }
+        });
+    }
     let app = Router::new()
         .route("/api/config", get(config))
         .route("/api/scan", post(scan))
