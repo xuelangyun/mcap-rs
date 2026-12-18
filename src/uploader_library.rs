@@ -64,8 +64,8 @@ pub struct EpisodeRow {
     pub status: String,
     pub uploaded: bool,
     pub duration_seconds: f64,
-    pub start_time_ns: String,
-    pub end_time_ns: String,
+    pub start_time_unix: String,
+    pub end_time_unix: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
 }
@@ -88,6 +88,10 @@ pub struct LibrarySnapshot {
     pub directories: Vec<UploadDirectorySummary>,
     pub warnings: Vec<String>,
     pub episodes: Vec<EpisodeRow>,
+}
+
+fn format_unix_ns(ns: u64) -> String {
+    format!("{}.{:09}", ns / 1_000_000_000, ns % 1_000_000_000)
 }
 
 fn ignored_dir(name: &str) -> bool {
@@ -255,8 +259,8 @@ fn build_row(
         status,
         uploaded,
         duration_seconds: timing.as_ref().map_or(0.0, |v| (v.end_ns - v.start_ns) as f64 / 1e9),
-        start_time_ns: timing.as_ref().map_or_else(String::new, |v| v.start_ns.to_string()),
-        end_time_ns: timing.as_ref().map_or_else(String::new, |v| v.end_ns.to_string()),
+        start_time_unix: timing.as_ref().map_or_else(String::new, |v| format_unix_ns(v.start_ns)),
+        end_time_unix: timing.as_ref().map_or_else(String::new, |v| format_unix_ns(v.end_ns)),
         error,
     })
 }
