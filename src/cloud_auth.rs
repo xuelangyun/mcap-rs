@@ -308,7 +308,11 @@ impl CloudAuthClient {
             }
             bail!("{message}");
         }
-        let decoded = serde_json::from_slice(&bytes).context("解析云端响应失败")?;
+        let decoded = if bytes.iter().all(u8::is_ascii_whitespace) {
+            serde_json::from_value(serde_json::Value::Null).context("解析云端空响应失败")?
+        } else {
+            serde_json::from_slice(&bytes).context("解析云端响应失败")?
+        };
         {
             let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             state.online = true;
