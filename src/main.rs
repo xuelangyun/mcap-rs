@@ -196,6 +196,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/upload/library/scan", post(upload_library_scan))
         .route("/api/upload/settings", get(get_upload_settings).post(update_upload_settings))
         .route("/api/upload/cloud", get(get_cloud_state))
+        .route("/api/upload/cloud/refresh", post(refresh_cloud_state))
         .route("/api/upload/cloud/login", post(cloud_login))
         .route("/api/upload/cloud/register", post(cloud_register))
         .route("/api/upload/cloud/logout", post(cloud_logout))
@@ -472,6 +473,14 @@ struct CloudRegisterRequest {
 async fn get_cloud_state(State(state): State<StateData>) -> impl IntoResponse {
     let settings = state.upload_settings.get();
     Json(state.cloud_auth.snapshot(&settings.api_url))
+}
+
+async fn refresh_cloud_state(State(state): State<StateData>) -> impl IntoResponse {
+    let settings = state.upload_settings.get();
+    match state.cloud_auth.refresh(&settings.api_url, &settings.client_version).await {
+        Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Err(error) => (StatusCode::SERVICE_UNAVAILABLE, Json(ApiError { error: error.to_string() })).into_response(),
+    }
 }
 
 async fn cloud_login(
