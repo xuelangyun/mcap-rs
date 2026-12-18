@@ -43,6 +43,12 @@ pub struct CloudRelease {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CloudSupplier {
+    pub name: String,
+    pub abbr: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudPolicy {
     #[serde(default)]
@@ -57,6 +63,10 @@ pub struct CloudPolicy {
     pub latest_version: String,
     #[serde(default)]
     pub lease_seconds: f64,
+    #[serde(default)]
+    pub automatic_acceptance: bool,
+    #[serde(default)]
+    pub suppliers: Vec<CloudSupplier>,
     pub release: Option<CloudRelease>,
     pub statistics: Option<CloudStatistics>,
 }
@@ -87,12 +97,70 @@ pub struct CloudAuthSnapshot {
     pub logged_in: bool,
     pub session: Option<CloudUser>,
     pub statistics: Option<CloudStatistics>,
+    #[serde(rename = "connectionWarning")]
     pub warning: String,
     pub locked: bool,
     pub lock_reason: String,
     pub policy: Option<CloudPolicy>,
     pub tasks_count: usize,
     pub items_count: usize,
+    #[serde(default)]
+    pub pending_reviews: usize,
+    #[serde(default)]
+    pub review_failures: usize,
+}
+
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingIdentity {
+    pub final_file: String,
+    pub size: i64,
+    pub mtime_ms: f64,
+    pub record_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadStatusSource {
+    pub source_id: String,
+    pub identity: RecordingIdentity,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadStatusRequest {
+    pub sources: Vec<UploadStatusSource>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadStatusConfirmed {
+    pub source_id: String,
+    pub upload_id: String,
+    pub prefix: String,
+    pub completed_at: String,
+    pub identity: RecordingIdentity,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudReviewRecord {
+    pub id: String,
+    pub source_id: String,
+    pub episode_id: String,
+    pub status: String,
+    pub user_id: String,
+    pub resumable: bool,
+    pub upload_status: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UploadStatusResponse {
+    #[serde(default)]
+    pub uploads: Vec<UploadStatusConfirmed>,
+    #[serde(default)]
+    pub reviews: Vec<CloudReviewRecord>,
 }
 
 #[derive(Deserialize)]
@@ -205,6 +273,8 @@ impl CloudAuthClient {
             policy: state.policy.clone(),
             tasks_count: state.tasks.len(),
             items_count: state.items.len(),
+            pending_reviews: 0,
+            review_failures: 0,
         }
     }
 
@@ -243,6 +313,26 @@ impl CloudAuthClient {
         ).await?;
         self.accept_auth_response(response)?;
         self.refresh(api_url, app_version).await
+    }
+
+    pub async fn check_uploads_status(
+        &self,
+        api_url: &str,
+        app_version: &str,
+        request: UploadStatusRequest,
+    ) -> Result<UploadStatusResponse> {
+        let token = {
+            let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.device.as_ref().map(|device| device.token.clone())
+        }.context("请先登录云端账号。")?;
+        self.request(
+            api_url,
+            app_version,
+            Method::POST,
+            "/api/uploads/status",
+            Some(&token),
+            Some(serde_json::to_value(request)?),
+        ).await
     }
 
     pub async fn logout(
