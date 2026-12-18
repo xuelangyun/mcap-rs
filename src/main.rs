@@ -227,6 +227,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/upload/roots/add", post(upload_root_add))
         .route("/api/upload/roots/remove", post(upload_root_remove))
         .route("/api/upload/refresh", post(upload_library_refresh))
+        .route("/api/upload/reconcile", post(upload_reconcile))
         .route("/api/upload/settings", get(get_upload_settings).post(update_upload_settings))
         .route("/api/upload/cloud", get(get_cloud_state))
         .route("/api/upload/state", get(get_upload_state))
@@ -669,6 +670,157 @@ async fn upload_root_remove(
         Ok(Err(error)) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadReconcileRequest {
+    #[serde(default)]
+    retry: bool,
+    enqueue: Option<bool>,
+    #[serde(default)]
+    include_uploaded: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadReconcileError {
+    id: String,
+    error: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadReconcileResult {
+    checked: usize,
+    confirmed: usize,
+    verified: usize,
+    missing_on_cloud: usize,
+    queued: usize,
+    errors: Vec<UploadReconcileError>,
+}
+
+async fn upload_reconcile(
+    State(state): State<StateData>,
+    Json(request): Json<UploadReconcileRequest>,
+) -> impl IntoResponse {
+    if request.enqueue.unwrap_or(true) {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(ApiError {
+                error: "云端状态核对已实现；上传队列、自动验收和 OSS 传输尚未接入，暂不能执行入队上传。".to_owned(),
+            }),
+        ).into_response();
+    }
+    let settings = state.upload_settings.get();
+    let cloud = state.cloud_auth.snapshot(&settings.api_url);
+    if !cloud.logged_in {
+        return (StatusCode::BAD_REQUEST, Json(ApiError { error: "请先登录云端账号".to_owned() })).into_response();
+    }
+    if cloud.locked {
+        return (StatusCode::BAD_REQUEST, Json(ApiError { error: cloud.lock_reason })).into_response();
+    }
+    let library = state.upload_library.clone();
+    let snapshot = match tokio::task::spawn_blocking(move || library.refresh()).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    };
+    if snapshot.directories.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(ApiError { error: "请先打开包含任务目录的采集根目录".to_owned() })).into_response();
+    }
+
+    let mut candidates = Vec::new();
+    let mut result = UploadReconcileResult {
+        checked: 0,
+        confirmed: 0,
+        verified: 0,
+        missing_on_cloud: 0,
+        queued: 0,
+        errors: Vec::new(),
+    };
+    for row in snapshot.episodes {
+        if row.status != "pass" || !row.error.is_empty() || (!request.include_uploaded && row.uploaded) {
+            continue;
+        }
+        match crate::uploader::compute_recording_identity(
+            std::path::Path::new(&row.directory),
+            std::path::Path::new(&row.file),
+        ) {
+            Ok(identity) => candidates.push((row, identity)),
+            Err(error) => result.errors.push(UploadReconcileError { id: row.id, error: error.to_string() }),
+        }
+    }
+
+    for batch in candidates.chunks(100) {
+        let sources = batch.iter().map(|(row, identity)| cloud_auth::UploadStatusSource {
+            source_id: row.id.replace('\\', "/"),
+            identity: cloud_auth::RecordingIdentity {
+                final_file: identity.final_file.clone(),
+                size: identity.size as i64,
+                mtime_ms: identity.mtime_ms,
+                record_sha256: identity.record_sha256.clone(),
+            },
+        }).collect();
+        let response = match state.cloud_auth.check_uploads_status(
+            &settings.api_url,
+            &settings.client_version,
+            cloud_auth::UploadStatusRequest { sources },
+        ).await {
+            Ok(response) => response,
+            Err(error) => {
+                for (row, _) in batch {
+                    result.errors.push(UploadReconcileError { id: row.id.clone(), error: error.to_string() });
+                }
+                continue;
+            }
+        };
+        let uploads = response.uploads.into_iter()
+            .map(|upload| (upload.source_id.replace('\\', "/"), upload))
+            .collect::<std::collections::HashMap<_, _>>();
+        for (row, identity) in batch {
+            result.checked += 1;
+            let key = row.id.replace('\\', "/");
+            let Some(upload) = uploads.get(&key) else {
+                if row.uploaded {
+                    result.missing_on_cloud += 1;
+                    result.errors.push(UploadReconcileError {
+                        id: row.id.clone(),
+                        error: "本地已标记上传完成，但云端未查到对应记录".to_owned(),
+                    });
+                }
+                continue;
+            };
+            if upload.identity.final_file != identity.final_file
+                || upload.identity.size != identity.size as i64
+                || (upload.identity.mtime_ms - identity.mtime_ms).abs() >= 1.0
+                || upload.identity.record_sha256 != identity.record_sha256
+            {
+                result.errors.push(UploadReconcileError {
+                    id: row.id.clone(),
+                    error: "云端上传记录与本地文件身份不一致，拒绝写入回执".to_owned(),
+                });
+                continue;
+            }
+            if row.uploaded {
+                result.verified += 1;
+                continue;
+            }
+            match crate::uploader::write_upload_receipt(
+                std::path::Path::new(&row.directory),
+                std::path::Path::new(&row.file),
+                &upload.upload_id,
+                &upload.prefix,
+                &upload.completed_at,
+            ) {
+                Ok(_) => result.confirmed += 1,
+                Err(error) => result.errors.push(UploadReconcileError {
+                    id: row.id.clone(),
+                    error: error.to_string(),
+                }),
+            }
+        }
+    }
+    (StatusCode::OK, Json(result)).into_response()
 }
 
 async fn upload_library_refresh(State(state): State<StateData>) -> impl IntoResponse {
