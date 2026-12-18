@@ -67,8 +67,6 @@ impl UploadSettings {
             {
                 bail!("后端地址格式无效");
             }
-        } else {
-            bail!("云端 API 地址不能为空");
         }
         self.client_version = self.client_version.trim().to_owned();
         if self.client_version.is_empty() {
