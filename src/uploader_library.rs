@@ -376,7 +376,7 @@ mod tests {
                 "recordSha256": null
             }
         });
-        fs::write(episode_dir.join(crate::uploader::UPLOAD_RECEIPT_FILE), receipt.to_string()).unwrap();
+        fs::write(episode_dir.join(".qc_upload.json"), receipt.to_string()).unwrap();
 
         let pending = build_row(temp.path(), "task", "uuid", &episode_dir, &[fin.clone()], false).unwrap();
         assert!(!pending.uploaded);
