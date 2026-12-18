@@ -199,16 +199,15 @@ pub fn inspect(directory: &Path) -> Value {
 
     // Keep the raw file text even when JSON decoding fails. Go's QC snapshot
     // distinguishes "file exists but malformed" from "file does not exist".
-    let (mut record, record_raw) = read_json_with_raw(&directory.join("qc_record.json"), &mut errors);
-    let (mut meta, meta_raw) = read_json_with_raw(&directory.join("meta.json"), &mut errors);
-    let (mut receipt, receipt_raw) = read_json_with_raw(&directory.join(".qc_upload.json"), &mut errors);
+    let (record, record_raw) = read_json_with_raw(&directory.join("qc_record.json"), &mut errors);
+    let (meta, meta_raw) = read_json_with_raw(&directory.join("meta.json"), &mut errors);
+    let (receipt, receipt_raw) = read_json_with_raw(&directory.join(".qc_upload.json"), &mut errors);
 
     validate_metadata_types(record.as_ref(), meta.as_ref(), receipt.as_ref(), &mut errors);
-    // Go json.Unmarshal into a typed struct rejects the whole file when any known
-    // field has the wrong type. Keep the raw text, but do not consume partial fields.
-    if errors.iter().any(|error| error.starts_with("解析 qc_record.json")) { record = None; }
-    if errors.iter().any(|error| error.starts_with("解析 meta.json")) { meta = None; }
-    if errors.iter().any(|error| error.starts_with("解析 .qc_upload.json")) { receipt = None; }
+    // Go's encoding/json can report a type error while retaining other fields
+    // decoded from the same object, including json.RawMessage values. Keep those
+    // valid fields; malformed JSON and non-object roots are already represented
+    // as None by read_json_with_raw.
     let record_fields = raw_json_fields(if record.is_some() { record_raw.as_deref() } else { None });
     let meta_fields = raw_json_fields(if meta.is_some() { meta_raw.as_deref() } else { None });
 
