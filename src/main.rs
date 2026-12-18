@@ -201,6 +201,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/upload/auth/login", post(cloud_login))
         .route("/api/upload/auth/register", post(cloud_register))
         .route("/api/upload/auth/logout", post(cloud_logout))
+        .route("/api/upload/cloud/status", post(check_cloud_upload_status))
         .route("/api/stats/overview", get(stats_overview))
         .route("/api/stats/schedules", get(stats_schedules).put(put_stats_schedules))
         .route("/api/stats/schedules/import", post(import_stats_schedules))
@@ -522,6 +523,30 @@ async fn cloud_register(
     ).await {
         Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn check_cloud_upload_status(
+    State(state): State<StateData>,
+    Json(request): Json<cloud_auth::UploadStatusRequest>,
+) -> impl IntoResponse {
+    if request.sources.len() > 500 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError { error: "单次最多核对 500 条数据".to_owned() }),
+        ).into_response();
+    }
+    let settings = state.upload_settings.get();
+    match state.cloud_auth.check_uploads_status(
+        &settings.api_url,
+        &settings.client_version,
+        request,
+    ).await {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            Json(ApiError { error: error.to_string() }),
+        ).into_response(),
     }
 }
 
