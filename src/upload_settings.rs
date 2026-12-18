@@ -57,11 +57,18 @@ impl Default for UploadSettings {
 impl UploadSettings {
     pub fn validate_and_normalize(mut self) -> Result<Self> {
         self.api_url = self.api_url.trim().trim_end_matches('/').to_owned();
-        if !(self.api_url.starts_with("http://") || self.api_url.starts_with("https://"))
-            || self.api_url.chars().any(char::is_whitespace)
-            || self.api_url.len() <= "http://".len()
-        {
-            bail!("云端 API 地址必须是有效的 HTTP/HTTPS 地址");
+        if !self.api_url.is_empty() {
+            let parsed = url::Url::parse(&self.api_url)
+                .context("后端地址格式无效")?;
+            if !matches!(parsed.scheme(), "http" | "https")
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                bail!("后端地址格式无效");
+            }
+        } else {
+            bail!("云端 API 地址不能为空");
         }
         self.client_version = self.client_version.trim().to_owned();
         if self.client_version.is_empty() {
@@ -168,7 +175,9 @@ mod tests {
         assert_eq!(settings.client_version, "1.2.20");
         assert!(UploadSettings { concurrency: 7, ..settings.clone() }.validate_and_normalize().is_err());
         assert!(UploadSettings { net_wait_minutes: f64::NAN, ..settings.clone() }.validate_and_normalize().is_err());
-        assert!(UploadSettings { api_url: "file:///tmp".into(), ..settings }.validate_and_normalize().is_err());
+        assert!(UploadSettings { api_url: "file:///tmp".into(), ..settings.clone() }.validate_and_normalize().is_err());
+        assert!(UploadSettings { api_url: "https://".into(), ..settings.clone() }.validate_and_normalize().is_err());
+        assert!(UploadSettings { api_url: "https://user:pass@example.com".into(), ..settings }.validate_and_normalize().is_err());
     }
 
     #[test]
