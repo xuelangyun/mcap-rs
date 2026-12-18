@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 mod uploader;
+mod uploader_library;
 
 mod scanner;
 mod discover;
