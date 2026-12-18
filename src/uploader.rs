@@ -408,8 +408,7 @@ pub fn write_upload_receipt(
         upload_id: upload_id.to_owned(),
         prefix: prefix.to_owned(),
         completed_at: if completed_at.trim().is_empty() {
-            // Cloud completion timestamp is authoritative; an absent value is retained as empty.
-            String::new()
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
         } else {
             completed_at.to_owned()
         },
