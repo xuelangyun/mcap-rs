@@ -6,9 +6,10 @@ use std::{
     fs::{self, File},
     io::{Read, BufReader},
     path::{Path, PathBuf},
+    collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Mutex, OnceLock,
     },
     time::UNIX_EPOCH,
 };
@@ -62,6 +63,60 @@ fn file_identity(metadata: &fs::Metadata) -> Result<FileIdentity> {
         size: metadata.len(),
         modified_ns,
     })
+}
+
+/// In-memory LRU cache matching the Go uploader's 2048-entry file hash cache.
+pub struct HashCache {
+    capacity: usize,
+    entries: Mutex<HashMap<PathBuf, (FileIdentity, String)>>,
+    order: Mutex<VecDeque<PathBuf>>,
+}
+
+impl HashCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: Mutex::new(HashMap::new()),
+            order: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn get(&self, path: &Path, identity: &FileIdentity) -> Option<String> {
+        let mut entries = self.entries.lock().ok()?;
+        let (cached_identity, hash) = entries.get(path)?;
+        if cached_identity != identity {
+            return None;
+        }
+        let hash = hash.clone();
+        let mut order = self.order.lock().ok()?;
+        if let Some(index) = order.iter().position(|item| item == path) {
+            order.remove(index);
+        }
+        order.push_front(path.to_path_buf());
+        Some(hash)
+    }
+
+    fn put(&self, path: PathBuf, identity: FileIdentity, hash: String) {
+        let (Ok(mut entries), Ok(mut order)) = (self.entries.lock(), self.order.lock()) else {
+            return;
+        };
+        entries.insert(path.clone(), (identity, hash));
+        if let Some(index) = order.iter().position(|item| item == &path) {
+            order.remove(index);
+        }
+        order.push_front(path);
+        while order.len() > self.capacity {
+            if let Some(oldest) = order.pop_back() {
+                entries.remove(&oldest);
+            }
+        }
+    }
+}
+
+static HASH_CACHE: OnceLock<HashCache> = OnceLock::new();
+
+pub fn shared_hash_cache() -> &'static HashCache {
+    HASH_CACHE.get_or_init(|| HashCache::new(2048))
 }
 
 fn ignored_upload_entry(name: &str) -> bool {
@@ -145,11 +200,22 @@ pub fn validate_upload_path(directory: &Path, relative: &str) -> Result<PathBuf>
 }
 
 pub fn compute_file_sha256(path: &Path, cancelled: Option<&AtomicBool>) -> Result<String> {
+    compute_file_sha256_with_cache(path, cancelled, shared_hash_cache())
+}
+
+pub fn compute_file_sha256_with_cache(
+    path: &Path,
+    cancelled: Option<&AtomicBool>,
+    cache: &HashCache,
+) -> Result<String> {
     let before = fs::symlink_metadata(path).context("读取待哈希文件信息失败")?;
     if before.file_type().is_symlink() || !before.is_file() {
         bail!("不支持的文件类型: {}", path.display());
     }
     let identity = file_identity(&before)?;
+    if let Some(hash) = cache.get(path, &identity) {
+        return Ok(hash);
+    }
     let file = File::open(path).context("打开待哈希文件失败")?;
     let mut reader = BufReader::with_capacity(HASH_BUFFER_BYTES, file);
     let mut hasher = Sha256::new();
@@ -168,7 +234,9 @@ pub fn compute_file_sha256(path: &Path, cancelled: Option<&AtomicBool>) -> Resul
     if after.file_type().is_symlink() || file_identity(&after)? != identity {
         bail!("读取期间文件发生变化，请重试");
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    let hash = format!("{:x}", hasher.finalize());
+    cache.put(path.to_path_buf(), identity, hash.clone());
+    Ok(hash)
 }
 
 fn collect_manifest_files(
@@ -311,7 +379,11 @@ pub fn read_upload_receipt(directory: &Path, final_file: &Path) -> Result<Option
         return Ok(None);
     }
     let identity = compute_recording_identity(directory, final_file)?;
-    if identity != receipt.identity {
+    if identity.final_file != receipt.identity.final_file
+        || identity.size != receipt.identity.size
+        || (identity.mtime_ms - receipt.identity.mtime_ms).abs() >= 1.0
+        || identity.record_sha256 != receipt.identity.record_sha256
+    {
         return Ok(None);
     }
     Ok(Some(receipt))
