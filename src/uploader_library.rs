@@ -181,12 +181,24 @@ fn build_row(
     } else {
         file.strip_prefix(root)?.to_string_lossy().replace('\\', "/")
     };
-    let status = if archived { "fail".to_owned() } else { marker_status(directory)? };
-    let uploaded = crate::uploader::read_upload_receipt(directory, file)
-        .ok()
-        .flatten()
-        .is_some();
-    let mut error = String::new();
+    let (status, mut error) = if archived {
+        ("fail".to_owned(), String::new())
+    } else {
+        match marker_status(directory) {
+            Ok(status) => (status, String::new()),
+            Err(cause) => (
+                "pending".to_owned(),
+                format!("质检标记读取失败：{cause}"),
+            ),
+        }
+    };
+    // Go 端只把“合格且回执有效”的条目标记为已上传；归档/待质检条目不能显示已上传。
+    let uploaded = !archived
+        && status == "pass"
+        && crate::uploader::read_upload_receipt(directory, file)
+            .ok()
+            .flatten()
+            .is_some();
     if sorted.len() != 1 {
         error = if archived {
             "归档目录有多个 FIN.mcap。".to_owned()
