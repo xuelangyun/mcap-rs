@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(value["inspectionEndedAt"], "2026-12-15T09:02:00Z");
         assert_eq!(value["qcStartTimeUnix"], "1760000000");
         assert_eq!(value["qcEndTimeUnix"], "1760000060");
-        assert_eq!(value["qcStartTimeNs"], "");
+        assert_eq!(value["qcStartTimeNs"], "1760000000000000000");
         assert_eq!(value["qcEndTimeNs"], "1760000060000000000");
         assert_eq!(value["qcDurationSeconds"], 60.5);
         assert_eq!(value["qcTimingSource"], "statistics");
@@ -563,12 +563,12 @@ mod tests {
         assert_eq!(value["taskId"], "");
         assert_eq!(value["inspectorUsername"], "");
         assert_eq!(value["qcStartTimeNs"], "1760000000000000000");
-        assert_eq!(value["qcIncompleteFieldsJson"], "");
-        assert_eq!(value["qcSelectedItemsJson"], "");
+        assert_eq!(value["qcIncompleteFieldsJson"], r#"[ "field_a", { "field_b" : 2 } ]"#);
+        assert_eq!(value["qcSelectedItemsJson"], r#"{ "items" : [ 1, 2 ] }"#);
         assert_eq!(value["deviceSn"], "");
         assert_eq!(value["taskName"], "");
-        assert_eq!(value["collectionItemsJson"], "");
-        assert_eq!(value["versionsJson"], "");
+        assert_eq!(value["collectionItemsJson"], r#"[ "cup", { "count" : 2 } ]"#);
+        assert_eq!(value["versionsJson"], r#"{ "app" : [ 1, 2 ] }"#);
         let errors = value["metadataParseError"].as_str().unwrap();
         assert!(errors.contains("qc_record.json"));
         assert!(errors.contains("字段 status"));
