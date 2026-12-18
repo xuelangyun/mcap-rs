@@ -7,7 +7,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -33,6 +33,45 @@ pub struct CloudStatistics {
     pub total_uploaded_count: usize,
 }
 
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRelease {
+    pub version: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudPolicy {
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub required_version: String,
+    #[serde(default)]
+    pub minimum_version: String,
+    #[serde(default)]
+    pub latest_version: String,
+    #[serde(default)]
+    pub lease_seconds: f64,
+    pub release: Option<CloudRelease>,
+    pub statistics: Option<CloudStatistics>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapResponse {
+    user: Option<CloudUser>,
+    #[serde(default)]
+    tasks: Vec<serde_json::Value>,
+    #[serde(default)]
+    items: Vec<serde_json::Value>,
+    statistics: Option<CloudStatistics>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeviceCredential {
     pub token: String,
@@ -49,6 +88,11 @@ pub struct CloudAuthSnapshot {
     pub session: Option<CloudUser>,
     pub statistics: Option<CloudStatistics>,
     pub warning: String,
+    pub locked: bool,
+    pub lock_reason: String,
+    pub policy: Option<CloudPolicy>,
+    pub tasks_count: usize,
+    pub items_count: usize,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +131,12 @@ struct AuthState {
     statistics: Option<CloudStatistics>,
     online: bool,
     warning: String,
+    locked: bool,
+    lock_reason: String,
+    policy: Option<CloudPolicy>,
+    tasks: Vec<serde_json::Value>,
+    items: Vec<serde_json::Value>,
+    bootstrapped_at: Option<Instant>,
 }
 
 pub struct CloudAuthClient {
@@ -106,6 +156,12 @@ impl CloudAuthClient {
             statistics: None,
             online: false,
             warning: String::new(),
+            locked: true,
+            lock_reason: "请登录云端账号。".to_owned(),
+            policy: None,
+            tasks: Vec::new(),
+            items: Vec::new(),
+            bootstrapped_at: None,
         };
         match fs::read(&device_path) {
             Ok(bytes) => {
@@ -144,6 +200,11 @@ impl CloudAuthClient {
             session: state.device.as_ref().map(|d| d.user.clone()),
             statistics: state.statistics.clone(),
             warning: state.warning.clone(),
+            locked: state.locked,
+            lock_reason: state.lock_reason.clone(),
+            policy: state.policy.clone(),
+            tasks_count: state.tasks.len(),
+            items_count: state.items.len(),
         }
     }
 
@@ -161,7 +222,8 @@ impl CloudAuthClient {
             api_url, app_version, Method::POST, "/api/login", None,
             Some(serde_json::to_value(AuthRequest { username, password })?),
         ).await?;
-        self.accept_auth_response(response, api_url)
+        self.accept_auth_response(response)?;
+        self.refresh(api_url, app_version).await
     }
 
     pub async fn register(
@@ -179,9 +241,8 @@ impl CloudAuthClient {
             api_url, app_version, Method::POST, "/api/register", None,
             Some(serde_json::to_value(RegisterRequest { username, password, supplier })?),
         ).await?;
-        let snapshot = self.accept_auth_response(response, api_url)?;
-        // Go 版注册成功后立即刷新策略；此处先完成认证并返回，策略刷新由后续 bootstrap 阶段实现。
-        Ok(snapshot)
+        self.accept_auth_response(response)?;
+        self.refresh(api_url, app_version).await
     }
 
     pub async fn logout(
@@ -206,6 +267,12 @@ impl CloudAuthClient {
             state.statistics = None;
             state.online = true;
             state.warning.clear();
+            state.locked = true;
+            state.lock_reason = "已退出登录，请输入账号和密码。".to_owned();
+            state.policy = None;
+            state.tasks.clear();
+            state.items.clear();
+            state.bootstrapped_at = None;
         }
         match fs::remove_file(&self.device_path) {
             Ok(()) => {}
@@ -220,7 +287,7 @@ impl CloudAuthClient {
             .device.as_ref().is_some_and(|d| !d.token.is_empty())
     }
 
-    fn accept_auth_response(&self, response: AuthResponse, api_url: &str) -> Result<CloudAuthSnapshot> {
+    fn accept_auth_response(&self, response: AuthResponse) -> Result<()> {
         let user = response.user.context("云端认证响应不完整。")?;
         if response.token.trim().is_empty() || user.id.trim().is_empty() {
             bail!("云端认证响应不完整。");
@@ -245,7 +312,94 @@ impl CloudAuthClient {
             state.statistics = response.statistics;
             state.online = true;
             state.warning.clear();
+            state.locked = true;
+            state.lock_reason = "正在连接云端…".to_owned();
+            state.bootstrapped_at = None;
+            state.tasks.clear();
+            state.items.clear();
         }
+        Ok(())
+    }
+
+    pub async fn refresh(&self, api_url: &str, app_version: &str) -> Result<CloudAuthSnapshot> {
+        let token = {
+            let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.device.as_ref().map(|device| device.token.clone())
+        };
+        let policy: CloudPolicy = self.request(
+            api_url, app_version, Method::GET, "/api/policy", token.as_deref(), None,
+        ).await?;
+        let required = if policy.required_version.is_empty() {
+            &policy.minimum_version
+        } else {
+            &policy.required_version
+        };
+        if required.is_empty() {
+            bail!("云端策略响应无效，将自动重试。");
+        }
+        let latest = if !policy.latest_version.is_empty() {
+            policy.latest_version.clone()
+        } else {
+            policy.release.as_ref().map(|release| release.version.clone()).filter(|v| !v.is_empty())
+                .unwrap_or_else(|| required.clone())
+        };
+        let outdated = compare_semver(app_version, required).is_some_and(|cmp| cmp < 0)
+            || compare_semver(app_version, &latest).is_some_and(|cmp| cmp < 0);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.online = true;
+            state.policy = Some(policy.clone());
+            if policy.statistics.is_some() {
+                state.statistics = policy.statistics.clone();
+            }
+            if policy.locked || outdated {
+                state.locked = true;
+                state.lock_reason = if outdated {
+                    format!("当前版本({app_version})低于云端要求({latest})，请更新客户端版本。")
+                } else {
+                    "云端已停用当前设备，请联系管理员。".to_owned()
+                };
+                state.warning.clear();
+                return Ok(self.snapshot(api_url));
+            }
+            if token.is_none() {
+                state.locked = true;
+                state.lock_reason = "请登录或注册质检账号后继续。".to_owned();
+                state.warning.clear();
+                return Ok(self.snapshot(api_url));
+            }
+        }
+        let needs_bootstrap = {
+            let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.bootstrapped_at.is_none_or(|at| at.elapsed() > Duration::from_secs(60))
+        };
+        if needs_bootstrap {
+            let token = token.as_deref().expect("token checked above");
+            let data: BootstrapResponse = self.request(
+                api_url, app_version, Method::GET, "/api/bootstrap", Some(token), None,
+            ).await?;
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let current_id = state.device.as_ref().map(|d| d.user.id.as_str()).unwrap_or_default();
+            let Some(user) = data.user else {
+                bail!("云端任务清单响应无效，将自动重试。");
+            };
+            if user.id != current_id {
+                bail!("云端任务清单响应无效，将自动重试。");
+            }
+            if let Some(device) = state.device.as_mut() {
+                device.user = user;
+            }
+            state.tasks = data.tasks;
+            state.items = data.items;
+            if data.statistics.is_some() {
+                state.statistics = data.statistics;
+            }
+            state.bootstrapped_at = Some(Instant::now());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.locked = false;
+        state.lock_reason.clear();
+        state.warning.clear();
         Ok(self.snapshot(api_url))
     }
 
@@ -322,6 +476,16 @@ impl CloudAuthClient {
     }
 }
 
+
+fn compare_semver(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    fn parts(value: &str) -> Option<[u64; 3]> {
+        let parsed = value.trim().split('.').map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().ok()?;
+        if parsed.len() != 3 { return None; }
+        Some([parsed[0], parsed[1], parsed[2]])
+    }
+    Some(parts(left)?.cmp(&parts(right)?))
+}
+
 fn client_platform() -> &'static str {
     if cfg!(target_os = "windows") { "win32" } else { std::env::consts::OS }
 }
@@ -343,7 +507,8 @@ mod tests {
             user: Some(CloudUser { id: "user-1".into(), username: "tester".into(), supplier: "supplier".into(), ..CloudUser::default() }),
             statistics: Some(CloudStatistics { total_pass_duration_seconds: 12.5, total_uploaded_count: 2 }),
         };
-        let snapshot = client.accept_auth_response(response, "https://cloud.example").unwrap();
+        client.accept_auth_response(response).unwrap();
+        let snapshot = client.snapshot("https://cloud.example");
         assert!(snapshot.logged_in);
         drop(client);
         let reopened = CloudAuthClient::open(dir.path()).unwrap();
