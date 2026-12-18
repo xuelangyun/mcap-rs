@@ -3,6 +3,7 @@
 mod uploader;
 mod uploader_library;
 mod upload_settings;
+mod cloud_auth;
 
 mod scanner;
 mod discover;
@@ -42,6 +43,7 @@ struct StateData {
     stop: Arc<Notify>,
     store: Arc<store::Store>,
     upload_settings: Arc<upload_settings::UploadSettingsStore>,
+    cloud_auth: Arc<cloud_auth::CloudAuthClient>,
 }
 
 #[derive(Serialize)]
@@ -178,6 +180,7 @@ async fn main() -> anyhow::Result<()> {
     let upload_settings = Arc::new(upload_settings::UploadSettingsStore::open(
         upload_state_dir.join("upload-settings.json"),
     )?);
+    let cloud_auth = Arc::new(cloud_auth::CloudAuthClient::open(&upload_state_dir)?);
     let stop = Arc::new(Notify::new());
     let state = StateData {
         root,
@@ -185,12 +188,17 @@ async fn main() -> anyhow::Result<()> {
         stop: stop.clone(),
         store,
         upload_settings,
+        cloud_auth,
     };
     let app = Router::new()
         .route("/api/config", get(config))
         .route("/api/scan", post(scan))
         .route("/api/upload/library/scan", post(upload_library_scan))
         .route("/api/upload/settings", get(get_upload_settings).post(update_upload_settings))
+        .route("/api/upload/cloud", get(get_cloud_state))
+        .route("/api/upload/cloud/login", post(cloud_login))
+        .route("/api/upload/cloud/register", post(cloud_register))
+        .route("/api/upload/cloud/logout", post(cloud_logout))
         .route("/api/stats/overview", get(stats_overview))
         .route("/api/stats/schedules", get(stats_schedules).put(put_stats_schedules))
         .route("/api/stats/schedules/import", post(import_stats_schedules))
@@ -445,6 +453,65 @@ fn scan_response_root_path(
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>()
             .join("; ")
+    }
+}
+
+#[derive(Deserialize)]
+struct CloudLoginRequest {
+    username: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct CloudRegisterRequest {
+    username: String,
+    password: String,
+    supplier: String,
+}
+
+async fn get_cloud_state(State(state): State<StateData>) -> impl IntoResponse {
+    let settings = state.upload_settings.get();
+    Json(state.cloud_auth.snapshot(&settings.api_url))
+}
+
+async fn cloud_login(
+    State(state): State<StateData>,
+    Json(request): Json<CloudLoginRequest>,
+) -> impl IntoResponse {
+    let settings = state.upload_settings.get();
+    match state.cloud_auth.login(
+        &settings.api_url,
+        &settings.client_version,
+        &request.username,
+        &request.password,
+    ).await {
+        Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn cloud_register(
+    State(state): State<StateData>,
+    Json(request): Json<CloudRegisterRequest>,
+) -> impl IntoResponse {
+    let settings = state.upload_settings.get();
+    match state.cloud_auth.register(
+        &settings.api_url,
+        &settings.client_version,
+        &request.username,
+        &request.password,
+        &request.supplier,
+    ).await {
+        Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn cloud_logout(State(state): State<StateData>) -> impl IntoResponse {
+    let settings = state.upload_settings.get();
+    match state.cloud_auth.logout(&settings.api_url, &settings.client_version).await {
+        Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
     }
 }
 
