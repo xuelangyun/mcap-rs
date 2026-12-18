@@ -199,15 +199,51 @@ pub fn inspect(directory: &Path) -> Value {
 
     // Keep the raw file text even when JSON decoding fails. Go's QC snapshot
     // distinguishes "file exists but malformed" from "file does not exist".
-    let (record, record_raw) = read_json_with_raw(&directory.join("qc_record.json"), &mut errors);
-    let (meta, meta_raw) = read_json_with_raw(&directory.join("meta.json"), &mut errors);
-    let (receipt, receipt_raw) = read_json_with_raw(&directory.join(".qc_upload.json"), &mut errors);
+    let (mut record, record_raw) = read_json_with_raw(&directory.join("qc_record.json"), &mut errors);
+    let (mut meta, meta_raw) = read_json_with_raw(&directory.join("meta.json"), &mut errors);
+    let (mut receipt, receipt_raw) = read_json_with_raw(&directory.join(".qc_upload.json"), &mut errors);
 
-    validate_metadata_types(record.as_ref(), meta.as_ref(), receipt.as_ref(), &mut errors);
-    // Go's encoding/json can report a type error while retaining other fields
-    // decoded from the same object, including json.RawMessage values. Keep those
-    // valid fields; malformed JSON and non-object roots are already represented
-    // as None by read_json_with_raw.
+    // Go's caller only consumes a typed metadata struct when json.Unmarshal
+    // returns nil. A type error in any known field invalidates that file's
+    // structured values, even though encoding/json may have decoded other fields.
+    if let Some(value) = record.as_ref() {
+        let previous_errors = errors.len();
+        validate_string_fields(value, "qc_record.json", &[
+            "schema_version", "episode_uuid", "status", "inspection_started_at",
+            "inspection_updated_at", "inspection_ended_at", "timing_source",
+            "task_id", "source_recording_id",
+        ], &mut errors);
+        validate_account_field(value, "qc_record.json", "inspector", &mut errors);
+        validate_account_field(value, "qc_record.json", "collector", &mut errors);
+        validate_number_field(value, "qc_record.json", "collection_duration_seconds", &mut errors);
+        if errors.len() != previous_errors { record = None; }
+    }
+    if let Some(value) = meta.as_ref() {
+        let previous_errors = errors.len();
+        validate_string_fields(value, "meta.json", &[
+            "device_sn", "robot-id", "robot_model", "device_kit_id", "software_baseline",
+            "sop_version", "task_list_version", "city", "state_province", "country",
+            "task-id", "task_name", "task_instruction", "task_variation", "environment-id",
+            "scene_name", "operator-id", "source_recording_id",
+        ], &mut errors);
+        validate_account_field(value, "meta.json", "collector", &mut errors);
+        if errors.len() != previous_errors { meta = None; }
+    }
+    if let Some(value) = receipt.as_ref() {
+        let previous_errors = errors.len();
+        validate_string_fields(value, ".qc_upload.json", &[
+            "status", "uploadId", "prefix", "completedAt",
+        ], &mut errors);
+        match value.get("identity") {
+            None | Some(Value::Null) => {}
+            Some(identity @ Value::Object(_)) => {
+                validate_string_fields(identity, ".qc_upload.json", &["finalFile", "recordSha256"], &mut errors);
+                validate_i64_field(identity, ".qc_upload.json", "size", &mut errors);
+            }
+            Some(_) => errors.push("解析 .qc_upload.json 失败: 字段 identity 类型错误，期望对象".into()),
+        }
+        if errors.len() != previous_errors { receipt = None; }
+    }
     let record_fields = raw_json_fields(if record.is_some() { record_raw.as_deref() } else { None });
     let meta_fields = raw_json_fields(if meta.is_some() { meta_raw.as_deref() } else { None });
 
