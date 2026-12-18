@@ -7,6 +7,7 @@ mod scanner;
 mod discover;
 mod store;
 mod mcap_reader;
+mod mcap_timing;
 mod qcmeta;
 mod schedule;
 mod export;
