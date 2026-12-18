@@ -169,6 +169,10 @@ fn build_row(
         file.strip_prefix(root)?.to_string_lossy().replace('\\', "/")
     };
     let status = if archived { "fail".to_owned() } else { marker_status(directory)? };
+    let uploaded = crate::uploader::read_upload_receipt(directory, file)
+        .ok()
+        .flatten()
+        .is_some();
     let mut error = String::new();
     if sorted.len() != 1 {
         error = if archived {
@@ -190,7 +194,7 @@ fn build_row(
         size: metadata.len(),
         mtime_ms: modified_ns as f64 / 1_000_000.0,
         status,
-        uploaded: false,
+        uploaded,
         duration_seconds: timing.as_ref().map_or(0.0, |v| v.global_duration_ns as f64 / 1e9),
         start_time_ns: timing.as_ref().map_or_else(String::new, |v| v.global_start_ns.to_string()),
         end_time_ns: timing.as_ref().map_or_else(String::new, |v| v.global_end_ns.to_string()),
