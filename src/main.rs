@@ -675,8 +675,6 @@ async fn upload_root_remove(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UploadReconcileRequest {
-    #[serde(default)]
-    retry: bool,
     enqueue: Option<bool>,
     #[serde(default)]
     include_uploaded: bool,
