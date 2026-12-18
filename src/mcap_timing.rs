@@ -62,7 +62,7 @@ fn scan_summary(file: &mut File, start: u64, limit: u64) -> Result<(Option<(u64,
                 }
             }
             8 => {
-                if len < 32 { bail!("MCAP ChunkIndex 记录损坏"); }
+                if len < 36 { bail!("MCAP ChunkIndex 记录损坏"); }
                 let body = read_at(file, payload, 16)?;
                 add_bounds(
                     &mut chunk_bounds,
@@ -231,6 +231,19 @@ mod tests {
         let timing = read_recording_timing(file.path()).unwrap();
         assert_eq!((timing.start_ns, timing.end_ns), (123_456, 789_012));
         assert_eq!(timing.source, "data-records");
+    }
+
+    #[test]
+    fn rejects_truncated_chunk_index_record() {
+        // ChunkIndex requires 36 fixed bytes before its channel-offset map length
+        // and entries. A 32-byte body contains only the timestamps and chunk offsets.
+        let mut chunk_index = vec![0u8; 32];
+        chunk_index[0..8].copy_from_slice(&100u64.to_le_bytes());
+        chunk_index[8..16].copy_from_slice(&200u64.to_le_bytes());
+        let summary = record(8, &chunk_index);
+        let file = make_file(&[], &summary, 8);
+
+        assert!(read_recording_timing(file.path()).is_err());
     }
 
     #[test]
