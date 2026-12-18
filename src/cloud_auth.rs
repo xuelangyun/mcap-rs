@@ -62,8 +62,6 @@ pub struct CloudPolicy {
     #[serde(default)]
     pub latest_version: String,
     #[serde(default)]
-    pub reason: String,
-    #[serde(default)]
     pub lease_seconds: f64,
     #[serde(default)]
     pub automatic_acceptance: bool,
@@ -585,7 +583,7 @@ impl CloudAuthClient {
             }
             if policy.locked || outdated {
                 state.locked = true;
-                state.lock_reason = if outdated {
+                state.lock_reason = if outdated || policy.reason == "UPDATE_REQUIRED" {
                     format!("当前版本({app_version})低于云端要求({latest})，请更新客户端版本。")
                 } else {
                     "云端已停用当前设备，请联系管理员。".to_owned()
