@@ -521,6 +521,14 @@ mod tests {
     }
 
     #[test]
+    fn compares_three_part_cloud_versions() {
+        assert_eq!(compare_semver("1.2.19", "1.2.20"), Some(std::cmp::Ordering::Less));
+        assert_eq!(compare_semver("1.3.0", "1.2.99"), Some(std::cmp::Ordering::Greater));
+        assert_eq!(compare_semver("1.2.19", "1.2.19"), Some(std::cmp::Ordering::Equal));
+        assert_eq!(compare_semver("1.2", "1.2.0"), None);
+    }
+
+    #[test]
     fn platform_headers_match_go_naming() {
         #[cfg(target_os = "windows")]
         assert_eq!(client_platform(), "win32");
