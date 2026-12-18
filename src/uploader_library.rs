@@ -7,7 +7,6 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-use crate::mcap_reader;
 
 const FAIL_MARKER: &str = ".qc_fail";
 const PASS_MARKER: &str = ".qc_pass";
