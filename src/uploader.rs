@@ -16,7 +16,7 @@ use std::{
 const FAIL_MARKER_FILE: &str = ".qc_fail";
 const QC_RECORD_FILE: &str = "qc_record.json";
 const UPLOAD_RECEIPT_FILE: &str = ".qc_upload.json";
-const HASH_BUFFER_BYTES: usize = 1024 * 1024;
+const HASH_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -219,28 +219,35 @@ pub fn create_manifest(directory: &Path, cancelled: Option<&AtomicBool>) -> Resu
     let results = Mutex::new(Vec::with_capacity(pending.len()));
     let first_error = Mutex::new(None::<String>);
 
-    pending.par_iter().for_each(|(relative, path, size)| {
-        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return;
-        }
-        if first_error.lock().expect("manifest error mutex poisoned").is_some() {
-            return;
-        }
-        match compute_file_sha256(path, cancelled) {
-            Ok(sha256) => results.lock().expect("manifest result mutex poisoned").push(
-                ManifestEntry {
-                    path: relative.clone(),
-                    size: *size,
-                    sha256,
-                },
-            ),
-            Err(error) => {
-                let mut slot = first_error.lock().expect("manifest error mutex poisoned");
-                if slot.is_none() {
-                    *slot = Some(error.to_string());
+    let worker_count = pending.len().min(4).max(1);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_count)
+        .build()
+        .context("创建 Manifest 哈希线程池失败")?;
+    pool.install(|| {
+        pending.par_iter().for_each(|(relative, path, size)| {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return;
+            }
+            if first_error.lock().expect("manifest error mutex poisoned").is_some() {
+                return;
+            }
+            match compute_file_sha256(path, cancelled) {
+                Ok(sha256) => results.lock().expect("manifest result mutex poisoned").push(
+                    ManifestEntry {
+                        path: relative.clone(),
+                        size: *size,
+                        sha256,
+                    },
+                ),
+                Err(error) => {
+                    let mut slot = first_error.lock().expect("manifest error mutex poisoned");
+                    if slot.is_none() {
+                        *slot = Some(error.to_string());
+                    }
                 }
             }
-        }
+        });
     });
 
     if let Some(error) = first_error.into_inner().expect("manifest error mutex poisoned") {
