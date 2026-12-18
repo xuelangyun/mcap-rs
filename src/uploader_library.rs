@@ -167,7 +167,7 @@ fn build_row(
         .duration_since(UNIX_EPOCH)
         .context("文件修改时间早于 Unix epoch")?
         .as_nanos();
-    let timing = mcap_reader::inspect(file).ok();
+    let timing = crate::mcap_timing::read_recording_timing(file).ok();
     let relative_directory = if archived {
         format!("{task}/{uuid}")
     } else {
@@ -208,9 +208,9 @@ fn build_row(
         mtime_ms: modified_ns as f64 / 1_000_000.0,
         status,
         uploaded,
-        duration_seconds: timing.as_ref().map_or(0.0, |v| v.global_duration_ns as f64 / 1e9),
-        start_time_ns: timing.as_ref().map_or_else(String::new, |v| v.global_start_ns.to_string()),
-        end_time_ns: timing.as_ref().map_or_else(String::new, |v| v.global_end_ns.to_string()),
+        duration_seconds: timing.as_ref().map_or(0.0, |v| (v.end_ns - v.start_ns) as f64 / 1e9),
+        start_time_ns: timing.as_ref().map_or_else(String::new, |v| v.start_ns.to_string()),
+        end_time_ns: timing.as_ref().map_or_else(String::new, |v| v.end_ns.to_string()),
         error,
     })
 }
