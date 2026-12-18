@@ -420,7 +420,7 @@ pub fn write_upload_receipt(
     serde_json::to_writer_pretty(&mut temp, &receipt)
         .context("序列化上传回执失败")?;
     use std::io::Write;
-    temp.write_all(b"\\n").context("写入上传回执换行失败")?;
+    temp.write_all(b"\n").context("写入上传回执换行失败")?;
     temp.as_file().sync_all().context("同步上传回执失败")?;
     temp.persist(&path)
         .map_err(|error| error.error)
