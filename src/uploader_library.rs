@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::UNIX_EPOCH,
 };
 
@@ -11,6 +12,40 @@ use std::{
 const FAIL_MARKER: &str = ".qc_fail";
 const PASS_MARKER: &str = ".qc_pass";
 const QC_RECORD: &str = "qc_record.json";
+
+const TIMING_CACHE_CAPACITY: usize = 2048;
+type TimingCacheValue = (u64, u128, Option<crate::mcap_timing::RecordingTiming>);
+static TIMING_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, TimingCacheValue>>> = OnceLock::new();
+
+fn cached_timing(
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Option<crate::mcap_timing::RecordingTiming> {
+    let modified_ns = metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let key = path.to_path_buf();
+    let cache = TIMING_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(entries) = cache.lock() {
+        if let Some((size, cached_mtime, timing)) = entries.get(&key) {
+            if *size == metadata.len() && *cached_mtime == modified_ns {
+                return *timing;
+            }
+        }
+    }
+
+    let timing = crate::mcap_timing::read_recording_timing(path).ok();
+    if let Ok(mut entries) = cache.lock() {
+        if entries.len() >= TIMING_CACHE_CAPACITY {
+            entries.clear();
+        }
+        entries.insert(key, (metadata.len(), modified_ns, timing));
+    }
+    timing
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,7 +201,7 @@ fn build_row(
         .duration_since(UNIX_EPOCH)
         .context("文件修改时间早于 Unix epoch")?
         .as_nanos();
-    let timing = crate::mcap_timing::read_recording_timing(file).ok();
+    let timing = cached_timing(file, &metadata);
     let relative_directory = if archived {
         format!("{task}/{uuid}")
     } else {
