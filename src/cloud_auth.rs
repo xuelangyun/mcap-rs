@@ -343,7 +343,7 @@ impl CloudAuthClient {
             policy.release.as_ref().map(|release| release.version.clone()).filter(|v| !v.is_empty())
                 .unwrap_or_else(|| required.clone())
         };
-        let outdated = compare_semver(app_version, required).is_some_and(|cmp| cmp < 0)
+        let outdated = compare_semver(app_version, required).is_some_and(|cmp| cmp == std::cmp::Ordering::Less)
             || compare_semver(app_version, &latest).is_some_and(|cmp| cmp < 0);
         {
             let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
