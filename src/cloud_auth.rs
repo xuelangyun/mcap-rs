@@ -211,6 +211,7 @@ pub struct CloudAuthClient {
     device_path: PathBuf,
     http: Client,
     state: Mutex<AuthState>,
+    refresh_gate: tokio::sync::Mutex<()>,
 }
 
 impl CloudAuthClient {
@@ -255,7 +256,12 @@ impl CloudAuthClient {
             .pool_max_idle_per_host(16)
             .build()
             .context("初始化云端 HTTP 客户端失败")?;
-        Ok(Self { device_path, http, state: Mutex::new(state) })
+        Ok(Self {
+            device_path,
+            http,
+            state: Mutex::new(state),
+            refresh_gate: tokio::sync::Mutex::new(()),
+        })
     }
 
     pub fn snapshot(&self, api_url: &str) -> CloudAuthSnapshot {
@@ -412,6 +418,9 @@ impl CloudAuthClient {
     }
 
     pub async fn refresh(&self, api_url: &str, app_version: &str) -> Result<CloudAuthSnapshot> {
+        let Ok(_refresh_guard) = self.refresh_gate.try_lock() else {
+            return Ok(self.snapshot(api_url));
+        };
         let token = {
             let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             state.device.as_ref().map(|device| device.token.clone())
