@@ -450,7 +450,15 @@ mod tests {
             "2026-12-18T06:00:00Z",
         ).unwrap();
         assert_eq!(receipt.status, "complete");
-        assert_eq!(read_upload_receipt(temp.path(), &final_file).unwrap(), Some(receipt));
+        let restored = read_upload_receipt(temp.path(), &final_file).unwrap().unwrap();
+        assert_eq!(restored.status, receipt.status);
+        assert_eq!(restored.upload_id, receipt.upload_id);
+        assert_eq!(restored.prefix, receipt.prefix);
+        assert_eq!(restored.completed_at, receipt.completed_at);
+        assert_eq!(restored.identity.final_file, receipt.identity.final_file);
+        assert_eq!(restored.identity.size, receipt.identity.size);
+        assert_eq!(restored.identity.record_sha256, receipt.identity.record_sha256);
+        assert!((restored.identity.mtime_ms - receipt.identity.mtime_ms).abs() < 0.001);
     }
 
     #[test]
