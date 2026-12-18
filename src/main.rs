@@ -236,6 +236,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/upload/auth/register", post(cloud_register))
         .route("/api/upload/auth/logout", post(cloud_logout))
         .route("/api/upload/cloud/status", post(check_cloud_upload_status))
+        .route("/api/upload/cloud/authorize", post(authorize_cloud_upload))
+        .route("/api/upload/cloud/{upload_id}/complete", post(complete_cloud_upload))
+        .route("/api/upload/cloud/progress", post(report_cloud_upload_progress))
         .route("/api/stats/overview", get(stats_overview))
         .route("/api/stats/schedules", get(stats_schedules).put(put_stats_schedules))
         .route("/api/stats/schedules/import", post(import_stats_schedules))
@@ -558,6 +561,73 @@ async fn cloud_register(
     ).await {
         Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn authorize_cloud_upload(
+    State(state): State<StateData>,
+    Json(request): Json<cloud_auth::UploadAuthorizeRequest>,
+) -> impl IntoResponse {
+    if request.relative_directory.trim().is_empty()
+        || request.manifest.is_empty()
+        || request.metadata_policy != "cloud-original"
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError { error: "上传授权参数不完整或 metadataPolicy 不受支持".to_owned() }),
+        ).into_response();
+    }
+    let settings = state.upload_settings.get();
+    match state.cloud_auth.authorize_upload(&settings.api_url, &settings.client_version, request).await {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UploadCompleteRequest {
+    #[serde(default)]
+    resume: bool,
+}
+
+async fn complete_cloud_upload(
+    State(state): State<StateData>,
+    AxumPath(upload_id): AxumPath<String>,
+    Json(request): Json<UploadCompleteRequest>,
+) -> impl IntoResponse {
+    let settings = state.upload_settings.get();
+    match state.cloud_auth.complete_upload(
+        &settings.api_url,
+        &settings.client_version,
+        &upload_id,
+        request.resume,
+    ).await {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn report_cloud_upload_progress(
+    State(state): State<StateData>,
+    Json(request): Json<cloud_auth::UploadProgressReport>,
+) -> impl IntoResponse {
+    if request.source_id.trim().is_empty()
+        || request.upload_id.trim().is_empty()
+        || !request.progress.is_finite()
+        || !(0.0..=1.0).contains(&request.progress)
+        || request.transferred_bytes < 0
+        || request.total_bytes < 0
+    {
+        return (StatusCode::BAD_REQUEST, Json(ApiError { error: "上传进度参数无效".to_owned() })).into_response();
+    }
+    let settings = state.upload_settings.get();
+    match state.cloud_auth.report_upload_progress(
+        &settings.api_url,
+        &settings.client_version,
+        request,
+    ).await {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, Json(ApiError { error: error.to_string() })).into_response(),
     }
 }
 
