@@ -4,6 +4,7 @@ mod uploader;
 mod uploader_library;
 mod upload_settings;
 mod cloud_auth;
+mod upload_library_store;
 
 mod scanner;
 mod discover;
@@ -44,6 +45,7 @@ struct StateData {
     store: Arc<store::Store>,
     upload_settings: Arc<upload_settings::UploadSettingsStore>,
     cloud_auth: Arc<cloud_auth::CloudAuthClient>,
+    upload_library: Arc<upload_library_store::UploadLibraryStore>,
 }
 
 #[derive(Serialize)]
@@ -181,6 +183,9 @@ async fn main() -> anyhow::Result<()> {
         upload_state_dir.join("upload-settings.json"),
     )?);
     let cloud_auth = Arc::new(cloud_auth::CloudAuthClient::open(&upload_state_dir)?);
+    let upload_library = Arc::new(upload_library_store::UploadLibraryStore::open(
+        upload_state_dir.join("roots.json"),
+    )?);
     let stop = Arc::new(Notify::new());
     let state = StateData {
         root,
@@ -189,11 +194,16 @@ async fn main() -> anyhow::Result<()> {
         store,
         upload_settings,
         cloud_auth,
+        upload_library,
     };
     let app = Router::new()
         .route("/api/config", get(config))
         .route("/api/scan", post(scan))
         .route("/api/upload/library/scan", post(upload_library_scan))
+        .route("/api/upload/root", post(upload_root))
+        .route("/api/upload/roots/add", post(upload_root_add))
+        .route("/api/upload/roots/remove", post(upload_root_remove))
+        .route("/api/upload/refresh", post(upload_library_refresh))
         .route("/api/upload/settings", get(get_upload_settings).post(update_upload_settings))
         .route("/api/upload/cloud", get(get_cloud_state))
         .route("/api/upload/state", get(get_upload_state))
@@ -477,6 +487,7 @@ async fn get_upload_state(State(state): State<StateData>) -> impl IntoResponse {
     Json(serde_json::json!({
         "cloud": state.cloud_auth.snapshot(&settings.api_url),
         "settings": settings,
+        "roots": state.upload_library.roots(),
     }))
 }
 
@@ -573,6 +584,76 @@ async fn update_upload_settings(
             Json(ApiError { error: error.to_string() }),
         )
             .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UploadRootRequest {
+    path: String,
+    #[serde(default)]
+    append: bool,
+}
+
+fn upload_state_response(
+    state: &StateData,
+    library: upload_library_store::LibrarySnapshot,
+) -> impl IntoResponse {
+    let settings = state.upload_settings.get();
+    Json(serde_json::json!({
+        "cloud": state.cloud_auth.snapshot(&settings.api_url),
+        "settings": settings,
+        "library": library,
+        "roots": state.upload_library.roots(),
+    }))
+}
+
+async fn upload_root(
+    State(state): State<StateData>,
+    Json(request): Json<UploadRootRequest>,
+) -> impl IntoResponse {
+    let store = state.upload_library.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        if request.append { store.add_root(&request.path) } else { store.open_root(&request.path) }
+    }).await;
+    match result {
+        Ok(Ok(snapshot)) => upload_state_response(&state, snapshot).into_response(),
+        Ok(Err(error)) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn upload_root_add(
+    State(state): State<StateData>,
+    Json(request): Json<UploadRootRequest>,
+) -> impl IntoResponse {
+    let store = state.upload_library.clone();
+    let result = tokio::task::spawn_blocking(move || store.add_root(&request.path)).await;
+    match result {
+        Ok(Ok(snapshot)) => upload_state_response(&state, snapshot).into_response(),
+        Ok(Err(error)) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn upload_root_remove(
+    State(state): State<StateData>,
+    Json(request): Json<UploadRootRequest>,
+) -> impl IntoResponse {
+    let store = state.upload_library.clone();
+    let result = tokio::task::spawn_blocking(move || store.remove_root(&request.path)).await;
+    match result {
+        Ok(Ok(snapshot)) => upload_state_response(&state, snapshot).into_response(),
+        Ok(Err(error)) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn upload_library_refresh(State(state): State<StateData>) -> impl IntoResponse {
+    let store = state.upload_library.clone();
+    let result = tokio::task::spawn_blocking(move || store.refresh()).await;
+    match result {
+        Ok(snapshot) => upload_state_response(&state, snapshot).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
     }
 }
 
