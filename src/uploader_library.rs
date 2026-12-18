@@ -125,12 +125,25 @@ fn marker_status(directory: &Path) -> Result<String> {
             }
             let value: serde_json::Value =
                 serde_json::from_slice(&fs::read(record)?).context("解析 qc_record.json 失败")?;
-            match value.get("status").and_then(serde_json::Value::as_str) {
-                Some("pass" | "fail" | "pending") => {
-                    Ok(value["status"].as_str().unwrap().to_owned())
+            let status = match value.get("status").and_then(serde_json::Value::as_str) {
+                Some("pass" | "fail" | "pending") => value["status"].as_str().unwrap(),
+                _ => "pending",
+            };
+            if status == "pass" || status == "fail" {
+                let marker = directory.join(if status == "pass" { PASS_MARKER } else { FAIL_MARKER });
+                let other = directory.join(if status == "pass" { FAIL_MARKER } else { PASS_MARKER });
+                match fs::OpenOptions::new().write(true).create_new(true).open(&marker) {
+                    Ok(file) => file.sync_all().context("持久化质检标记失败")?,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+                    Err(error) => return Err(error.into()),
                 }
-                _ => Ok("pending".to_owned()),
+                match fs::remove_file(other) {
+                    Ok(()) => {},
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                    Err(error) => return Err(error.into()),
+                }
             }
+            Ok(status.to_owned())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("pending".to_owned()),
         Err(error) => Err(error.into()),
