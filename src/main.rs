@@ -982,7 +982,19 @@ async fn sync_manual_review(
     let Some(row) = snapshot.episodes.iter().find(|row| row.id == id) else {
         return "本机质检已更新；未能定位数据条目，云端同步暂未提交。".to_owned();
     };
-    if status == "pass" || status == "fail" {
+    // Go only writes a full PASS review after a unique CloudTask match plus
+    // environment, operator, and recording timing are available. Rust has not
+    // implemented the CloudTask catalogue/matching flow yet, so do not submit
+    // a PASS review with fabricated or unverified task metadata.
+    if status == "pass" {
+        return "本机质检已更新；Rust 版尚未接入云端任务匹配，暂未写入完整合格元数据或提交云端复核。".to_owned();
+    }
+    // Go's manual-review flow keeps an unauthenticated decision local. The
+    // review-sync queue remains available for records created while signed in.
+    if status == "fail" && user.is_none() {
+        return "本机质检已更新；未登录云端账号，暂未生成云端复核元数据。登录后可重新提交不合格质检。".to_owned();
+    }
+    if status == "fail" {
         let operator = user.as_ref().map(|value| value.username.as_str()).unwrap_or("");
         let supplier = user.as_ref().map(|value| value.supplier.as_str()).unwrap_or("");
         let task_directory = Path::new(&row.directory).parent()
