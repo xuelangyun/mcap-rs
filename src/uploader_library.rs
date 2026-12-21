@@ -368,6 +368,145 @@ pub fn scan_upload_library(raw_root: &Path) -> Result<LibrarySnapshot> {
     })
 }
 
+
+static REVIEW_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn write_episode_status(directory: &Path, status: &str) -> Result<()> {
+    let (marker, other) = match status {
+        "pass" => (PASS_MARKER, FAIL_MARKER),
+        "fail" => (FAIL_MARKER, PASS_MARKER),
+        "pending" => ("", ""),
+        _ => bail!("无效的质检状态：{status}"),
+    };
+    for name in [PASS_MARKER, FAIL_MARKER] {
+        let path = directory.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("清理质检标记失败：{}", path.display())),
+        }
+    }
+    if !marker.is_empty() {
+        let path = directory.join(marker);
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path)
+            .with_context(|| format!("创建质检标记失败：{}", path.display()))?;
+        use std::io::Write;
+        file.flush()?;
+        file.sync_all().context("持久化质检标记失败")?;
+    }
+
+    let record = directory.join(QC_RECORD);
+    if let Ok(meta) = fs::symlink_metadata(&record) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!("qc_record.json 不是普通文件");
+        }
+        if let Ok(bytes) = fs::read(&record) {
+            if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("status".into(), serde_json::Value::String(status.to_owned()));
+                    object.insert(
+                        "inspection_updated_at".into(),
+                        serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
+                    );
+                    if status == "pending" {
+                        object.insert("inspection_ended_at".into(), serde_json::Value::Null);
+                    }
+                    let mut temp = tempfile::NamedTempFile::new_in(directory)
+                        .context("创建质检记录临时文件失败")?;
+                    use std::io::Write;
+                    serde_json::to_writer_pretty(&mut temp, &value)?;
+                    temp.write_all(b"\n")?;
+                    temp.as_file().sync_all()?;
+                    temp.persist(&record).map_err(|error| error.error)
+                        .context("原子更新 qc_record.json 失败")?;
+                }
+            }
+        }
+    }
+    let _ = other;
+    Ok(())
+}
+
+/// 对齐 Go 上传库的本地手动质检：合格/不合格标记、fail_data 原子归档及撤销归位。
+/// 云端质检记录由云端同步模块负责；此函数只负责本地文件系统状态。
+pub fn review_upload_episode(raw_root: &Path, id: &str, status: &str) -> Result<LibrarySnapshot> {
+    let _guard = REVIEW_LOCK.get_or_init(|| Mutex::new(())).lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let id = id.trim().replace('\\', "/");
+    let mut id_parts = id.split('/');
+    let task = id_parts.next().unwrap_or_default();
+    let uuid = id_parts.next().unwrap_or_default();
+    if task.is_empty() || uuid.is_empty() || id_parts.next().is_some()
+        || [task, uuid].iter().any(|part| *part == "." || *part == ".." || part.contains(['/', '\\']))
+    {
+        bail!("数据条目 ID 格式无效");
+    }
+    let status = status.trim().to_ascii_lowercase();
+    if !matches!(status.as_str(), "pass" | "fail" | "pending") {
+        bail!("质检状态仅支持 pass、fail 或 pending");
+    }
+
+    let root = resolve_root(raw_root)?;
+    let snapshot = scan_upload_library(&root)?;
+    let row = snapshot.episodes.iter().find(|row| row.id == id)
+        .cloned().context("未找到指定数据条目")?;
+    if row.uploaded {
+        bail!("该条数据已完成上传，不能修改质检状态");
+    }
+    let current_dir = PathBuf::from(&row.directory);
+    let fail_root = root.parent().unwrap_or(&root).join("fail_data");
+    let archived = current_dir.starts_with(&fail_root);
+
+    let relative = Path::new(&row.relative_directory);
+    if relative.is_absolute() || relative.components().any(|component| !matches!(component, std::path::Component::Normal(_))) {
+        bail!("数据条目的相对目录不合法");
+    }
+
+    let target_dir = if status == "fail" {
+        fail_root.join(relative)
+    } else {
+        root.join(relative)
+    };
+
+    if status == "fail" && !archived {
+        if let Ok(meta) = fs::symlink_metadata(&fail_root) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!("fail_data 必须是普通目录，拒绝跟随符号链接");
+            }
+        } else {
+            fs::create_dir_all(&fail_root).context("创建 fail_data 目录失败")?;
+        }
+        if fs::symlink_metadata(&target_dir).is_ok() {
+            bail!("fail_data 中已存在同名数据，未覆盖任何文件");
+        }
+        fs::create_dir_all(target_dir.parent().context("归档目标缺少父目录")?)
+            .context("创建 fail_data 任务目录失败")?;
+        let lock_path = PathBuf::from(format!("{}.qc-moving", target_dir.display()));
+        let _lock = fs::OpenOptions::new().write(true).create_new(true).open(&lock_path)
+            .with_context(|| format!("归档目标正在被操作或存在中断锁：{}", lock_path.display()))?;
+        write_episode_status(&current_dir, "fail")?;
+        if let Err(error) = fs::rename(&current_dir, &target_dir) {
+            let _ = write_episode_status(&current_dir, &row.status);
+            let _ = fs::remove_file(&lock_path);
+            return Err(error).context("移动至 fail_data 失败，数据仍保留在原处");
+        }
+        let _ = fs::remove_file(&lock_path);
+    } else if status != "fail" && archived {
+        if fs::symlink_metadata(&target_dir).is_ok() {
+            bail!("原目录已存在同名数据，未覆盖任何文件");
+        }
+        fs::create_dir_all(target_dir.parent().context("原目录缺少父目录")?)
+            .context("创建原任务目录失败")?;
+        fs::rename(&current_dir, &target_dir)
+            .context("从 fail_data 移回原目录失败")?;
+        write_episode_status(&target_dir, &status)?;
+    } else {
+        write_episode_status(&current_dir, &status)?;
+    }
+
+    scan_upload_library(&root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
