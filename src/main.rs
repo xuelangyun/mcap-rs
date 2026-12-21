@@ -674,17 +674,22 @@ async fn authorize_cloud_upload(
     }
 
     let directory = std::path::PathBuf::from(&row.directory);
-    let actual_manifest = match tokio::task::spawn_blocking(move || {
-        crate::uploader::create_manifest(&directory, None)
+    let (actual_manifest, actual_meta) = match tokio::task::spawn_blocking(move || {
+        let manifest = crate::uploader::create_manifest(&directory, None)?;
+        let meta_bytes = std::fs::read(directory.join("meta.json"))
+            .context("读取本地 meta.json 失败")?;
+        let meta: serde_json::Value =
+            serde_json::from_slice(&meta_bytes).context("本地 meta.json 格式无效")?;
+        Ok::<_, anyhow::Error>((manifest, meta))
     }).await {
-        Ok(Ok(manifest)) => manifest,
+        Ok(Ok(result)) => result,
         Ok(Err(error)) => return (
             StatusCode::BAD_REQUEST,
-            Json(ApiError { error: format!("重新生成本地上传清单失败: {error}") }),
+            Json(ApiError { error: format!("重新验证本地上传目录失败: {error}") }),
         ).into_response(),
         Err(error) => return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError { error: format!("生成本地上传清单任务失败: {error}") }),
+            Json(ApiError { error: format!("验证本地上传目录任务失败: {error}") }),
         ).into_response(),
     };
     requested_manifest.sort_by(|a, b| a.path.cmp(&b.path));
@@ -692,6 +697,12 @@ async fn authorize_cloud_upload(
         return (
             StatusCode::CONFLICT,
             Json(ApiError { error: "客户端上传清单与本地实际文件不一致，请刷新目录并重新生成清单".to_owned() }),
+        ).into_response();
+    }
+    if request.meta != actual_meta {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError { error: "授权元数据与本地 meta.json 不一致，请重新生成上传请求".to_owned() }),
         ).into_response();
     }
 
