@@ -1059,6 +1059,7 @@ mod tests {
             "device_sn":"robot-01"
         });
         save_manual_review_metadata(
+            None,
             temp.path(), "episode-2", "task/episode-2/record.FIN.mcap",
             "pass", Some(&task), Some(&defaults), "site_001", "op02",
             "user-1", "inspector", "supplier-a",
@@ -1084,6 +1085,7 @@ mod tests {
         let original = b"{not-json";
         fs::write(temp.path().join("meta.json"), original).unwrap();
         let result = save_manual_review_metadata(
+            None,
             temp.path(), "episode-9", "record.FIN.mcap",
             "fail", None, None, "", "", "user-1", "inspector", "supplier-a", "", "", 0.0,
         );
@@ -1173,6 +1175,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("meta.json"), br#"{"environment-id":"env-existing"}"#).unwrap();
         save_manual_review_metadata(
+            None,
             temp.path(), "episode-1", "record.FIN.mcap",
             "pass", None, None, "site_001", "op02", "user-1", "inspector", "supplier-a",
             "", "", 0.0,
