@@ -706,7 +706,7 @@ impl CloudAuthClient {
             let payload: ApiErrorBody = serde_json::from_slice(&bytes).unwrap_or(ApiErrorBody {
                 error: None, code: None,
             });
-            let code = payload.code.unwrap_or_else(|| "UNKNOWN".to_owned());
+            let code = payload.code.as_deref().unwrap_or("UNKNOWN");
             let message = payload.error.filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "云端请求失败。".to_owned());
             if status == StatusCode::UNAUTHORIZED && token.is_some() {
