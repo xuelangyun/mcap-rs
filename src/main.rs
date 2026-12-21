@@ -950,6 +950,53 @@ async fn upload_library_refresh(State(state): State<StateData>) -> impl IntoResp
 }
 
 
+fn normalize_cloud_task_key(value: &str) -> String {
+    let normalized: String = value.trim().to_ascii_lowercase()
+        .chars()
+        .filter(|ch| !matches!(ch, ' ' | '_' | '-'))
+        .collect();
+    if let Some(number) = normalized.strip_prefix("prt") {
+        if let Ok(number) = number.parse::<u64>() {
+            return format!("prt{number}");
+        }
+    }
+    normalized
+}
+
+fn match_cloud_task(
+    task_directory: &str,
+    tasks: &[cloud_auth::CloudTask],
+    existing_task_id: &str,
+) -> Option<cloud_auth::CloudTask> {
+    let inferred = qcmeta::parse_task_dir(task_directory);
+    if !inferred.task_code.is_empty() {
+        let key = normalize_cloud_task_key(&inferred.task_code);
+        let matches: Vec<_> = tasks.iter().filter(|task| {
+            let id = if task.id.trim().is_empty() { &task.task_id } else { &task.id };
+            normalize_cloud_task_key(id) == key
+        }).collect();
+        return (matches.len() == 1).then(|| matches[0].clone());
+    }
+
+    let directory_key = normalize_cloud_task_key(task_directory);
+    let matches: Vec<_> = tasks.iter().filter(|task| {
+        let label = if task.name.trim().is_empty() { &task.task_name } else { &task.name };
+        let label_key = normalize_cloud_task_key(label);
+        !label_key.is_empty() && directory_key.contains(&label_key)
+    }).collect();
+    if matches.len() == 1 {
+        return Some(matches[0].clone());
+    }
+
+    if !existing_task_id.trim().is_empty() {
+        return tasks.iter().find(|task| {
+            let id = if task.id.trim().is_empty() { &task.task_id } else { &task.id };
+            id == existing_task_id
+        }).cloned();
+    }
+    None
+}
+
 fn unix_seconds_to_ns(value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() { return None; }
@@ -982,33 +1029,62 @@ async fn sync_manual_review(
     let Some(row) = snapshot.episodes.iter().find(|row| row.id == id) else {
         return "本机质检已更新；未能定位数据条目，云端同步暂未提交。".to_owned();
     };
-    // Go only writes a full PASS review after a unique CloudTask match plus
-    // environment, operator, and recording timing are available. Rust has not
-    // implemented the CloudTask catalogue/matching flow yet, so do not submit
-    // a PASS review with fabricated or unverified task metadata.
-    if status == "pass" {
-        return "本机质检已更新；Rust 版尚未接入云端任务匹配，暂未写入完整合格元数据或提交云端复核。".to_owned();
+    let operator = user.as_ref().map(|value| value.username.as_str()).unwrap_or("");
+    let supplier = user.as_ref().map(|value| value.supplier.as_str()).unwrap_or("");
+    let task_directory = Path::new(&row.directory).parent()
+        .and_then(Path::file_name)
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let inferred = qcmeta::parse_task_dir(&task_directory);
+    let meta_path = Path::new(&row.directory).join("meta.json");
+    let existing_meta = std::fs::read(&meta_path).ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let existing_task_id = existing_meta.get("task-id").and_then(serde_json::Value::as_str).unwrap_or("");
+    let (tasks, defaults) = state.cloud_auth.tasks_and_defaults();
+    let matched_task = match_cloud_task(&task_directory, &tasks, existing_task_id);
+    let environment_id = existing_meta.get("environment-id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&inferred.site_code);
+    let existing_collector = existing_meta.get("collector")
+        .and_then(|value| value.get("username"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let operator_id = existing_meta.get("operator-id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            if !existing_collector.trim().is_empty() { existing_collector } else { &inferred.operator_suffix }
+        });
+    let has_timing = !row.start_time_unix.is_empty()
+        && !row.end_time_unix.is_empty()
+        && row.duration_seconds > 0.0;
+    let can_write_metadata = user.is_some() && (
+        status == "fail"
+        || (status == "pass"
+            && matched_task.is_some()
+            && !environment_id.trim().is_empty()
+            && !operator_id.trim().is_empty()
+            && has_timing)
+    );
+    if (status == "pass" || status == "fail") && !can_write_metadata {
+        if user.is_none() {
+            return "本机质检已更新；未登录云端账号，完整元数据和云端复核暂未提交。".to_owned();
+        }
+        return "本机质检已更新；任务未能唯一匹配，或场景、采集员、采集时间不完整，暂未提交合格复核。".to_owned();
     }
-    // Go's manual-review flow keeps an unauthenticated decision local. The
-    // review-sync queue remains available for records created while signed in.
-    if status == "fail" && user.is_none() {
-        return "本机质检已更新；未登录云端账号，暂未生成云端复核元数据。登录后可重新提交不合格质检。".to_owned();
-    }
-    if status == "fail" {
-        let operator = user.as_ref().map(|value| value.username.as_str()).unwrap_or("");
-        let supplier = user.as_ref().map(|value| value.supplier.as_str()).unwrap_or("");
-        let task_directory = Path::new(&row.directory).parent()
-            .and_then(Path::file_name)
-            .map(|value| value.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let inferred = qcmeta::parse_task_dir(&task_directory);
+    if can_write_metadata {
         if let Err(error) = uploader_library::save_manual_review_metadata(
             Path::new(&row.directory),
             &row.uuid,
             &row.relative_file,
             status,
-            &inferred.site_code,
-            &inferred.operator_suffix,
+            matched_task.as_ref(),
+            defaults.as_ref(),
+            environment_id,
+            operator_id,
             user.as_ref().map(|value| value.id.as_str()).unwrap_or(""),
             operator,
             supplier,
@@ -1019,7 +1095,6 @@ async fn sync_manual_review(
             return format!("本机质检已更新；写入质检元数据失败，云端同步暂未提交：{error}");
         }
     }
-    let meta_path = Path::new(&row.directory).join("meta.json");
     let meta = match std::fs::read(&meta_path) {
         Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
             Ok(value) if value.is_object() => value,
