@@ -383,6 +383,22 @@ fn atomic_write(directory: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn unix_seconds_to_ns_local(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() { return None; }
+    let negative = value.starts_with('-');
+    let unsigned = value.strip_prefix('-').unwrap_or(value);
+    let (seconds, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if !seconds.chars().all(|ch| ch.is_ascii_digit())
+        || !fraction.chars().all(|ch| ch.is_ascii_digit())
+        || fraction.len() > 9
+    { return None; }
+    let seconds = seconds.parse::<i128>().ok()?;
+    let fraction = format!("{fraction:0<9}").parse::<i128>().ok()?;
+    let total = seconds.checked_mul(1_000_000_000)?.checked_add(fraction)?;
+    Some(if negative { (-total).to_string() } else { total.to_string() })
+}
+
 fn recover_metadata_journal(directory: &Path) -> Result<()> {
     use base64::Engine as _;
     let path = directory.join(METADATA_JOURNAL);
@@ -519,10 +535,10 @@ pub fn save_manual_review_metadata(
         qc.insert("end_time_unix".into(), Value::String(end_time_unix.to_owned()));
         qc.insert("collection_duration_seconds".into(), serde_json::json!(duration_seconds));
         qc.insert("timing_source".into(), Value::String("mcap".into()));
-        if let Some(value) = crate::main_unix_seconds_to_ns_placeholder(start_time_unix) {
+        if let Some(value) = unix_seconds_to_ns_local(start_time_unix) {
             qc.insert("start_time_ns".into(), Value::String(value));
         }
-        if let Some(value) = crate::main_unix_seconds_to_ns_placeholder(end_time_unix) {
+        if let Some(value) = unix_seconds_to_ns_local(end_time_unix) {
             qc.insert("end_time_ns".into(), Value::String(value));
         }
     } else {
