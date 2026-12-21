@@ -143,6 +143,25 @@ impl UploadCheckpoint {
         total.min(self.file_size)
     }
 
+    /// Keep only locally acknowledged parts that still match OSS ListParts.
+    /// Remote-only parts are deliberately excluded from CompleteMultipartUpload.
+    pub fn reconcile_remote_parts(
+        &mut self,
+        remote_parts: &[RemotePart],
+    ) -> Result<u64> {
+        self.validate_parts()?;
+        let remote = remote_parts.iter()
+            .map(|part| (part.part_number, (part.etag.as_str(), part.size)))
+            .collect::<BTreeMap<_, _>>();
+        self.completed_parts.retain(|number, local| {
+            remote.get(number).is_some_and(|(etag, size)| {
+                *etag == local.etag && *size == local.size
+            })
+        });
+        self.validate_parts()?;
+        Ok(self.contiguous_bytes())
+    }
+
     pub fn validate_parts(&self) -> Result<()> {
         let part_count = self.file_size.div_ceil(self.part_size);
         for (&number, part) in &self.completed_parts {
@@ -256,6 +275,30 @@ mod tests {
         assert!(checkpoint.validate_parts().is_ok());
         checkpoint.record_part(4, "etag-4", 1).unwrap();
         assert!(checkpoint.validate_parts().is_err());
+    }
+
+    #[test]
+    fn reconciliation_keeps_only_matching_local_parts() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("record.mcap");
+        fs::write(&source, vec![1_u8; 10]).unwrap();
+        let mut checkpoint =
+            UploadCheckpoint::new(&source, "bucket", "key", "upload-1", 4).unwrap();
+        checkpoint.record_part(1, "etag-1", 4).unwrap();
+        checkpoint.record_part(2, "etag-2", 4).unwrap();
+        checkpoint.record_part(3, "etag-3", 2).unwrap();
+
+        let remote = vec![
+            RemotePart { part_number: 1, etag: "etag-1".into(), size: 4 },
+            RemotePart { part_number: 2, etag: "wrong-etag".into(), size: 4 },
+            RemotePart { part_number: 3, etag: "etag-3".into(), size: 2 },
+            RemotePart { part_number: 4, etag: "remote-only".into(), size: 1 },
+        ];
+        assert_eq!(checkpoint.reconcile_remote_parts(&remote).unwrap(), 4);
+        assert_eq!(checkpoint.completed_parts.len(), 2);
+        assert!(checkpoint.completed_parts.contains_key(&1));
+        assert!(!checkpoint.completed_parts.contains_key(&2));
+        assert!(checkpoint.completed_parts.contains_key(&3));
     }
 
     #[test]
