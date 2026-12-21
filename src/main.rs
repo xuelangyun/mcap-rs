@@ -5,6 +5,7 @@ mod uploader_library;
 mod upload_settings;
 mod cloud_auth;
 mod upload_library_store;
+mod oss_transfer;
 
 mod scanner;
 mod discover;
