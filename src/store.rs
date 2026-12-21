@@ -443,6 +443,19 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_video_topics_topic ON episode_video_topics(topic);"
         ).context("初始化 SQLite 数据表失败")?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS upload_review_sync (
+                owner_id TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                last_error TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(owner_id, source_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_upload_review_sync_status
+               ON upload_review_sync(owner_id, status, updated_at);"
+        ).context("初始化云端质检同步队列表失败")?;
         let has_metadata_column: i64 = connection.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name='metadata_json'",
             [],
@@ -546,6 +559,47 @@ impl Store {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    pub fn enqueue_review_sync(&self, owner_id: &str, source_id: &str, payload_json: &str) -> Result<()> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        connection.execute(
+            "INSERT INTO upload_review_sync(owner_id,source_id,payload_json,status,last_error,updated_at)
+             VALUES(?1,?2,?3,'pending','',?4)
+             ON CONFLICT(owner_id,source_id) DO UPDATE SET
+               payload_json=excluded.payload_json,status='pending',last_error='',updated_at=excluded.updated_at",
+            params![owner_id, source_id, payload_json, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_review_sync(&self, owner_id: &str) -> Result<Vec<(String, String)>> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let mut statement = connection.prepare(
+            "SELECT source_id,payload_json FROM upload_review_sync
+             WHERE owner_id=?1 AND status='pending' ORDER BY updated_at,source_id"
+        )?;
+        let rows = statement.query_map(params![owner_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn finish_review_sync(&self, owner_id: &str, source_id: &str) -> Result<()> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        connection.execute(
+            "DELETE FROM upload_review_sync WHERE owner_id=?1 AND source_id=?2",
+            params![owner_id, source_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn fail_review_sync(&self, owner_id: &str, source_id: &str, error: &str) -> Result<()> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        connection.execute(
+            "UPDATE upload_review_sync SET last_error=?3,updated_at=?4
+             WHERE owner_id=?1 AND source_id=?2",
+            params![owner_id, source_id, error, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64],
+        )?;
+        Ok(())
     }
 
     pub fn list_schedules(&self) -> Result<Vec<schedule::Rule>> {
