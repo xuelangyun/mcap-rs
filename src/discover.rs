@@ -46,6 +46,8 @@ pub fn discover_scan_targets(paths:&[PathBuf],auto_include_fail:bool)->anyhow::R
  };
  for raw in paths{
   let path=absolute_clean(raw).map_err(|error|anyhow::anyhow!("访问路径失败 {}: {error}",raw.display()))?;
+  // Match Go DiscoverScanTargets: ignore any selected path containing a yujian segment.
+  if has_ignored_path_segment(&path) { continue; }
   if !path.is_dir(){anyhow::bail!("指定路径不是目录: {}",path.display());}
   let data_original=path.join(DATA_ORIGINAL);
   let fail_data=path.join(FAIL_DATA);
@@ -86,6 +88,8 @@ fn infer_bucket(path:&Path)->&'static str{
  for component in path.components(){let value=component.as_os_str().to_string_lossy();if eq(&value,FAIL_DATA){return FAIL_DATA;}if eq(&value,DATA_ORIGINAL){return DATA_ORIGINAL;}}
  CUSTOM
 }
+fn is_ignored_dir_name(name:&str)->bool{name.trim().eq_ignore_ascii_case("yujian")}
+fn has_ignored_path_segment(path:&Path)->bool{path.components().any(|part|is_ignored_dir_name(&part.as_os_str().to_string_lossy()))}
 fn comparison_key(path:&Path)->String{let value=path.to_string_lossy().into_owned();if cfg!(windows){value.to_lowercase()}else{value}}
 fn file_name(path:&Path)->String{path.file_name().unwrap_or_default().to_string_lossy().into_owned()}
 fn eq(left:&str,right:&str)->bool{left.eq_ignore_ascii_case(right)}
