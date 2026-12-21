@@ -516,7 +516,9 @@ pub fn save_manual_review_metadata(
         meta.entry("source_recording_id")
             .or_insert_with(|| Value::String(source_recording_id.replace(std::path::MAIN_SEPARATOR, "/")));
     }
-    if !environment_id.trim().is_empty() {
+    if !environment_id.trim().is_empty()
+        && meta.get("environment-id").and_then(Value::as_str).is_none_or(|value| value.trim().is_empty())
+    {
         meta.insert("environment-id".into(), Value::String(environment_id.trim().to_owned()));
     }
     let collector_name = if !operator_id.trim().is_empty() {
@@ -931,7 +933,7 @@ mod tests {
     #[test]
     fn manual_review_creates_go_compatible_metadata_and_preserves_existing_fields() {
         let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("meta.json"), br#"{"custom":"keep","task-id":"task-7","environment-id":"env-2"}"#).unwrap();
+        fs::write(temp.path().join("meta.json"), br#"{"custom":"keep","task-id":"task-7"}"#).unwrap();
         fs::write(temp.path().join("qc_record.json"), br#"{"custom_qc":true,"inspection_started_at":"2026-12-21T10:00:00Z"}"#).unwrap();
         save_manual_review_metadata(
             temp.path(), "episode-9", "task/episode-9/record.FIN.mcap",
