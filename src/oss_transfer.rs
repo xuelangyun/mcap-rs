@@ -269,3 +269,237 @@ mod tests {
         assert!(checkpoint.validate(&source, "bucket", "key", 4).is_err());
     }
 }
+
+
+/// Authenticated OSS transfer adapter. It intentionally exposes individual
+/// operations; scheduling, retries, and file-level progress remain owned by
+/// the upload manager rather than being hidden inside this client.
+pub struct OssTransferClient {
+    client: aliyun_oss::client::OSSClient,
+    bucket: String,
+}
+
+impl OssTransferClient {
+    pub fn new(
+        endpoint: &str,
+        region: &str,
+        bucket: &str,
+        credentials: &crate::cloud_auth::StsCredentials,
+    ) -> Result<Self> {
+        use aliyun_oss::{
+            client::OSSClient,
+            config::credentials::{Credentials, StaticCredentialsProvider},
+            types::region::Region,
+        };
+
+        if bucket.trim().is_empty()
+            || credentials.access_key_id.trim().is_empty()
+            || credentials.access_key_secret.trim().is_empty()
+        {
+            bail!("OSS Bucket 或 STS 凭据为空");
+        }
+
+        let (endpoint, region) = normalize_oss_endpoint(endpoint, region)?;
+        let mut builder = Credentials::builder()
+            .access_key_id(credentials.access_key_id.trim())
+            .access_key_secret(credentials.access_key_secret.trim());
+        if !credentials.security_token.trim().is_empty() {
+            builder = builder.security_token(credentials.security_token.trim());
+        }
+        let provider = StaticCredentialsProvider::new(builder.build()?);
+        let client = OSSClient::builder()
+            .region(Region::custom(endpoint.clone(), region))
+            .endpoint(endpoint)
+            .credentials_provider(provider)
+            .build()
+            .context("初始化阿里云 OSS 客户端失败")?;
+
+        Ok(Self {
+            client,
+            bucket: bucket.trim().to_owned(),
+        })
+    }
+
+    /// Direct PUT for files selected by the Go-compatible small-file policy.
+    pub async fn put_bytes(&self, key: &str, body: bytes::Bytes, sha256: &str) -> Result<()> {
+        if key.trim().is_empty() {
+            bail!("OSS Object Key 不能为空");
+        }
+        if sha256.trim().is_empty() {
+            bail!("上传文件 SHA-256 不能为空");
+        }
+        self.client
+            .bucket(&self.bucket)?
+            .put_object(key)
+            .body(body)
+            .metadata("sha256", sha256.trim())
+            .send()
+            .await
+            .context("OSS PutObject 失败")?;
+        Ok(())
+    }
+
+    pub async fn initiate_multipart(&self, key: &str, sha256: &str) -> Result<String> {
+        if key.trim().is_empty() || sha256.trim().is_empty() {
+            bail!("OSS Multipart 初始化参数不完整");
+        }
+        let result = self
+            .client
+            .bucket(&self.bucket)?
+            .initiate_multipart_upload(key)
+            .metadata("sha256", sha256.trim())
+            .send()
+            .await
+            .context("OSS InitiateMultipartUpload 失败")?;
+        if result.upload_id.trim().is_empty() {
+            bail!("OSS InitiateMultipartUpload 未返回 UploadId");
+        }
+        Ok(result.upload_id)
+    }
+
+    pub async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        body: bytes::Bytes,
+    ) -> Result<String> {
+        if key.trim().is_empty() || upload_id.trim().is_empty() {
+            bail!("OSS UploadPart 参数不完整");
+        }
+        if !(1..=10_000).contains(&part_number) || body.is_empty() {
+            bail!("OSS UploadPart 分片编号或内容无效");
+        }
+        let result = self
+            .client
+            .bucket(&self.bucket)?
+            .upload_part(key, upload_id, part_number)
+            .body(body)
+            .send()
+            .await
+            .with_context(|| format!("OSS UploadPart 第 {part_number} 片失败"))?;
+        if result.etag.trim().is_empty() {
+            bail!("OSS UploadPart 未返回 ETag: part={part_number}");
+        }
+        Ok(result.etag)
+    }
+
+    pub async fn complete_multipart(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[(u32, String)],
+    ) -> Result<()> {
+        if key.trim().is_empty() || upload_id.trim().is_empty() || parts.is_empty() {
+            bail!("OSS CompleteMultipartUpload 参数不完整");
+        }
+        let mut ordered = parts.to_vec();
+        ordered.sort_unstable_by_key(|(number, _)| *number);
+        for (index, (number, etag)) in ordered.iter().enumerate() {
+            if *number as usize != index + 1 || etag.trim().is_empty() {
+                bail!("OSS CompleteMultipartUpload 分片序号不连续或 ETag 为空");
+            }
+        }
+        let mut request = self
+            .client
+            .bucket(&self.bucket)?
+            .complete_multipart_upload(key, upload_id);
+        for (number, etag) in ordered {
+            request = request.part(number as i32, etag);
+        }
+        request
+            .send()
+            .await
+            .context("OSS CompleteMultipartUpload 失败")?;
+        Ok(())
+    }
+
+    pub async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
+        if key.trim().is_empty() || upload_id.trim().is_empty() {
+            bail!("OSS AbortMultipartUpload 参数不完整");
+        }
+        self.client
+            .bucket(&self.bucket)?
+            .abort_multipart_upload(key, upload_id)
+            .send()
+            .await
+            .context("OSS AbortMultipartUpload 失败")?;
+        Ok(())
+    }
+}
+
+fn normalize_oss_endpoint(raw_endpoint: &str, fallback_region: &str) -> Result<(String, String)> {
+    let raw = raw_endpoint.trim();
+    if raw.is_empty() {
+        bail!("OSS Endpoint 不能为空");
+    }
+    let with_scheme = if raw.contains("://") {
+        raw.to_owned()
+    } else {
+        format!("https://{raw}")
+    };
+    let parsed = url::Url::parse(&with_scheme).context("OSS Endpoint 格式无效")?;
+    if parsed.scheme() != "https"
+        && !(parsed.scheme() == "http"
+            && parsed.host_str().is_some_and(|host| host == "localhost" || host == "127.0.0.1"))
+    {
+        bail!("OSS Endpoint 必须使用 HTTPS");
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        bail!("OSS Endpoint 不允许包含凭据、路径、查询参数或片段");
+    }
+    let host = parsed.host_str().context("OSS Endpoint 缺少主机名")?;
+    let endpoint = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+
+    let mut region = fallback_region.trim().to_owned();
+    let lower = host.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("oss-") {
+        if let Some(domainless) = rest.strip_suffix(".aliyuncs.com") {
+            let candidate = domainless
+                .strip_suffix("-internal")
+                .or_else(|| domainless.strip_suffix("-accelerate"))
+                .or_else(|| domainless.strip_suffix("-overseas"))
+                .unwrap_or(domainless);
+            if !candidate.is_empty() {
+                region = candidate.to_owned();
+            }
+        }
+    }
+    if region.is_empty() {
+        bail!("无法从 OSS Endpoint 推断 Region，且未提供备用 Region");
+    }
+    Ok((endpoint, region))
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_region_is_inferred_like_go_client() {
+        assert_eq!(
+            normalize_oss_endpoint("oss-cn-beijing-internal.aliyuncs.com", "cn-hangzhou")
+                .unwrap(),
+            ("oss-cn-beijing-internal.aliyuncs.com".into(), "cn-beijing".into())
+        );
+        assert_eq!(
+            normalize_oss_endpoint("https://oss-cn-shanghai.aliyuncs.com/", "")
+                .unwrap(),
+            ("oss-cn-shanghai.aliyuncs.com".into(), "cn-shanghai".into())
+        );
+    }
+
+    #[test]
+    fn endpoint_rejects_plaintext_and_path_prefix() {
+        assert!(normalize_oss_endpoint("http://oss-cn-beijing.aliyuncs.com", "cn-beijing").is_err());
+        assert!(normalize_oss_endpoint("https://oss.example.com/path", "cn-beijing").is_err());
+    }
+}
