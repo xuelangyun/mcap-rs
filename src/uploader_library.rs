@@ -879,4 +879,45 @@ mod tests {
         fs::write(temp.path().join(FAIL_MARKER), b"x").unwrap();
         assert!(marker_status(temp.path()).is_err());
     }
+    #[test]
+    fn manual_review_creates_go_compatible_metadata_and_preserves_existing_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("meta.json"), br#"{"custom":"keep","task-id":"task-7","environment-id":"env-2"}"#).unwrap();
+        fs::write(temp.path().join("qc_record.json"), br#"{"custom_qc":true,"inspection_started_at":"2026-12-21T10:00:00Z"}"#).unwrap();
+        save_manual_review_metadata(
+            temp.path(), "episode-9", "task/episode-9/record.FIN.mcap",
+            "pass", "operator-1", "supplier-a",
+            "1700000000.123456789", "1700000010.123456789", 10.0,
+        ).unwrap();
+
+        let meta: serde_json::Value = serde_json::from_slice(&fs::read(temp.path().join("meta.json")).unwrap()).unwrap();
+        let qc: serde_json::Value = serde_json::from_slice(&fs::read(temp.path().join("qc_record.json")).unwrap()).unwrap();
+        assert_eq!(meta["custom"], "keep");
+        assert_eq!(meta["episode-uuid"], "episode-9");
+        assert_eq!(meta["task-id"], "task-7");
+        assert_eq!(meta["operator-id"], "operator-1");
+        assert_eq!(meta["source_recording_id"], "task/episode-9/record.FIN.mcap");
+        assert_eq!(qc["custom_qc"], true);
+        assert_eq!(qc["status"], "pass");
+        assert_eq!(qc["inspection_started_at"], "2026-12-21T10:00:00Z");
+        assert_eq!(qc["start_time_ns"], "1700000000123456789");
+        assert_eq!(qc["end_time_ns"], "1700000010123456789");
+        assert_eq!(qc["incomplete_fields"], serde_json::json!([]));
+        assert!(!temp.path().join(METADATA_JOURNAL).exists());
+    }
+
+    #[test]
+    fn manual_review_rejects_invalid_existing_metadata_without_overwriting_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = b"{not-json";
+        fs::write(temp.path().join("meta.json"), original).unwrap();
+        let result = save_manual_review_metadata(
+            temp.path(), "episode-9", "record.FIN.mcap",
+            "fail", "operator-1", "supplier-a", "", "", 0.0,
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(temp.path().join("meta.json")).unwrap(), original);
+        assert!(!temp.path().join("qc_record.json").exists());
+    }
+
 }
