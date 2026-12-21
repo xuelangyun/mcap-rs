@@ -86,7 +86,7 @@ pub fn calc_adaptive_parallel(file_size: u64, part_size: u64, parallel_limit: u3
     if parallel_limit > 0 {
         parallel = parallel.min(parallel_limit);
     }
-    parallel.min(part_count as u32).max(1)
+    parallel.min(part_count.min(u32::MAX as u64) as u32).max(1)
 }
 
 /// Build the Go-compatible part plan; files at or below 16 MiB use a single PUT.
