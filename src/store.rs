@@ -573,6 +573,20 @@ impl Store {
         Ok(())
     }
 
+    pub fn claim_unowned_review_sync(&self, owner_id: &str) -> Result<usize> {
+        if owner_id.trim().is_empty() {
+            return Ok(0);
+        }
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let changed = connection.execute(
+            "UPDATE OR IGNORE upload_review_sync
+             SET owner_id=?1,updated_at=?2
+             WHERE owner_id='' AND status='pending'",
+            params![owner_id, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64],
+        )?;
+        Ok(changed)
+    }
+
     pub fn pending_review_sync(&self, owner_id: &str) -> Result<Vec<(String, String)>> {
         let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
         let mut statement = connection.prepare(
@@ -1890,6 +1904,11 @@ mod upload_review_sync_tests {
     fn review_sync_queue_is_persistent_and_scoped_to_cloud_user() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("review-queue.sqlite")).unwrap();
+        store.enqueue_review_sync("", "task/offline", r#"{"status":"pending"}"#).unwrap();
+        assert_eq!(store.claim_unowned_review_sync("user-a").unwrap(), 1);
+        assert_eq!(store.pending_review_sync("user-a").unwrap().len(), 1);
+        assert!(store.pending_review_sync("user-b").unwrap().is_empty());
+
         store.enqueue_review_sync("user-a", "task/episode-1", r#"{"status":"pass"}"#).unwrap();
         store.enqueue_review_sync("user-b", "task/episode-1", r#"{"status":"fail"}"#).unwrap();
 
