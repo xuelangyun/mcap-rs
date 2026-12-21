@@ -632,6 +632,42 @@ async fn authorize_cloud_upload(
         ).into_response();
     }
 
+    if request.review_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError { error: "缺少云端合格质检记录 ID".to_owned() }),
+        ).into_response();
+    }
+
+    // Match Go's AssertReviewSynced gate: finish sending local review records
+    // before asking the cloud service to authorize the corresponding episode.
+    let settings = state.upload_settings.get();
+    flush_pending_review_sync(&state).await;
+    let cloud_snapshot = state.cloud_auth.snapshot(&settings.api_url);
+    let Some(user_id) = cloud_snapshot.session.map(|user| user.id) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiError { error: "请先登录云端账号".to_owned() }),
+        ).into_response();
+    };
+    let (pending_reviews, failed_reviews) = match state.store.review_sync_counts(&user_id) {
+        Ok(counts) => counts,
+        Err(error) => return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: format!("检查云端质检同步状态失败: {error}") }),
+        ).into_response(),
+    };
+    if pending_reviews > 0 || failed_reviews > 0 {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                error: format!(
+                    "云端尚未确认全部质检记录（待同步 {pending_reviews} 条，失败 {failed_reviews} 条），暂不能申请上传授权"
+                ),
+            }),
+        ).into_response();
+    }
+
     if request.manifest.iter().any(|entry| entry.size < 0) {
         return (
             StatusCode::BAD_REQUEST,
@@ -708,7 +744,6 @@ async fn authorize_cloud_upload(
         ).into_response();
     }
 
-    let settings = state.upload_settings.get();
     match state.cloud_auth.authorize_upload(&settings.api_url, &settings.client_version, request).await {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(error) => (StatusCode::BAD_GATEWAY, Json(ApiError { error: error.to_string() })).into_response(),
