@@ -46,9 +46,9 @@ pub fn discover_scan_targets(paths:&[PathBuf],auto_include_fail:bool)->anyhow::R
  };
  for raw in paths{
   let path=absolute_clean(raw).map_err(|error|anyhow::anyhow!("访问路径失败 {}: {error}",raw.display()))?;
-  // Match Go DiscoverScanTargets: ignore any selected path containing a yujian segment.
-  if has_ignored_path_segment(&path) { continue; }
   if !path.is_dir(){anyhow::bail!("指定路径不是目录: {}",path.display());}
+  // Match Go DiscoverScanTargets: validate the path first, then ignore yujian segments.
+  if has_ignored_path_segment(&path) { continue; }
   let data_original=path.join(DATA_ORIGINAL);
   let fail_data=path.join(FAIL_DATA);
   let has_original=data_original.is_dir();
