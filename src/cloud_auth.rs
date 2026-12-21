@@ -71,14 +71,35 @@ pub struct CloudPolicy {
     pub statistics: Option<CloudStatistics>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudTask {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub task_name: String,
+    #[serde(default)]
+    pub instruction: String,
+    #[serde(default)]
+    pub scene_name: String,
+    #[serde(default, rename = "scene_name")]
+    pub scene_name_alt: String,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BootstrapResponse {
     user: Option<CloudUser>,
     #[serde(default)]
-    tasks: Vec<serde_json::Value>,
+    tasks: Vec<CloudTask>,
     #[serde(default)]
     items: Vec<serde_json::Value>,
+    #[serde(default)]
+    meta_defaults: Option<serde_json::Value>,
     statistics: Option<CloudStatistics>,
 }
 
@@ -273,8 +294,9 @@ struct AuthState {
     locked: bool,
     lock_reason: String,
     policy: Option<CloudPolicy>,
-    tasks: Vec<serde_json::Value>,
+    tasks: Vec<CloudTask>,
     items: Vec<serde_json::Value>,
+    meta_defaults: Option<serde_json::Value>,
     bootstrapped_at: Option<Instant>,
     app_version: String,
 }
@@ -302,6 +324,7 @@ impl CloudAuthClient {
             policy: None,
             tasks: Vec::new(),
             items: Vec::new(),
+            meta_defaults: None,
             bootstrapped_at: None,
             app_version: String::new(),
         };
@@ -335,6 +358,12 @@ impl CloudAuthClient {
             state: Mutex::new(state),
             refresh_gate: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Return the cached task catalogue and cloud metadata defaults from /api/bootstrap.
+    pub fn tasks_and_defaults(&self) -> (Vec<CloudTask>, Option<serde_json::Value>) {
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.tasks.clone(), state.meta_defaults.clone())
     }
 
     pub fn snapshot(&self, api_url: &str) -> CloudAuthSnapshot {
@@ -565,6 +594,7 @@ impl CloudAuthClient {
             state.bootstrapped_at = None;
             state.tasks.clear();
             state.items.clear();
+            state.meta_defaults = None;
         }
         Ok(())
     }
@@ -645,6 +675,7 @@ impl CloudAuthClient {
             }
             state.tasks = data.tasks;
             state.items = data.items;
+            state.meta_defaults = data.meta_defaults;
             if data.statistics.is_some() {
                 state.statistics = data.statistics;
             }
@@ -818,5 +849,24 @@ mod tests {
         assert_eq!(client_platform(), "win32");
         #[cfg(target_arch = "x86_64")]
         assert_eq!(client_arch(), "x64");
+    } 
+    #[test]
+    fn bootstrap_decodes_cloud_tasks_scene_alias_and_metadata_defaults() {
+        let response: BootstrapResponse = serde_json::from_value(serde_json::json!({
+            "user": {"id":"u1","username":"reviewer","supplier":"supplier"},
+            "tasks": [{
+                "id":"PRT-544",
+                "name":"Pick and place",
+                "instruction":"Move the object",
+                "scene_name":"Kitchen"
+            }],
+            "items": [],
+            "metaDefaults": {"device_sn":"robot-1","country":"CN"}
+        })).unwrap();
+        assert_eq!(response.tasks.len(), 1);
+        assert_eq!(response.tasks[0].id, "PRT-544");
+        assert_eq!(response.tasks[0].scene_name_alt, "Kitchen");
+        assert_eq!(response.meta_defaults.unwrap()["device_sn"], "robot-1");
     }
+
 }
