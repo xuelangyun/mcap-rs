@@ -464,7 +464,9 @@ pub fn save_manual_review_metadata(
     episode_id: &str,
     source_recording_id: &str,
     status: &str,
+    environment_id: &str,
     operator_id: &str,
+    inspector_id: &str,
     operator_name: &str,
     supplier: &str,
     start_time_unix: &str,
@@ -514,18 +516,26 @@ pub fn save_manual_review_metadata(
         meta.entry("source_recording_id")
             .or_insert_with(|| Value::String(source_recording_id.replace(std::path::MAIN_SEPARATOR, "/")));
     }
-    if !operator_name.trim().is_empty() {
+    if !environment_id.trim().is_empty() {
+        meta.insert("environment-id".into(), Value::String(environment_id.trim().to_owned()));
+    }
+    let collector_name = if !operator_id.trim().is_empty() {
+        operator_id.trim()
+    } else {
+        operator_name.trim()
+    };
+    if !collector_name.is_empty() {
         let missing_operator = meta.get("operator-id")
             .and_then(Value::as_str).is_none_or(|value| value.trim().is_empty());
         if missing_operator {
-            meta.insert("operator-id".into(), Value::String(operator_name.trim().to_owned()));
+            meta.insert("operator-id".into(), Value::String(collector_name.to_owned()));
         }
     }
     if !meta.contains_key("collector")
-        && (!operator_name.trim().is_empty() || !supplier.trim().is_empty())
+        && (!collector_name.is_empty() || !supplier.trim().is_empty())
     {
         meta.insert("collector".into(), serde_json::json!({
-            "username": operator_name.trim(),
+            "username": collector_name,
             "supplier": supplier
         }));
     }
@@ -579,8 +589,8 @@ pub fn save_manual_review_metadata(
             "username": operator_name.trim(),
             "supplier": supplier
         });
-        if !operator_id.trim().is_empty() {
-            inspector["id"] = Value::String(operator_id.trim().to_owned());
+        if !inspector_id.trim().is_empty() {
+            inspector["id"] = Value::String(inspector_id.trim().to_owned());
         }
         qc.insert("inspector".into(), inspector);
     }
@@ -925,7 +935,7 @@ mod tests {
         fs::write(temp.path().join("qc_record.json"), br#"{"custom_qc":true,"inspection_started_at":"2026-12-21T10:00:00Z"}"#).unwrap();
         save_manual_review_metadata(
             temp.path(), "episode-9", "task/episode-9/record.FIN.mcap",
-            "pass", "user-1", "operator-1", "supplier-a",
+            "pass", "site_001", "op02", "user-1", "inspector", "supplier-a",
             "1700000000.123456789", "1700000010.123456789", 10.0,
         ).unwrap();
 
@@ -934,7 +944,9 @@ mod tests {
         assert_eq!(meta["custom"], "keep");
         assert_eq!(meta["episode-uuid"], "episode-9");
         assert_eq!(meta["task-id"], "task-7");
-        assert_eq!(meta["operator-id"], "operator-1");
+        assert_eq!(meta["operator-id"], "op02");
+        assert_eq!(meta["environment-id"], "site_001");
+        assert_eq!(meta["collector"]["username"], "op02");
         assert_eq!(meta["source_recording_id"], "task/episode-9/record.FIN.mcap");
         assert_eq!(qc["custom_qc"], true);
         assert_eq!(qc["status"], "pass");
@@ -953,7 +965,7 @@ mod tests {
         fs::write(temp.path().join("meta.json"), original).unwrap();
         let result = save_manual_review_metadata(
             temp.path(), "episode-9", "record.FIN.mcap",
-            "fail", "user-1", "operator-1", "supplier-a", "", "", 0.0,
+            "fail", "", "", "user-1", "inspector", "supplier-a", "", "", 0.0,
         );
         assert!(result.is_err());
         assert_eq!(fs::read(temp.path().join("meta.json")).unwrap(), original);
