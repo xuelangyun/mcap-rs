@@ -609,6 +609,28 @@ impl Store {
         Ok((pending, failed))
     }
 
+    pub fn failed_review_sync(&self, owner_id: &str) -> Result<Vec<(String, String, i64)>> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let mut statement = connection.prepare(
+            "SELECT source_id,last_error,updated_at FROM upload_review_sync
+             WHERE owner_id=?1 AND status='failed' ORDER BY updated_at DESC,source_id"
+        )?;
+        let rows = statement.query_map(params![owner_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn retry_review_sync(&self, owner_id: &str, source_id: &str) -> Result<bool> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let changed = connection.execute(
+            "UPDATE upload_review_sync SET status='pending',last_error='',updated_at=?3
+             WHERE owner_id=?1 AND source_id=?2 AND status='failed'",
+            params![owner_id, source_id, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn pending_review_sync(&self, owner_id: &str) -> Result<Vec<(String, String)>> {
         let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
         let mut statement = connection.prepare(
@@ -1947,7 +1969,10 @@ mod upload_review_sync_tests {
         let reopened = Store::open(dir.path().join("review-queue.sqlite")).unwrap();
         assert_eq!(reopened.pending_review_sync("user-a").unwrap().len(), 1);
         reopened.reject_review_sync("user-a", "task/episode-1", "HTTP 422 [INVALID_META]").unwrap();
-        assert!(reopened.pending_review_sync("user-a").unwrap().is_empty());
+        assert_eq!(reopened.failed_review_sync("user-a").unwrap()[0].1, "HTTP 422 [INVALID_META]");
+        assert!(reopened.retry_review_sync("user-a", "task/episode-1").unwrap());
+        assert_eq!(reopened.review_sync_counts("user-a").unwrap(), (1, 0));
+        assert!(reopened.pending_review_sync("user-a").unwrap().iter().any(|row| row.0 == "task/episode-1"));
         assert_eq!(reopened.pending_review_sync("user-b").unwrap().len(), 1);
         reopened.finish_review_sync("user-b", "task/episode-1").unwrap();
     }
