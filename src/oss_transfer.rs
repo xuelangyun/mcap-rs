@@ -3,7 +3,7 @@
 //! OSS file transfer with durable multipart checkpoints and remote reconciliation.
 
 use anyhow::{bail, Context, Result};
-use futures_util::future::try_join_all;
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -727,7 +727,12 @@ impl OssTransferClient {
                     Ok::<(), anyhow::Error>(())
                 });
             }
-            try_join_all(tasks).await?;
+            // Drain every in-flight part before returning an error. try_join_all
+            // drops sibling futures on the first failure, which can leave OSS-accepted
+            // parts without durable local ETags and force needless retransmission.
+            for result in join_all(tasks).await {
+                result?;
+            }
         }
 
         let final_checkpoint = checkpoint.lock().await.clone();
