@@ -1052,6 +1052,22 @@ mod tests {
     }
 
     #[test]
+    fn manual_review_uses_valid_frontend_started_at_timestamp() {
+        let temp = tempfile::tempdir().unwrap();
+        save_manual_review_metadata(
+            None,
+            temp.path(), "episode-started", "task/episode-started/record.FIN.mcap",
+            Some("2026-12-21T09:15:30.123Z"),
+            "fail", None, None, "", "", "user-1", "inspector", "supplier",
+            "", "", 0.0,
+        ).unwrap();
+        let qc: serde_json::Value = serde_json::from_slice(
+            &fs::read(temp.path().join("qc_record.json")).unwrap()
+        ).unwrap();
+        assert_eq!(qc["inspection_started_at"], "2026-12-21T09:15:30.123Z");
+    }
+
+    #[test]
     fn manual_review_merges_cloud_defaults_and_matched_task_fields() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("meta.json"), br#"{"city":"Existing City","collection_items":["cup"]}"#).unwrap();
