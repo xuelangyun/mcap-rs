@@ -82,6 +82,8 @@ struct UploadReviewRequest {
     root: String,
     id: String,
     status: String,
+    #[serde(default)]
+    started_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1020,6 +1022,7 @@ async fn sync_manual_review(
     snapshot: &uploader_library::LibrarySnapshot,
     id: &str,
     status: &str,
+    started_at: Option<&str>,
 ) -> String {
     let settings = state.upload_settings.get();
     let cloud = cloud_snapshot_with_review_counts(&state, &settings.api_url);
@@ -1081,6 +1084,7 @@ async fn sync_manual_review(
             Path::new(&row.directory),
             &row.uuid,
             &row.relative_file,
+            started_at,
             status,
             matched_task.as_ref(),
             defaults.as_ref(),
@@ -1255,13 +1259,14 @@ async fn upload_review(
     let root = PathBuf::from(request.root);
     let id = request.id;
     let status = request.status;
+    let started_at = request.started_at;
     let worker_id = id.clone();
     let worker_status = status.clone();
     match tokio::task::spawn_blocking(move || {
         uploader_library::review_upload_episode(&root, &worker_id, &worker_status)
     }).await {
         Ok(Ok(snapshot)) => {
-            let warning = sync_manual_review(&state, &snapshot, &id, &status).await;
+            let warning = sync_manual_review(&state, &snapshot, &id, &status, started_at.as_deref()).await;
             (StatusCode::OK, Json(serde_json::json!({ "snapshot": snapshot, "warning": warning }))).into_response()
         }
         Ok(Err(error)) => (
@@ -1286,7 +1291,7 @@ async fn upload_review_undo(
         uploader_library::review_upload_episode(&root, &worker_id, "pending")
     }).await {
         Ok(Ok(snapshot)) => {
-            let warning = sync_manual_review(&state, &snapshot, &id, "pending").await;
+            let warning = sync_manual_review(&state, &snapshot, &id, "pending", None).await;
             (StatusCode::OK, Json(serde_json::json!({ "snapshot": snapshot, "warning": warning }))).into_response()
         }
         Ok(Err(error)) => (
