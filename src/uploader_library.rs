@@ -1112,7 +1112,7 @@ mod tests {
         fs::write(episode.join("meta.json"), br#"{"old":true}"#).unwrap();
         save_manual_review_metadata(
             Some(&store), &episode, "episode-1", "record.FIN.mcap",
-            "fail", None, None, "", "", "user-1", "inspector", "supplier",
+            None, "fail", None, None, "", "", "user-1", "inspector", "supplier",
             "", "", 0.0,
         ).unwrap();
         let status = store.metadata_backup_status(1).unwrap();
@@ -1186,7 +1186,7 @@ mod tests {
         save_manual_review_metadata(
             None,
             temp.path(), "episode-1", "record.FIN.mcap",
-            "pass", None, None, "site_001", "op02", "user-1", "inspector", "supplier-a",
+            None, "pass", None, None, "site_001", "op02", "user-1", "inspector", "supplier-a",
             "", "", 0.0,
         ).unwrap();
         let meta: serde_json::Value = serde_json::from_slice(&fs::read(temp.path().join("meta.json")).unwrap()).unwrap();
