@@ -534,10 +534,26 @@ struct CloudRegisterRequest {
     supplier: String,
 }
 
+fn cloud_snapshot_with_review_counts(
+    state: &StateData,
+    api_url: &str,
+) -> cloud_auth::CloudAuthSnapshot {
+    let mut snapshot = state.cloud_auth.snapshot(api_url);
+    let owner_id = snapshot.session.as_ref()
+        .filter(|_| snapshot.logged_in)
+        .map(|user| user.id.as_str())
+        .unwrap_or("");
+    if let Ok((pending, failed)) = state.store.review_sync_counts(owner_id) {
+        snapshot.pending_reviews = pending;
+        snapshot.review_failures = failed;
+    }
+    snapshot
+}
+
 async fn get_upload_state(State(state): State<StateData>) -> impl IntoResponse {
     let settings = state.upload_settings.get();
     Json(serde_json::json!({
-        "cloud": state.cloud_auth.snapshot(&settings.api_url),
+        "cloud": cloud_snapshot_with_review_counts(&state, &settings.api_url),
         "settings": settings,
         "roots": state.upload_library.roots(),
     }))
@@ -545,13 +561,13 @@ async fn get_upload_state(State(state): State<StateData>) -> impl IntoResponse {
 
 async fn get_cloud_state(State(state): State<StateData>) -> impl IntoResponse {
     let settings = state.upload_settings.get();
-    Json(state.cloud_auth.snapshot(&settings.api_url))
+    Json(cloud_snapshot_with_review_counts(&state, &settings.api_url))
 }
 
 async fn refresh_cloud_state(State(state): State<StateData>) -> impl IntoResponse {
     let settings = state.upload_settings.get();
     match state.cloud_auth.refresh(&settings.api_url, &settings.client_version).await {
-        Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Ok(_) => (StatusCode::OK, Json(cloud_snapshot_with_review_counts(&state, &settings.api_url))).into_response(),
         Err(error) => (StatusCode::BAD_GATEWAY, Json(ApiError { error: error.to_string() })).into_response(),
     }
 }
@@ -719,7 +735,7 @@ fn upload_state_response(
 ) -> impl IntoResponse {
     let settings = state.upload_settings.get();
     Json(serde_json::json!({
-        "cloud": state.cloud_auth.snapshot(&settings.api_url),
+        "cloud": cloud_snapshot_with_review_counts(&state, &settings.api_url),
         "settings": settings,
         "library": library,
         "roots": state.upload_library.roots(),
@@ -806,7 +822,7 @@ async fn upload_reconcile(
         ).into_response();
     }
     let settings = state.upload_settings.get();
-    let cloud = state.cloud_auth.snapshot(&settings.api_url);
+    let cloud = cloud_snapshot_with_review_counts(&state, &settings.api_url);
     if !cloud.logged_in {
         return (StatusCode::BAD_REQUEST, Json(ApiError { error: "请先登录云端账号".to_owned() })).into_response();
     }
@@ -951,7 +967,7 @@ async fn sync_manual_review(
     status: &str,
 ) -> String {
     let settings = state.upload_settings.get();
-    let cloud = state.cloud_auth.snapshot(&settings.api_url);
+    let cloud = cloud_snapshot_with_review_counts(&state, &settings.api_url);
     let _sync_guard = state.review_sync_lock.lock().await;
     let user_id = cloud.session.filter(|_| cloud.logged_in).map(|user| user.id);
     let Some(row) = snapshot.episodes.iter().find(|row| row.id == id) else {
@@ -1044,7 +1060,7 @@ fn is_permanent_review_rejection(error: &str) -> bool {
 async fn flush_pending_review_sync(state: &StateData) {
     let _sync_guard = state.review_sync_lock.lock().await;
     let settings = state.upload_settings.get();
-    let cloud = state.cloud_auth.snapshot(&settings.api_url);
+    let cloud = cloud_snapshot_with_review_counts(&state, &settings.api_url);
     let Some(user) = cloud.session.filter(|_| cloud.logged_in) else { return; };
     let _ = state.store.claim_unowned_review_sync(&user.id);
     let Ok(pending) = state.store.pending_review_sync(&user.id) else { return; };
