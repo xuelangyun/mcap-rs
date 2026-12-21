@@ -512,7 +512,7 @@ pub fn save_manual_review_metadata(
     meta.insert("episode-uuid".into(), Value::String(episode_id.to_owned()));
     if !source_recording_id.trim().is_empty() {
         meta.entry("source_recording_id")
-            .or_insert_with(|| Value::String(source_recording_id.replace(std::path::MAIN_SEPARATOR, "/"))));
+            .or_insert_with(|| Value::String(source_recording_id.replace(std::path::MAIN_SEPARATOR, "/")));
     }
     if !operator_name.trim().is_empty() {
         let missing_operator = meta.get("operator-id")
