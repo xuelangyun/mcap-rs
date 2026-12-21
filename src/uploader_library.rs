@@ -431,6 +431,14 @@ fn write_episode_status(directory: &Path, status: &str) -> Result<()> {
     Ok(())
 }
 
+fn ensure_destination_absent(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => bail!("目标目录已存在同名数据，未覆盖任何文件：{}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("检查目标目录失败：{}", path.display())),
+    }
+}
+
 /// 对齐 Go 上传库的本地手动质检：合格/不合格标记、fail_data 原子归档及撤销归位。
 /// 云端质检记录由云端同步模块负责；此函数只负责本地文件系统状态。
 pub fn review_upload_episode(raw_root: &Path, id: &str, status: &str) -> Result<LibrarySnapshot> {
@@ -480,9 +488,7 @@ pub fn review_upload_episode(raw_root: &Path, id: &str, status: &str) -> Result<
         } else {
             fs::create_dir_all(&fail_root).context("创建 fail_data 目录失败")?;
         }
-        if fs::symlink_metadata(&target_dir).is_ok() {
-            bail!("fail_data 中已存在同名数据，未覆盖任何文件");
-        }
+        ensure_destination_absent(&target_dir)?;
         fs::create_dir_all(target_dir.parent().context("归档目标缺少父目录")?)
             .context("创建 fail_data 任务目录失败")?;
         let lock_path = PathBuf::from(format!("{}.qc-moving", target_dir.display()));
@@ -502,9 +508,7 @@ pub fn review_upload_episode(raw_root: &Path, id: &str, status: &str) -> Result<
         drop(_lock);
         let _ = fs::remove_file(&lock_path);
     } else if status != "fail" && archived {
-        if fs::symlink_metadata(&target_dir).is_ok() {
-            bail!("原目录已存在同名数据，未覆盖任何文件");
-        }
+        ensure_destination_absent(&target_dir)?;
         fs::create_dir_all(target_dir.parent().context("原目录缺少父目录")?)
             .context("创建原任务目录失败")?;
         fs::rename(&current_dir, &target_dir)
