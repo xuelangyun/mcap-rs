@@ -602,6 +602,16 @@ impl Store {
         Ok(())
     }
 
+    pub fn reject_review_sync(&self, owner_id: &str, source_id: &str, error: &str) -> Result<()> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        connection.execute(
+            "UPDATE upload_review_sync SET status='failed',last_error=?3,updated_at=?4
+             WHERE owner_id=?1 AND source_id=?2",
+            params![owner_id, source_id, error, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn list_schedules(&self) -> Result<Vec<schedule::Rule>> {
         let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
         let mut statement = connection.prepare(
