@@ -372,10 +372,10 @@ pub fn scan_upload_library(raw_root: &Path) -> Result<LibrarySnapshot> {
 static REVIEW_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn write_episode_status(directory: &Path, status: &str) -> Result<()> {
-    let (marker, other) = match status {
-        "pass" => (PASS_MARKER, FAIL_MARKER),
-        "fail" => (FAIL_MARKER, PASS_MARKER),
-        "pending" => ("", ""),
+    let marker = match status {
+        "pass" => PASS_MARKER,
+        "fail" => FAIL_MARKER,
+        "pending" => "",
         _ => bail!("无效的质检状态：{status}"),
     };
     for name in [PASS_MARKER, FAIL_MARKER] {
@@ -423,7 +423,6 @@ fn write_episode_status(directory: &Path, status: &str) -> Result<()> {
             }
         }
     }
-    let _ = other;
     Ok(())
 }
 
@@ -437,7 +436,7 @@ pub fn review_upload_episode(raw_root: &Path, id: &str, status: &str) -> Result<
     let task = id_parts.next().unwrap_or_default();
     let uuid = id_parts.next().unwrap_or_default();
     if task.is_empty() || uuid.is_empty() || id_parts.next().is_some()
-        || [task, uuid].iter().any(|part| *part == "." || *part == ".." || part.contains(['/', '\\']))
+        || [task, uuid].iter().any(|part| *part == "." || *part == ".." || part.contains('/') || part.contains('\\'))
     {
         bail!("数据条目 ID 格式无效");
     }
@@ -487,9 +486,11 @@ pub fn review_upload_episode(raw_root: &Path, id: &str, status: &str) -> Result<
         write_episode_status(&current_dir, "fail")?;
         if let Err(error) = fs::rename(&current_dir, &target_dir) {
             let _ = write_episode_status(&current_dir, &row.status);
+            drop(_lock);
             let _ = fs::remove_file(&lock_path);
             return Err(error).context("移动至 fail_data 失败，数据仍保留在原处");
         }
+        drop(_lock);
         let _ = fs::remove_file(&lock_path);
     } else if status != "fail" && archived {
         if fs::symlink_metadata(&target_dir).is_ok() {
@@ -511,6 +512,45 @@ pub fn review_upload_episode(raw_root: &Path, id: &str, status: &str) -> Result<
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn manual_review_moves_fail_data_and_undoes_without_overwrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data_original");
+        let episode = root.join("task_a").join("ep_001");
+        fs::create_dir_all(&episode).unwrap();
+        fs::write(episode.join("record.FIN.mcap"), b"dummy").unwrap();
+
+        let failed = review_upload_episode(&root, "task_a/ep_001", "fail").unwrap();
+        let archived = temp.path().join("fail_data").join("task_a").join("ep_001");
+        assert_eq!(failed.episodes[0].status, "fail");
+        assert_eq!(PathBuf::from(&failed.episodes[0].directory), archived);
+        assert!(archived.join(FAIL_MARKER).is_file());
+        assert!(!episode.exists());
+
+        let reopened = review_upload_episode(&root, "task_a/ep_001", "pending").unwrap();
+        assert_eq!(reopened.episodes[0].status, "pending");
+        assert_eq!(PathBuf::from(&reopened.episodes[0].directory), episode);
+        assert!(!episode.join(FAIL_MARKER).exists());
+        assert!(!episode.join(PASS_MARKER).exists());
+    }
+
+    #[test]
+    fn manual_review_refuses_to_overwrite_existing_original_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data_original");
+        let episode = root.join("task_a").join("ep_001");
+        let archived = temp.path().join("fail_data").join("task_a").join("ep_001");
+        fs::create_dir_all(&episode).unwrap();
+        fs::write(episode.join("record.FIN.mcap"), b"original").unwrap();
+        fs::create_dir_all(&archived).unwrap();
+        fs::write(archived.join("record.FIN.mcap"), b"archived").unwrap();
+
+        let result = review_upload_episode(&root, "task_a/ep_001", "fail");
+        assert!(result.is_err());
+        assert_eq!(fs::read(episode.join("record.FIN.mcap")).unwrap(), b"original");
+        assert_eq!(fs::read(archived.join("record.FIN.mcap")).unwrap(), b"archived");
+    }
 
     #[test]
     fn formats_capture_time_like_go_unix_timestamp() {
