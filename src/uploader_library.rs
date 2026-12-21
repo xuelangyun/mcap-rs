@@ -992,6 +992,42 @@ mod tests {
     }
 
     #[test]
+    fn manual_review_merges_cloud_defaults_and_matched_task_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("meta.json"), br#"{"city":"Existing City","collection_items":["cup"]}"#).unwrap();
+        let task = crate::cloud_auth::CloudTask {
+            id: "PRT-544".into(),
+            name: "Pick and place".into(),
+            instruction: "Move the object".into(),
+            scene_name_alt: "Kitchen".into(),
+            ..Default::default()
+        };
+        let defaults = serde_json::json!({
+            "city":"Default City",
+            "country":"CN",
+            "device_sn":"robot-01"
+        });
+        save_manual_review_metadata(
+            temp.path(), "episode-2", "task/episode-2/record.FIN.mcap",
+            "pass", Some(&task), Some(&defaults), "site_001", "op02",
+            "user-1", "inspector", "supplier-a",
+            "1700000000.000000000", "1700000010.000000000", 10.0,
+        ).unwrap();
+
+        let meta: serde_json::Value = serde_json::from_slice(&fs::read(temp.path().join("meta.json")).unwrap()).unwrap();
+        let qc: serde_json::Value = serde_json::from_slice(&fs::read(temp.path().join("qc_record.json")).unwrap()).unwrap();
+        assert_eq!(meta["city"], "Existing City");
+        assert_eq!(meta["country"], "CN");
+        assert_eq!(meta["device_sn"], "robot-01");
+        assert_eq!(meta["task-id"], "PRT-544");
+        assert_eq!(meta["task_name"], "Pick and place");
+        assert_eq!(meta["task_instruction"], "Move the object");
+        assert_eq!(meta["scene_name"], "Kitchen");
+        assert_eq!(qc["task_id"], "PRT-544");
+        assert_eq!(qc["incomplete_fields"], serde_json::json!([]));
+    }
+
+    #[test]
     fn manual_review_rejects_invalid_existing_metadata_without_overwriting_it() {
         let temp = tempfile::tempdir().unwrap();
         let original = b"{not-json";
