@@ -13,6 +13,7 @@
     <nav class="main-tabs" role="tablist" aria-label="功能视图">
       <button type="button" id="tabScanBtn" class="main-tab-btn is-active" role="tab" aria-selected="true">目录扫描</button>
       <button type="button" id="tabStatsBtn" class="main-tab-btn" role="tab" aria-selected="false">人员时长统计</button>
+      <button type="button" id="tabUploadBtn" class="main-tab-btn" role="tab" aria-selected="false">本地质检</button>
     </nav>
     <div id="scanPanel" role="tabpanel" aria-labelledby="tabScanBtn">
     <section class="toolbar-card" aria-label="扫描与筛选控制">
@@ -106,6 +107,34 @@
       </div>
     </section>
     </div>
+
+    <section id="uploadPanel" class="stats-panel" role="tabpanel" aria-labelledby="tabUploadBtn" hidden>
+      <section class="toolbar-card stats-toolbar" aria-label="本地质检目录">
+        <div class="stats-toolbar-head">
+          <div>
+            <strong>本地手动质检</strong>
+            <span class="stats-subtitle">合格 / 不合格归档 / 撤销质检；不合格数据移动到同级 fail_data</span>
+          </div>
+        </div>
+        <div class="upload-review-controls">
+          <label for="uploadRootInput">采集根目录</label>
+          <input id="uploadRootInput" type="text" placeholder="输入 data_original 或其上级目录路径" autocomplete="off" spellcheck="false">
+          <button type="button" id="uploadScanBtn" class="btn btn-primary btn-sm">扫描目录</button>
+        </div>
+        <p id="uploadReviewNotice" class="status-notice" aria-live="polite" hidden></p>
+        <p id="uploadReviewError" class="error-banner" role="alert" hidden></p>
+        <p class="muted-text">此版本先同步本机质检标记和安全归档操作；云端质检记录上报尚未完成同步。已上传条目不可修改。</p>
+      </section>
+      <section class="stats-section-card">
+        <header class="stats-section-head">
+          <h2>数据条目</h2>
+          <span id="uploadReviewCount">0 条</span>
+        </header>
+        <div id="uploadReviewTable" class="stats-table-wrap">
+          <p class="results-empty-note">输入采集根目录并扫描。</p>
+        </div>
+      </section>
+    </section>
 
     <section id="statsPanel" class="stats-panel" role="tabpanel" aria-labelledby="tabStatsBtn" hidden>
       <section class="toolbar-card stats-toolbar" aria-label="人员时长统计筛选">
@@ -424,6 +453,7 @@
   </div>
 
   <script src="/stats.js"></script>
+  <script src="/upload.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>
