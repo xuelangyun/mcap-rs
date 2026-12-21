@@ -1978,7 +1978,7 @@ mod upload_review_sync_tests {
         assert_eq!(store.pending_review_sync("user-a").unwrap()[0].1, r#"{"status":"pending"}"#);
 
         let user_a = store.pending_review_sync("user-a").unwrap();
-        assert_eq!(user_a, vec![("task/episode-1".to_owned(), r#"{"status":"pass"}"#.to_owned())]);
+        assert_eq!(user_a, vec![("task/episode-1".to_owned(), r#"{"status":"pending"}"#.to_owned())]);
 
         store.fail_review_sync("user-a", "task/episode-1", "offline").unwrap();
         assert_eq!(store.pending_review_sync("user-a").unwrap().len(), 1);
