@@ -594,9 +594,9 @@ pub fn save_manual_review_metadata(
     qc.insert("source_recording_id".into(), meta.get("source_recording_id").cloned().unwrap_or(Value::Null));
 
     let mut meta_bytes = serde_json::to_vec_pretty(&Value::Object(meta)).context("序列化 meta.json 失败")?;
-    meta_bytes.push(b'\\n');
+    meta_bytes.push(b'\n');
     let mut qc_bytes = serde_json::to_vec_pretty(&Value::Object(qc)).context("序列化 qc_record.json 失败")?;
-    qc_bytes.push(b'\\n');
+    qc_bytes.push(b'\n');
     let before_meta = read_optional_bytes(&meta_path)?;
     let before_qc = read_optional_bytes(&qc_path)?;
     if let Some(original) = before_meta.as_ref() {
@@ -623,7 +623,7 @@ pub fn save_manual_review_metadata(
         ]
     });
     let mut journal_bytes = serde_json::to_vec_pretty(&journal)?;
-    journal_bytes.push(b'\\n');
+    journal_bytes.push(b'\n');
     atomic_write(directory, &directory.join(METADATA_JOURNAL), &journal_bytes)?;
     if let Err(error) = atomic_write(directory, &meta_path, &meta_bytes)
         .and_then(|_| atomic_write(directory, &qc_path, &qc_bytes)) {
@@ -635,7 +635,7 @@ pub fn save_manual_review_metadata(
     }
     let committed = serde_json::json!({"status":"committed","files":[]});
     let mut committed_bytes = serde_json::to_vec_pretty(&committed)?;
-    committed_bytes.push(b'\\n');
+    committed_bytes.push(b'\n');
     atomic_write(directory, &directory.join(METADATA_JOURNAL), &committed_bytes)?;
     fs::remove_file(directory.join(METADATA_JOURNAL)).context("清理元数据恢复日志失败")?;
     Ok(())
