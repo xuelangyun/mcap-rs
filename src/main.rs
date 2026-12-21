@@ -926,6 +926,24 @@ async fn upload_library_refresh(State(state): State<StateData>) -> impl IntoResp
 }
 
 
+fn unix_seconds_to_ns(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() { return None; }
+    let negative = value.starts_with('-');
+    let unsigned = value.strip_prefix('-').unwrap_or(value);
+    let (seconds, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if !seconds.chars().all(|ch| ch.is_ascii_digit())
+        || !fraction.chars().all(|ch| ch.is_ascii_digit())
+        || fraction.len() > 9
+    {
+        return None;
+    }
+    let seconds = seconds.parse::<i128>().ok()?;
+    let fraction = format!("{fraction:0<9}").parse::<i128>().ok()?;
+    let total = seconds.checked_mul(1_000_000_000)?.checked_add(fraction)?;
+    Some(if negative { (-total).to_string() } else { total.to_string() })
+}
+
 async fn sync_manual_review(
     state: &StateData,
     snapshot: &uploader_library::LibrarySnapshot,
@@ -962,10 +980,16 @@ async fn sync_manual_review(
     if !row.start_time_unix.is_empty() {
         timing.insert("startTimeUnix".to_owned(), row.start_time_unix.clone().into());
         timing.insert("collectionStartUnix".to_owned(), row.start_time_unix.clone().into());
+        if let Some(value) = unix_seconds_to_ns(&row.start_time_unix) {
+            timing.insert("startTimeNs".to_owned(), value.into());
+        }
     }
     if !row.end_time_unix.is_empty() {
         timing.insert("endTimeUnix".to_owned(), row.end_time_unix.clone().into());
         timing.insert("collectionEndUnix".to_owned(), row.end_time_unix.clone().into());
+        if let Some(value) = unix_seconds_to_ns(&row.end_time_unix) {
+            timing.insert("endTimeNs".to_owned(), value.into());
+        }
     }
     if row.duration_seconds > 0.0 {
         timing.insert("durationSeconds".to_owned(), row.duration_seconds.into());
