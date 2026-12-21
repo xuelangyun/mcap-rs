@@ -549,7 +549,7 @@ mod tests {
     #[test]
     fn adaptive_parallel_boundaries_match_go_staircase() {
         let mib = 1024_u64 * 1024;
-        let part_size = 4 * mib;
+        let part_size = 17 * mib;
         let cases = [
             (1_u64, 1_u32),
             (2, 2),
