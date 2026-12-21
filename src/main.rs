@@ -1000,10 +1000,19 @@ async fn sync_manual_review(
         }
         Err(error) => {
             let message = error.to_string();
-            let _ = state.store.fail_review_sync(&user.id, id, &message);
-            format!("本机质检已更新；云端暂未同步，记录已保存在 SQLite 待重试队列：{message}")
+            if is_permanent_review_rejection(&message) {
+                let _ = state.store.reject_review_sync(&user.id, id, &message);
+                format!("本机质检已更新；云端拒绝了该记录，已保存在 SQLite 异常队列，需检查元数据：{message}")
+            } else {
+                let _ = state.store.fail_review_sync(&user.id, id, &message);
+                format!("本机质检已更新；云端暂未同步，记录已保存在 SQLite 待重试队列：{message}")
+            }
         }
     }
+}
+
+fn is_permanent_review_rejection(error: &str) -> bool {
+    ["HTTP 400 ", "HTTP 409 ", "HTTP 422 "].iter().any(|prefix| error.contains(prefix))
 }
 
 async fn flush_pending_review_sync(state: &StateData) {
