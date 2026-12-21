@@ -636,17 +636,65 @@ async fn authorize_cloud_upload(
             Json(ApiError { error: "上传清单包含无效文件大小".to_owned() }),
         ).into_response();
     }
-    let local_manifest = request.manifest.iter().map(|entry| crate::uploader::ManifestEntry {
+    let mut requested_manifest = request.manifest.iter().map(|entry| crate::uploader::ManifestEntry {
         path: entry.path.clone(),
         size: entry.size as u64,
         sha256: entry.sha256.clone(),
     }).collect::<Vec<_>>();
-    if let Err(error) = crate::uploader::validate_upload_manifest(&local_manifest) {
+    if let Err(error) = crate::uploader::validate_upload_manifest(&requested_manifest) {
         return (
             StatusCode::BAD_REQUEST,
             Json(ApiError { error: error.to_string() }),
         ).into_response();
     }
+
+    // The manifest is supplied by the local UI, so never authorize it blindly.
+    // Resolve the episode from the mounted library and hash the actual directory
+    // again before requesting cloud credentials.
+    let library = state.upload_library.clone();
+    let snapshot = match tokio::task::spawn_blocking(move || library.refresh()).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: format!("刷新上传目录失败: {error}") }),
+        ).into_response(),
+    };
+    let target_id = request.relative_directory.replace('\\\\', "/");
+    let Some(row) = snapshot.episodes.into_iter().find(|row| row.id.replace('\\\\', "/") == target_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ApiError { error: "上传目录不在当前已挂载的采集目录中".to_owned() }),
+        ).into_response();
+    };
+    if row.status != "pass" || !row.error.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError { error: "只有质检通过且目录状态正常的数据可以申请上传授权".to_owned() }),
+        ).into_response();
+    }
+
+    let directory = std::path::PathBuf::from(&row.directory);
+    let actual_manifest = match tokio::task::spawn_blocking(move || {
+        crate::uploader::create_manifest(&directory, None)
+    }).await {
+        Ok(Ok(manifest)) => manifest,
+        Ok(Err(error)) => return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError { error: format!("重新生成本地上传清单失败: {error}") }),
+        ).into_response(),
+        Err(error) => return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: format!("生成本地上传清单任务失败: {error}") }),
+        ).into_response(),
+    };
+    requested_manifest.sort_by(|a, b| a.path.cmp(&b.path));
+    if actual_manifest != requested_manifest {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError { error: "客户端上传清单与本地实际文件不一致，请刷新目录并重新生成清单".to_owned() }),
+        ).into_response();
+    }
+
     let settings = state.upload_settings.get();
     match state.cloud_auth.authorize_upload(&settings.api_url, &settings.client_version, request).await {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
