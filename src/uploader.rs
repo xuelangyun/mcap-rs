@@ -543,12 +543,35 @@ pub fn manifest_equal(left: &[ManifestEntry], right: &[ManifestEntry]) -> bool {
 /// Validate the Go upload preflight contract before requesting cloud authorization.
 /// A package must contain exactly one primary FIN MCAP plus both metadata files.
 pub fn validate_upload_manifest(manifest: &[ManifestEntry]) -> Result<()> {
+    use std::collections::HashSet;
+
     let mut fin_count = 0usize;
     let mut has_meta = false;
     let mut has_qc = false;
+    let mut seen_paths = HashSet::with_capacity(manifest.len());
 
     for entry in manifest {
-        let normalized = entry.path.replace('\\', "/");
+        let normalized = entry.path.replace('\\\\', "/");
+        if normalized.is_empty()
+            || normalized.starts_with('/')
+            || normalized.split('/').any(|part| {
+                part.is_empty()
+                    || part == "."
+                    || part == ".."
+                    || part.contains(':')
+            })
+        {
+            bail!("上传清单包含不安全的相对路径：{}", entry.path);
+        }
+        if !seen_paths.insert(normalized.clone()) {
+            bail!("上传清单包含重复文件路径：{}", normalized);
+        }
+        if entry.sha256.len() != 64
+            || !entry.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            bail!("上传清单包含无效 SHA-256：{}", normalized);
+        }
+
         let name = normalized.rsplit('/').next().unwrap_or(&normalized);
         if name.to_ascii_lowercase().ends_with("fin.mcap") {
             fin_count += 1;
@@ -710,6 +733,44 @@ mod tests {
 
         let missing_metadata = [entry("record.FIN.mcap"), entry("meta.json")];
         assert!(validate_upload_manifest(&missing_metadata).is_err());
+    }
+
+    #[test]
+    fn upload_manifest_rejects_unsafe_duplicate_paths_and_invalid_hashes() {
+        let entry = |path: &str, sha256: &str| ManifestEntry {
+            path: path.to_owned(), size: 1, sha256: sha256.to_owned()
+        };
+        let hash = "a".repeat(64);
+        let valid = [
+            entry("record.FIN.mcap", &hash),
+            entry("meta.json", &hash),
+            entry("qc_record.json", &hash),
+        ];
+        assert!(validate_upload_manifest(&valid).is_ok());
+
+        for unsafe_path in ["../record.FIN.mcap", "/record.FIN.mcap", "a//record.FIN.mcap", "C:/record.FIN.mcap"] {
+            let invalid = [
+                entry(unsafe_path, &hash),
+                entry("meta.json", &hash),
+                entry("qc_record.json", &hash),
+            ];
+            assert!(validate_upload_manifest(&invalid).is_err(), "{unsafe_path}");
+        }
+
+        let duplicate = [
+            entry("record.FIN.mcap", &hash),
+            entry("folder/../record.FIN.mcap", &hash),
+            entry("meta.json", &hash),
+            entry("qc_record.json", &hash),
+        ];
+        assert!(validate_upload_manifest(&duplicate).is_err());
+
+        let bad_hash = [
+            entry("record.FIN.mcap", "not-a-hash"),
+            entry("meta.json", &hash),
+            entry("qc_record.json", &hash),
+        ];
+        assert!(validate_upload_manifest(&bad_hash).is_err());
     }
 
     #[test]
