@@ -1003,7 +1003,7 @@
       return;
     }
     const fileName = finFiles.find((name) => name === "FIN.mcap") || finFiles[0];
-    const filePath = item.path.replace(/[\\/]+$/, "") + (item.path.includes("\\") ? "\\" : "/") + fileName;
+    const filePath = item.filePath || (item.path.replace(/[\\/]+$/, "") + (item.path.includes("\\") ? "\\" : "/") + fileName);
     const baseQuery = `file=${encodeURIComponent(filePath)}&topic=${encodeURIComponent(topic)}`;
 
     const token = ++videoPlayToken;
@@ -1085,6 +1085,18 @@
       el.videoStatus.textContent = err.message || "视频探测请求失败";
     }
   }
+
+  window.addEventListener("mcap:play-episode", (event) => {
+    const detail = event.detail || {};
+    const filePath = String(detail.filePath || "");
+    if (!filePath) return;
+    void playItemTopic({
+      name: String(detail.name || "MCAP"),
+      path: filePath.replace(/[\\/][^\\/]+$/, ""),
+      filePath,
+      finFiles: [filePath.split(/[\\/]/).pop()]
+    }, String(detail.topic || "/cam_arm_l/color/video"));
+  });
 
   async function openItemFolder(item, triggerBtn) {
     showError("");
