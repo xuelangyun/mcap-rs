@@ -315,6 +315,7 @@ mod tests {
     fn sts_expiry_is_not_retried_as_a_transient_upload_error() {
         assert!(is_sts_expired_error(&anyhow::anyhow!("OSS error: SecurityTokenExpired")));
         assert!(is_sts_expired_error(&anyhow::anyhow!("InvalidSecurityToken")));
+        assert!(is_sts_expired_error(&anyhow::anyhow!("InvalidAccessKeyId")));
         assert!(!is_sts_expired_error(&anyhow::anyhow!("RequestTimeout")));
     }
 
@@ -793,6 +794,7 @@ fn is_sts_expired_error(error: &anyhow::Error) -> bool {
     let message = format!("{error:#}").to_ascii_lowercase();
     message.contains("securitytokenexpired")
         || message.contains("invalidsecuritytoken")
+        || message.contains("invalidaccesskeyid")
         || message.contains("expiredtoken")
         || message.contains("security token is expired")
 }
