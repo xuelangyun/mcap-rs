@@ -402,11 +402,11 @@ impl OssTransferClient {
     ) -> Result<()> {
         let mut last_error = None;
         for attempt in 0..3_u64 {
+            if let Some(callback) = on_traffic {
+                callback(body.len() as u64);
+            }
             match self.put_bytes(key, body.clone(), sha256).await {
                 Ok(()) => {
-                    if let Some(callback) = on_traffic {
-                        callback(body.len() as u64);
-                    }
                     return Ok(());
                 }
                 Err(error) if is_sts_expired_error(&error) => return Err(error),
@@ -431,11 +431,11 @@ impl OssTransferClient {
     ) -> Result<String> {
         let mut last_error = None;
         for attempt in 0..3_u64 {
+            if let Some(callback) = on_traffic {
+                callback(body.len() as u64);
+            }
             match self.upload_part(key, upload_id, part_number, body.clone()).await {
                 Ok(etag) => {
-                    if let Some(callback) = on_traffic {
-                        callback(body.len() as u64);
-                    }
                     return Ok(etag);
                 }
                 Err(error) if is_sts_expired_error(&error) => return Err(error),
@@ -658,7 +658,7 @@ impl OssTransferClient {
         checkpoint.reconcile_remote_parts(&remote_parts)?;
         save_checkpoint(&checkpoint_file, &checkpoint)?;
         if let Some(callback) = &on_progress {
-            callback(checkpoint.contiguous_bytes());
+            callback(checkpoint.completed_parts.values().map(|part| part.size).sum());
         }
         let checkpoint = Arc::new(AsyncMutex::new(checkpoint));
 
@@ -680,6 +680,8 @@ impl OssTransferClient {
                 let upload_id = checkpoint.lock().await.upload_id.clone();
                 let checkpoint_state = Arc::clone(&checkpoint);
                 let checkpoint_path = checkpoint_file.clone();
+                let part_on_progress = on_progress.clone();
+                let part_on_traffic = on_traffic.clone();
                 tasks.push(async move {
                     let mut file = tokio::fs::File::open(local_path)
                         .await
@@ -694,12 +696,12 @@ impl OssTransferClient {
                         &upload_id,
                         part_number,
                         bytes::Bytes::from(body),
-                        &on_traffic,
+                        &part_on_traffic,
                     ).await?;
                     let mut state = checkpoint_state.lock().await;
                     state.record_part(part_number, &etag, part_size)?;
                     save_checkpoint(&checkpoint_path, &state)?;
-                    if let Some(callback) = &on_progress {
+                    if let Some(callback) = &part_on_progress {
                         callback(part_size);
                     }
                     Ok::<(), anyhow::Error>(())
