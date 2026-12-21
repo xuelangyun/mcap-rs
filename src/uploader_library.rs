@@ -369,6 +369,223 @@ pub fn scan_upload_library(raw_root: &Path) -> Result<LibrarySnapshot> {
 }
 
 
+
+const METADATA_JOURNAL: &str = ".qc-metadata-journal.json";
+
+fn atomic_write(directory: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut temp = tempfile::NamedTempFile::new_in(directory)
+        .context("创建元数据临时文件失败")?;
+    temp.write_all(bytes).context("写入元数据临时文件失败")?;
+    temp.as_file().sync_all().context("同步元数据临时文件失败")?;
+    temp.persist(path).map_err(|error| error.error)
+        .with_context(|| format!("原子替换元数据失败：{}", path.display()))?;
+    Ok(())
+}
+
+fn recover_metadata_journal(directory: &Path) -> Result<()> {
+    use base64::Engine as _;
+    let path = directory.join(METADATA_JOURNAL);
+    let raw = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("读取元数据恢复日志失败"),
+    };
+    let journal: serde_json::Value = serde_json::from_slice(&raw)
+        .context("元数据恢复日志格式无效")?;
+    let status = journal.get("status").and_then(serde_json::Value::as_str).unwrap_or("");
+    if status != "committed" {
+        let files = journal.get("files").and_then(serde_json::Value::as_array)
+            .context("元数据恢复日志缺少文件列表")?;
+        if files.len() != 2 {
+            bail!("元数据恢复日志文件列表无效");
+        }
+        for item in files {
+            let name = item.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+            if !matches!(name, "meta.json" | "qc_record.json") {
+                bail!("元数据恢复日志包含非法文件名");
+            }
+            let target = directory.join(name);
+            match item.get("before") {
+                Some(serde_json::Value::String(encoded)) => {
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)
+                        .context("解码元数据备份失败")?;
+                    atomic_write(directory, &target, &bytes)?;
+                }
+                Some(serde_json::Value::Null) | None => {
+                    match fs::remove_file(&target) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error).context("回滚元数据文件失败"),
+                    }
+                }
+                _ => bail!("元数据恢复日志备份内容无效"),
+            }
+        }
+    }
+    fs::remove_file(path).context("清理元数据恢复日志失败")?;
+    Ok(())
+}
+
+/// 对齐 Go SaveManualReviewMetadata：保留已有字段，补齐可推断字段，并通过恢复日志提交两个 JSON 文件。
+pub fn save_manual_review_metadata(
+    directory: &Path,
+    episode_id: &str,
+    source_recording_id: &str,
+    status: &str,
+    operator_name: &str,
+    supplier: &str,
+    start_time_unix: &str,
+    end_time_unix: &str,
+    duration_seconds: f64,
+) -> Result<()> {
+    use base64::Engine as _;
+    use serde_json::{Map, Value};
+    if !matches!(status, "pass" | "fail" | "pending") {
+        bail!("无效的质检结果：{status}");
+    }
+    let dir_meta = fs::symlink_metadata(directory).context("检查质检目录失败")?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        bail!("质检目录不是普通目录");
+    }
+    recover_metadata_journal(directory)?;
+    let meta_path = directory.join("meta.json");
+    let qc_path = directory.join(QC_RECORD);
+    for path in [&meta_path, &qc_path] {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() =>
+                bail!("元数据文件不是普通文件：{}", path.display()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("检查元数据文件失败"),
+        }
+    }
+    let mut meta: Map<String, Value> = match fs::read(&meta_path) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .context("meta.json 格式无效，保留原文件")?
+            .as_object().cloned().context("meta.json 顶层必须是对象")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(error) => return Err(error).context("读取 meta.json 失败"),
+    };
+    let mut qc: Map<String, Value> = match fs::read(&qc_path) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .context("qc_record.json 格式无效，保留原文件")?
+            .as_object().cloned().context("qc_record.json 顶层必须是对象")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(error) => return Err(error).context("读取 qc_record.json 失败"),
+    };
+
+    meta.insert("episode-uuid".into(), Value::String(episode_id.to_owned()));
+    if !source_recording_id.trim().is_empty() {
+        meta.entry("source_recording_id".into())
+            .or_insert_with(|| Value::String(source_recording_id.replace('\\\\', "/")));
+    }
+    if !operator_name.trim().is_empty() {
+        let missing_operator = meta.get("operator-id")
+            .and_then(Value::as_str).is_none_or(|value| value.trim().is_empty());
+        if missing_operator {
+            meta.insert("operator-id".into(), Value::String(operator_name.trim().to_owned()));
+        }
+        if !meta.contains_key("collector") {
+            meta.insert("collector".into(), serde_json::json!({
+                "username": operator_name.trim(),
+                "supplier": supplier
+            }));
+        }
+    }
+    meta.entry("task_variation".into()).or_insert_with(|| Value::String(String::new()));
+    meta.entry("collection_items".into()).or_insert_with(|| Value::Array(Vec::new()));
+    if !start_time_unix.is_empty() && !end_time_unix.is_empty() {
+        meta.insert("start_time_unix".into(), Value::String(start_time_unix.to_owned()));
+        meta.insert("end_time_unix".into(), Value::String(end_time_unix.to_owned()));
+        if duration_seconds > 0.0 {
+            meta.insert("collection_duration_seconds".into(), serde_json::json!(duration_seconds));
+        }
+    }
+
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let started = qc.get("inspection_started_at").and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty()).unwrap_or(&now).to_owned();
+    qc.remove("acceptance_method");
+    qc.insert("schema_version".into(), Value::String("1.0.0".into()));
+    qc.insert("episode_uuid".into(), Value::String(episode_id.to_owned()));
+    qc.insert("status".into(), Value::String(status.to_owned()));
+    qc.insert("inspection_started_at".into(), Value::String(started));
+    qc.insert("inspection_updated_at".into(), Value::String(now.clone()));
+    qc.insert("inspection_ended_at".into(), if status == "pending" { Value::Null } else { Value::String(now) });
+    let has_timing = !start_time_unix.is_empty() && !end_time_unix.is_empty();
+    if has_timing {
+        qc.insert("start_time_unix".into(), Value::String(start_time_unix.to_owned()));
+        qc.insert("end_time_unix".into(), Value::String(end_time_unix.to_owned()));
+        qc.insert("collection_duration_seconds".into(), serde_json::json!(duration_seconds));
+        qc.insert("timing_source".into(), Value::String("mcap".into()));
+        if let Some(value) = crate::main_unix_seconds_to_ns_placeholder(start_time_unix) {
+            qc.insert("start_time_ns".into(), Value::String(value));
+        }
+        if let Some(value) = crate::main_unix_seconds_to_ns_placeholder(end_time_unix) {
+            qc.insert("end_time_ns".into(), Value::String(value));
+        }
+    } else {
+        for key in ["start_time_unix", "end_time_unix", "start_time_ns", "end_time_ns", "collection_duration_seconds", "timing_source"] {
+            qc.insert(key.into(), Value::Null);
+        }
+    }
+    let mut incomplete = Vec::new();
+    if !has_timing { incomplete.push(Value::String("collection_timing".into())); }
+    if meta.get("task-id").and_then(Value::as_str).unwrap_or("").is_empty() {
+        incomplete.push(Value::String("task".into()));
+    }
+    if meta.get("environment-id").and_then(Value::as_str).unwrap_or("").is_empty() {
+        incomplete.push(Value::String("environment-id".into()));
+    }
+    qc.insert("incomplete_fields".into(), Value::Array(incomplete));
+    if !operator_name.trim().is_empty() {
+        qc.insert("inspector".into(), serde_json::json!({
+            "username": operator_name.trim(),
+            "supplier": supplier
+        }));
+    }
+    if let Some(collector) = meta.get("collector") {
+        qc.insert("collector".into(), collector.clone());
+    }
+    if let Some(task_id) = meta.get("task-id") {
+        qc.insert("task_id".into(), task_id.clone());
+    }
+    qc.insert("selected_items".into(), meta.get("collection_items").cloned().unwrap_or(Value::Null));
+    qc.insert("source_recording_id".into(), meta.get("source_recording_id").cloned().unwrap_or(Value::Null));
+
+    let mut meta_bytes = serde_json::to_vec_pretty(&Value::Object(meta)).context("序列化 meta.json 失败")?;
+    meta_bytes.push(b'\\n');
+    let mut qc_bytes = serde_json::to_vec_pretty(&Value::Object(qc)).context("序列化 qc_record.json 失败")?;
+    qc_bytes.push(b'\\n');
+    let before_meta = fs::read(&meta_path).ok();
+    let before_qc = fs::read(&qc_path).ok();
+    let journal = serde_json::json!({
+        "status": "pending",
+        "files": [
+            {"name":"meta.json","before":before_meta.as_ref().map(|v|base64::engine::general_purpose::STANDARD.encode(v))},
+            {"name":"qc_record.json","before":before_qc.as_ref().map(|v|base64::engine::general_purpose::STANDARD.encode(v))}
+        ]
+    });
+    let mut journal_bytes = serde_json::to_vec_pretty(&journal)?;
+    journal_bytes.push(b'\\n');
+    atomic_write(directory, &directory.join(METADATA_JOURNAL), &journal_bytes)?;
+    if let Err(error) = atomic_write(directory, &meta_path, &meta_bytes)
+        .and_then(|_| atomic_write(directory, &qc_path, &qc_bytes)) {
+        let rollback = recover_metadata_journal(directory);
+        if let Err(rollback_error) = rollback {
+            return Err(error).context(format!("元数据写入失败，且回滚失败：{rollback_error}"));
+        }
+        return Err(error);
+    }
+    let committed = serde_json::json!({"status":"committed","files":[]});
+    let mut committed_bytes = serde_json::to_vec_pretty(&committed)?;
+    committed_bytes.push(b'\\n');
+    atomic_write(directory, &directory.join(METADATA_JOURNAL), &committed_bytes)?;
+    fs::remove_file(directory.join(METADATA_JOURNAL)).context("清理元数据恢复日志失败")?;
+    Ok(())
+}
+
 static REVIEW_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn write_episode_status(directory: &Path, status: &str) -> Result<()> {
