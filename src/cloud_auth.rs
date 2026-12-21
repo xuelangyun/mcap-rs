@@ -706,8 +706,9 @@ impl CloudAuthClient {
             let payload: ApiErrorBody = serde_json::from_slice(&bytes).unwrap_or(ApiErrorBody {
                 error: None, code: None,
             });
+            let code = payload.code.unwrap_or_else(|| "UNKNOWN".to_owned());
             let message = payload.error.filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("云端请求失败（{}）。", status.as_u16()));
+                .unwrap_or_else(|| "云端请求失败。".to_owned());
             if status == StatusCode::UNAUTHORIZED && token.is_some() {
                 let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 state.warning = "设备账号验证失败，请重新登录或联系管理员恢复设备凭据。".to_owned();
@@ -715,7 +716,7 @@ impl CloudAuthClient {
             if status == StatusCode::UPGRADE_REQUIRED || payload.code.as_deref() == Some("CLIENT_OUTDATED") {
                 bail!("当前版本已停用，请升级或配置兼容客户端版本。");
             }
-            bail!("{message}");
+            bail!("HTTP {} [{}]: {message}", status.as_u16(), code);
         }
         let decoded = if bytes.iter().all(u8::is_ascii_whitespace) {
             serde_json::from_value(serde_json::Value::Null).context("解析云端空响应失败")?
