@@ -139,6 +139,9 @@ fn dirs(p: &Path) -> anyhow::Result<DirectoryInfo> {
         let entry = entry?;
         let kind = entry.file_type()?;
         if kind.is_dir() {
+            if entry.file_name().to_string_lossy().trim().eq_ignore_ascii_case("yujian") {
+                continue;
+            }
             info.children.push(entry.path());
             continue;
         }
@@ -531,6 +534,9 @@ pub fn scan_many_with_cache(paths: &[PathBuf], workers: usize, cache_lookup: Opt
         if !root.is_dir() {
             anyhow::bail!("指定路径不是目录: {}", root.display());
         }
+        if root.components().any(|part| part.as_os_str().to_string_lossy().trim().eq_ignore_ascii_case("yujian")) {
+            continue;
+        }
         let (detected_level, mut planned_groups) = plan(&root)?;
         roots.push(root);
         if paths.len() == 1 {
@@ -663,18 +669,17 @@ mod tests {
     }
 
     #[test]
-    fn custom_root_keeps_yujian_subdirectory_like_go() {
+    fn ignores_yujian_subdirectories_like_go() {
         let root = test_dir("custom-yujian");
         let task = root.join("yujian").join("task-001");
         fs::create_dir_all(&task).unwrap();
         fs::write(task.join("episode.FIN.mcap"), []).unwrap();
 
         let (level, groups) = plan(&root).unwrap();
-        assert_eq!(level, "root");
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].name, "yujian");
-        assert_eq!(groups[0].items.len(), 1);
-        assert_eq!(groups[0].items[0].name, "task-001");
+        assert_eq!(level, "batch");
+        assert!(groups[0].items.is_empty());
+        let direct = scan_many(&[root.join("yujian")], 1).unwrap();
+        assert!(direct.groups.is_empty());
         let _ = fs::remove_dir_all(root);
     }
 
