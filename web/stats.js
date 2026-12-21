@@ -7,7 +7,7 @@
     sortBy: "operate_time", sortOrder: "desc", scheduleRows: []
   };
   const el = {
-    scanPanel: $("scanPanel"), statsPanel: $("statsPanel"), scanTab: $("tabScanBtn"), statsTab: $("tabStatsBtn"),
+    scanPanel: $("scanPanel"), statsPanel: $("statsPanel"), uploadPanel: $("uploadPanel"), scanTab: $("tabScanBtn"), statsTab: $("tabStatsBtn"), uploadTab: $("tabUploadBtn"),
     form: $("statsFilterForm"), dateFrom: $("statsDateFrom"), dateTo: $("statsDateTo"),
     operator: $("statsOperatorSelect"), task: $("statsTaskSelect"), qc: $("statsQcSelect"),
     scan: $("statsScanSelect"), uploaded: $("statsUploadSelect"), keyword: $("statsKeywordInput"),
@@ -572,13 +572,17 @@
     }
   }
 
-  function switchTab(showStats) {
-    el.scanPanel.hidden = showStats;
+  function switchTab(view) {
+    const showScan = view === "scan";
+    const showStats = view === "stats";
+    const showUpload = view === "upload";
+    el.scanPanel.hidden = !showScan;
     el.statsPanel.hidden = !showStats;
-    el.scanTab.classList.toggle("is-active", !showStats);
-    el.statsTab.classList.toggle("is-active", showStats);
-    el.scanTab.setAttribute("aria-selected", String(!showStats));
-    el.statsTab.setAttribute("aria-selected", String(showStats));
+    el.uploadPanel.hidden = !showUpload;
+    for (const [tab, active] of [[el.scanTab, showScan], [el.statsTab, showStats], [el.uploadTab, showUpload]]) {
+      tab.classList.toggle("is-active", active);
+      tab.setAttribute("aria-selected", String(active));
+    }
     if (showStats && !state.loaded) load();
   }
   async function openScheduleDialog() {
@@ -725,8 +729,9 @@
       el.scheduleImportFileName.textContent = file ? file.name : "未选择文件";
     });
     el.scheduleSave.addEventListener("click", saveScheduleRows);
-    el.scanTab.addEventListener("click", () => switchTab(false));
-    el.statsTab.addEventListener("click", () => switchTab(true));
+    el.scanTab.addEventListener("click", () => switchTab("scan"));
+    el.statsTab.addEventListener("click", () => switchTab("stats"));
+    el.uploadTab.addEventListener("click", () => switchTab("upload"));
     el.form.addEventListener("submit", (event) => { event.preventDefault(); state.page = 1; load(); });
     el.refresh.addEventListener("click", load);
     el.export.addEventListener("click", () => {
