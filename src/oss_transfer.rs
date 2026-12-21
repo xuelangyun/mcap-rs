@@ -1,16 +1,20 @@
 //! Durable OSS multipart checkpoint metadata.
 //!
-//! This module deliberately does not perform network I/O. It stores enough
-//! identity and completed-part information for the transfer layer to safely
-//! resume an upload after process restart. Remote ListParts remains authoritative.
+//! OSS file transfer with durable multipart checkpoints and remote reconciliation.
 
 use anyhow::{bail, Context, Result};
+use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::UNIX_EPOCH,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
+    sync::Mutex as AsyncMutex,
 };
 
 const CHECKPOINT_VERSION: u32 = 1;
@@ -501,6 +505,140 @@ impl OssTransferClient {
         }
         output.sort_unstable_by_key(|part| part.part_number);
         Ok(output)
+    }
+
+    /// Upload a file without buffering the whole file in memory.
+    ///
+    /// Files up to the Go-compatible 16 MiB threshold use PutObject. Larger
+    /// files use the shared Go-compatible part plan, bounded concurrent
+    /// UploadPart requests, durable local acknowledgements, and ListParts
+    /// reconciliation before resuming.
+    pub async fn upload_file(
+        &self,
+        local_path: &Path,
+        key: &str,
+        sha256: &str,
+        checkpoint_dir: &Path,
+        parallel_limit: u32,
+    ) -> Result<()> {
+        use crate::uploader::build_upload_part_plan;
+
+        if key.trim().is_empty() || sha256.trim().is_empty() {
+            bail!("OSS 文件上传参数不完整");
+        }
+        let before = fs::symlink_metadata(local_path)
+            .with_context(|| format!("读取上传文件信息失败: {}", local_path.display()))?;
+        if before.file_type().is_symlink() || !before.is_file() {
+            bail!("OSS 上传源必须是普通文件");
+        }
+        let file_size = before.len();
+        const MULTIPART_THRESHOLD: u64 = 16 * 1024 * 1024;
+
+        if file_size <= MULTIPART_THRESHOLD {
+            let mut file = tokio::fs::File::open(local_path)
+                .await
+                .with_context(|| format!("打开上传文件失败: {}", local_path.display()))?;
+            let capacity = usize::try_from(file_size).context("小文件大小超出当前平台内存范围")?;
+            let mut body = Vec::with_capacity(capacity);
+            file.read_to_end(&mut body).await.context("读取小文件失败")?;
+            if body.len() as u64 != file_size {
+                bail!("上传期间文件大小发生变化");
+            }
+            let after = fs::symlink_metadata(local_path)?;
+            if after.file_type().is_symlink()
+                || after.len() != before.len()
+                || after.modified()? != before.modified()?
+            {
+                bail!("上传期间文件发生变化，请重试");
+            }
+            return self.put_bytes(key, bytes::Bytes::from(body), sha256).await;
+        }
+
+        let plan = build_upload_part_plan(file_size, parallel_limit);
+        if plan.part_size == 0 || plan.part_count == 0 || plan.parallel == 0 {
+            bail!("OSS Multipart 分片计划无效");
+        }
+        fs::create_dir_all(checkpoint_dir)
+            .with_context(|| format!("创建 OSS checkpoint 目录失败: {}", checkpoint_dir.display()))?;
+        let checkpoint_file = checkpoint_path(checkpoint_dir, local_path, key)?;
+        let mut checkpoint = if checkpoint_file.exists() {
+            let loaded = load_checkpoint(&checkpoint_file)?;
+            loaded.validate(local_path, &self.bucket, key, plan.part_size)?;
+            loaded
+        } else {
+            let upload_id = self.initiate_multipart(key, sha256).await?;
+            let created = UploadCheckpoint::new(
+                local_path,
+                &self.bucket,
+                key,
+                &upload_id,
+                plan.part_size,
+            )?;
+            save_checkpoint(&checkpoint_file, &created)?;
+            created
+        };
+
+        let remote_parts = self.list_parts(key, &checkpoint.upload_id).await?;
+        checkpoint.reconcile_remote_parts(&remote_parts)?;
+        save_checkpoint(&checkpoint_file, &checkpoint)?;
+        let checkpoint = Arc::new(AsyncMutex::new(checkpoint));
+
+        let pending = {
+            let state = checkpoint.lock().await;
+            (1..=plan.part_count)
+                .filter(|number| !state.completed_parts.contains_key(number))
+                .collect::<Vec<_>>()
+        };
+
+        for batch in pending.chunks(plan.parallel as usize) {
+            let mut tasks = Vec::with_capacity(batch.len());
+            for &part_number in batch {
+                let offset = (part_number as u64 - 1)
+                    .checked_mul(plan.part_size)
+                    .context("OSS 分片偏移量溢出")?;
+                let part_size = (file_size - offset).min(plan.part_size);
+                let key_owned = key.to_owned();
+                let upload_id = checkpoint.lock().await.upload_id.clone();
+                let checkpoint_state = Arc::clone(&checkpoint);
+                let checkpoint_path = checkpoint_file.clone();
+                tasks.push(async move {
+                    let mut file = tokio::fs::File::open(local_path)
+                        .await
+                        .with_context(|| format!("打开 OSS 分片源文件失败: {}", local_path.display()))?;
+                    file.seek(SeekFrom::Start(offset)).await.context("定位 OSS 分片失败")?;
+                    let length = usize::try_from(part_size)
+                        .context("OSS 分片大小超出当前平台内存范围")?;
+                    let mut body = vec![0_u8; length];
+                    file.read_exact(&mut body).await.context("读取 OSS 分片失败")?;
+                    let etag = self.upload_part(
+                        &key_owned,
+                        &upload_id,
+                        part_number,
+                        bytes::Bytes::from(body),
+                    ).await?;
+                    let mut state = checkpoint_state.lock().await;
+                    state.record_part(part_number, &etag, part_size)?;
+                    save_checkpoint(&checkpoint_path, &state)?;
+                    Ok::<(), anyhow::Error>(())
+                });
+            }
+            try_join_all(tasks).await?;
+        }
+
+        let final_checkpoint = checkpoint.lock().await.clone();
+        final_checkpoint.validate(local_path, &self.bucket, key, plan.part_size)?;
+        final_checkpoint.validate_parts()?;
+        if final_checkpoint.contiguous_bytes() != file_size
+            || final_checkpoint.completed_parts.len() != plan.part_count as usize
+        {
+            bail!("OSS 分片尚未完整，拒绝提交 Multipart");
+        }
+        let parts = final_checkpoint.completed_parts.values()
+            .map(|part| (part.part_number, part.etag.clone()))
+            .collect::<Vec<_>>();
+        self.complete_multipart(key, &final_checkpoint.upload_id, &parts).await?;
+        remove_checkpoint(&checkpoint_file)?;
+        Ok(())
     }
 
     pub async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
