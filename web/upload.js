@@ -71,7 +71,12 @@
     table.className = "upload-review-table";
     const thead = document.createElement("thead");
     const head = document.createElement("tr");
-    for (const title of ["任务 / UUID", "质检状态", "时长", "上传状态", "操作"]) cell(head, title);
+    for (const title of ["任务 / UUID", "质检状态", "时长", "上传状态", "操作"]) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = title;
+      head.append(th);
+    }
     thead.append(head);
     table.append(thead);
     const tbody = document.createElement("tbody");
@@ -88,7 +93,8 @@
       play.type = "button";
       play.className = "btn btn-secondary btn-sm";
       play.textContent = "播放左眼";
-      play.disabled = !item.file;
+      play.disabled = !item.file || Boolean(item.error);
+      if (item.error) play.title = item.error;
       play.addEventListener("click", () => {
         window.dispatchEvent(new CustomEvent("mcap:play-episode", {
           detail: { filePath: item.file, name: item.id, topic: "/cam_arm_l/color/video" }
