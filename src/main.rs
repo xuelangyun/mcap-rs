@@ -920,20 +920,99 @@ async fn upload_library_refresh(State(state): State<StateData>) -> impl IntoResp
 }
 
 
-async fn upload_review(Json(request): Json<UploadReviewRequest>) -> impl IntoResponse {
+async fn sync_manual_review(
+    state: &StateData,
+    snapshot: &uploader_library::LibrarySnapshot,
+    id: &str,
+    status: &str,
+) -> String {
+    let settings = state.upload_settings.get();
+    let cloud = state.cloud_auth.snapshot(&settings.api_url);
+    let Some(user) = cloud.session.filter(|_| cloud.logged_in) else {
+        return "本机质检已更新；尚未登录云端账号，云端同步暂未提交。".to_owned();
+    };
+    let Some(row) = snapshot.episodes.iter().find(|row| row.id == id) else {
+        return "本机质检已更新；未能定位数据条目，云端同步暂未提交。".to_owned();
+    };
+    let meta_path = Path::new(&row.directory).join("meta.json");
+    let meta = match std::fs::read(&meta_path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(value) if value.is_object() => value,
+            _ => return "本机质检已更新；meta.json 格式无效，云端同步暂未提交。".to_owned(),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return "本机质检已更新；缺少 meta.json，云端同步暂未提交。".to_owned();
+        }
+        Err(error) => return format!("本机质检已更新；读取 meta.json 失败：{error}"),
+    };
+    let task_id = meta.get("task-id").or_else(|| meta.get("taskId"))
+        .and_then(serde_json::Value::as_str).unwrap_or_default();
+    let qc_path = Path::new(&row.directory).join("qc_record.json");
+    let qc = std::fs::read(&qc_path).ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut timing = serde_json::Map::new();
+    if !row.start_time_unix.is_empty() {
+        timing.insert("startTimeUnix".to_owned(), row.start_time_unix.clone().into());
+        timing.insert("collectionStartUnix".to_owned(), row.start_time_unix.clone().into());
+    }
+    if !row.end_time_unix.is_empty() {
+        timing.insert("endTimeUnix".to_owned(), row.end_time_unix.clone().into());
+        timing.insert("collectionEndUnix".to_owned(), row.end_time_unix.clone().into());
+    }
+    if row.duration_seconds > 0.0 {
+        timing.insert("durationSeconds".to_owned(), row.duration_seconds.into());
+        timing.insert("collectionDurationSeconds".to_owned(), row.duration_seconds.into());
+    }
+    timing.insert("source".to_owned(), "mcap".into());
+    if let Some(value) = qc.get("inspection_started_at").and_then(serde_json::Value::as_str) {
+        timing.insert("reviewStartedAt".to_owned(), value.into());
+    }
+    if let Some(value) = qc.get("inspection_ended_at").and_then(serde_json::Value::as_str) {
+        timing.insert("reviewEndedAt".to_owned(), value.into());
+    }
+    let payload = serde_json::json!({
+        "episodeId": row.uuid,
+        "sourceId": row.id.replace('\\', "/"),
+        "status": status,
+        "taskId": task_id,
+        "meta": meta,
+        "timing": timing,
+    });
+    let payload_json = match serde_json::to_string(&payload) {
+        Ok(value) => value,
+        Err(error) => return format!("本机质检已更新；构建云端记录失败：{error}"),
+    };
+    if let Err(error) = state.store.enqueue_review_sync(&user.id, id, &payload_json) {
+        return format!("本机质检已更新；云端待同步记录写入 SQLite 失败：{error}");
+    }
+    match state.cloud_auth.record_review(&settings.api_url, &settings.client_version, payload).await {
+        Ok(_) => {
+            let _ = state.store.finish_review_sync(&user.id, id);
+            "本机质检与云端质检记录均已同步。".to_owned()
+        }
+        Err(error) => {
+            let message = error.to_string();
+            let _ = state.store.fail_review_sync(&user.id, id, &message);
+            format!("本机质检已更新；云端暂未同步，记录已保存在 SQLite 待重试队列：{message}")
+        }
+    }
+}
+
+async fn upload_review(
+    State(state): State<StateData>,
+    Json(request): Json<UploadReviewRequest>,
+) -> impl IntoResponse {
     let root = PathBuf::from(request.root);
     let id = request.id;
     let status = request.status;
     match tokio::task::spawn_blocking(move || {
         uploader_library::review_upload_episode(&root, &id, &status)
     }).await {
-        Ok(Ok(snapshot)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "snapshot": snapshot,
-                "warning": "已更新本机质检标记与目录归档；当前 Rust 版本尚未同步 Go 端的云端质检记录上报。"
-            })),
-        ).into_response(),
+        Ok(Ok(snapshot)) => {
+            let warning = sync_manual_review(&state, &snapshot, &id, &status).await;
+            (StatusCode::OK, Json(serde_json::json!({ "snapshot": snapshot, "warning": warning }))).into_response()
+        }
         Ok(Err(error)) => (
             StatusCode::BAD_REQUEST,
             Json(ApiError { error: error.to_string() }),
@@ -945,19 +1024,19 @@ async fn upload_review(Json(request): Json<UploadReviewRequest>) -> impl IntoRes
     }
 }
 
-async fn upload_review_undo(Json(request): Json<UploadReviewUndoRequest>) -> impl IntoResponse {
+async fn upload_review_undo(
+    State(state): State<StateData>,
+    Json(request): Json<UploadReviewUndoRequest>,
+) -> impl IntoResponse {
     let root = PathBuf::from(request.root);
     let id = request.id;
     match tokio::task::spawn_blocking(move || {
         uploader_library::review_upload_episode(&root, &id, "pending")
     }).await {
-        Ok(Ok(snapshot)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "snapshot": snapshot,
-                "warning": "已重置本机为待质检；当前 Rust 版本尚未同步 Go 端的云端质检记录上报。"
-            })),
-        ).into_response(),
+        Ok(Ok(snapshot)) => {
+            let warning = sync_manual_review(&state, &snapshot, &id, "pending").await;
+            (StatusCode::OK, Json(serde_json::json!({ "snapshot": snapshot, "warning": warning }))).into_response()
+        }
         Ok(Err(error)) => (
             StatusCode::BAD_REQUEST,
             Json(ApiError { error: error.to_string() }),
