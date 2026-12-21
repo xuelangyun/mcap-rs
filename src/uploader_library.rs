@@ -621,7 +621,7 @@ pub fn save_manual_review_metadata(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.to_utc().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
+        .map(|value| value.to_utc().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true));
     let started = requested_started
         .or_else(|| qc.get("inspection_started_at").and_then(Value::as_str)
             .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
