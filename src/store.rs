@@ -703,7 +703,7 @@ impl Store {
                 task.upload_id, task.prefix, task.progress, task.transferred_bytes,
                 task.total_bytes, task.speed_bytes_per_sec, task.current_file, task.part_size,
                 task.part_count, task.part_parallel, task.error_message, task.recovery_note,
-                task.retry_at_unix_ms, task.retry_count, i64::from(task.manual_retry_only),
+                task.retry_at_unix_ms, task.retry_count, if task.manual_retry_only { 1i64 } else { 0i64 },
                 task.completed_at, task.updated_at
             ],
         )?;
