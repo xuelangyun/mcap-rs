@@ -89,7 +89,8 @@ pub fn calc_adaptive_parallel(file_size: u64, part_size: u64, parallel_limit: u3
     parallel.min(part_count.min(u32::MAX as u64) as u32).max(1)
 }
 
-/// Build the Go-compatible part plan; files at or below 16 MiB use a single PUT.
+/// Build the Go-compatible part plan; files at or below 16 MiB have one planned part.
+/// The transfer layer uses PutObject only below the threshold; equality uses Multipart.
 pub fn build_upload_part_plan(file_size: u64, parallel_limit: u32) -> UploadPartPlan {
     if file_size == 0 {
         return UploadPartPlan { part_size: 0, part_count: 1, parallel: 1 };
