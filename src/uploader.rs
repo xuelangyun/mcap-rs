@@ -551,7 +551,7 @@ pub fn validate_upload_manifest(manifest: &[ManifestEntry]) -> Result<()> {
     let mut seen_paths = HashSet::with_capacity(manifest.len());
 
     for entry in manifest {
-        let normalized = entry.path.replace('\\\\', "/");
+        let normalized = entry.path.replace('\\', "/");
         if normalized.is_empty()
             || normalized.starts_with('/')
             || normalized.split('/').any(|part| {
