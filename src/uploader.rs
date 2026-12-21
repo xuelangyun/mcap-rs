@@ -547,6 +547,33 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_parallel_boundaries_match_go_staircase() {
+        let mib = 1024_u64 * 1024;
+        let part_size = 4 * mib;
+        let cases = [
+            (1_u64, 1_u32),
+            (2, 2),
+            (3, 2),
+            (4, 4),
+            (20, 4),
+            (21, 8),
+            (300, 8),
+            (301, 10),
+            (500, 10),
+            (501, 12),
+        ];
+        for (part_count, expected) in cases {
+            let file_size = part_count * part_size;
+            assert_eq!(
+                calc_adaptive_parallel(file_size, part_size, 12),
+                expected,
+                "part_count={part_count}",
+            );
+        }
+        assert_eq!(calc_adaptive_parallel(21 * part_size, part_size, 3), 3);
+    }
+
+    #[test]
     fn adaptive_part_size_respects_alignment_and_oss_part_limit() {
         let file_size = 1024_u64 * 1024 * 1024 * 1024;
         let part_size = calc_adaptive_part_size(file_size);
