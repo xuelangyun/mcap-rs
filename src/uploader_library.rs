@@ -464,6 +464,8 @@ pub fn save_manual_review_metadata(
     episode_id: &str,
     source_recording_id: &str,
     status: &str,
+    task: Option<&crate::cloud_auth::CloudTask>,
+    defaults: Option<&serde_json::Value>,
     environment_id: &str,
     operator_id: &str,
     inspector_id: &str,
@@ -503,6 +505,11 @@ pub fn save_manual_review_metadata(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
         Err(error) => return Err(error).context("读取 meta.json 失败"),
     };
+    if let Some(defaults) = defaults.and_then(Value::as_object) {
+        for (key, value) in defaults {
+            meta.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
     let mut qc: Map<String, Value> = match fs::read(&qc_path) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
             .context("qc_record.json 格式无效，保留原文件")?
@@ -512,6 +519,29 @@ pub fn save_manual_review_metadata(
     };
 
     meta.insert("episode-uuid".into(), Value::String(episode_id.to_owned()));
+    let task_id = task.map(|value| {
+        if !value.id.trim().is_empty() { value.id.trim() } else { value.task_id.trim() }
+    }).unwrap_or("");
+    if !task_id.is_empty() {
+        meta.insert("task-id".into(), Value::String(task_id.to_owned()));
+    }
+    if let Some(task) = task {
+        let scene = if !task.scene_name.trim().is_empty() {
+            task.scene_name.trim()
+        } else {
+            task.scene_name_alt.trim()
+        };
+        if !scene.is_empty() {
+            meta.insert("scene_name".into(), Value::String(scene.to_owned()));
+        }
+        let label = if !task.name.trim().is_empty() { task.name.trim() } else { task.task_name.trim() };
+        if !label.is_empty() {
+            meta.insert("task_name".into(), Value::String(label.to_owned()));
+        }
+        if !task.instruction.trim().is_empty() {
+            meta.insert("task_instruction".into(), Value::String(task.instruction.trim().to_owned()));
+        }
+    }
     if !source_recording_id.trim().is_empty() {
         meta.entry("source_recording_id")
             .or_insert_with(|| Value::String(source_recording_id.replace(std::path::MAIN_SEPARATOR, "/")));
@@ -580,8 +610,9 @@ pub fn save_manual_review_metadata(
     }
     let mut incomplete = Vec::new();
     if !has_timing { incomplete.push(Value::String("collection_timing".into())); }
-    // 当前 Rust UI 尚未接入 Go 的 CloudTask 选择器，因此不能声称任务已匹配。
-    incomplete.push(Value::String("task".into()));
+    if task.is_none() {
+        incomplete.push(Value::String("task".into()));
+    }
     if meta.get("environment-id").and_then(Value::as_str).unwrap_or("").is_empty() {
         incomplete.push(Value::String("environment-id".into()));
     }
@@ -937,7 +968,7 @@ mod tests {
         fs::write(temp.path().join("qc_record.json"), br#"{"custom_qc":true,"inspection_started_at":"2026-12-21T10:00:00Z"}"#).unwrap();
         save_manual_review_metadata(
             temp.path(), "episode-9", "task/episode-9/record.FIN.mcap",
-            "pass", "site_001", "op02", "user-1", "inspector", "supplier-a",
+            "pass", None, None, "site_001", "op02", "user-1", "inspector", "supplier-a",
             "1700000000.123456789", "1700000010.123456789", 10.0,
         ).unwrap();
 
@@ -967,7 +998,7 @@ mod tests {
         fs::write(temp.path().join("meta.json"), original).unwrap();
         let result = save_manual_review_metadata(
             temp.path(), "episode-9", "record.FIN.mcap",
-            "fail", "", "", "user-1", "inspector", "supplier-a", "", "", 0.0,
+            "fail", None, None, "", "", "user-1", "inspector", "supplier-a", "", "", 0.0,
         );
         assert!(result.is_err());
         assert_eq!(fs::read(temp.path().join("meta.json")).unwrap(), original);
@@ -1019,7 +1050,7 @@ mod tests {
         fs::write(temp.path().join("meta.json"), br#"{"environment-id":"env-existing"}"#).unwrap();
         save_manual_review_metadata(
             temp.path(), "episode-1", "record.FIN.mcap",
-            "pass", "site_001", "op02", "user-1", "inspector", "supplier-a",
+            "pass", None, None, "site_001", "op02", "user-1", "inspector", "supplier-a",
             "", "", 0.0,
         ).unwrap();
         let meta: serde_json::Value = serde_json::from_slice(&fs::read(temp.path().join("meta.json")).unwrap()).unwrap();
