@@ -496,6 +496,7 @@ pub fn save_manual_review_metadata(
     directory: &Path,
     episode_id: &str,
     source_recording_id: &str,
+    started_at: Option<&str>,
     status: &str,
     task: Option<&crate::cloud_auth::CloudTask>,
     defaults: Option<&serde_json::Value>,
@@ -616,8 +617,16 @@ pub fn save_manual_review_metadata(
     }
 
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-    let started = qc.get("inspection_started_at").and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty()).unwrap_or(&now).to_owned();
+    let requested_started = started_at
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.to_utc().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
+    let started = requested_started
+        .or_else(|| qc.get("inspection_started_at").and_then(Value::as_str)
+            .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
+            .map(str::to_owned))
+        .unwrap_or_else(|| now.clone());
     qc.remove("acceptance_method");
     qc.insert("schema_version".into(), Value::String("1.0.0".into()));
     qc.insert("episode_uuid".into(), Value::String(episode_id.to_owned()));
@@ -1019,7 +1028,7 @@ mod tests {
         save_manual_review_metadata(
             None,
             temp.path(), "episode-9", "task/episode-9/record.FIN.mcap",
-            "pass", None, None, "site_001", "op02", "user-1", "inspector", "supplier-a",
+            None, "pass", None, None, "site_001", "op02", "user-1", "inspector", "supplier-a",
             "1700000000.123456789", "1700000010.123456789", 10.0,
         ).unwrap();
 
@@ -1061,7 +1070,7 @@ mod tests {
         save_manual_review_metadata(
             None,
             temp.path(), "episode-2", "task/episode-2/record.FIN.mcap",
-            "pass", Some(&task), Some(&defaults), "site_001", "op02",
+            None, "pass", Some(&task), Some(&defaults), "site_001", "op02",
             "user-1", "inspector", "supplier-a",
             "1700000000.000000000", "1700000010.000000000", 10.0,
         ).unwrap();
@@ -1087,7 +1096,7 @@ mod tests {
         let result = save_manual_review_metadata(
             None,
             temp.path(), "episode-9", "record.FIN.mcap",
-            "fail", None, None, "", "", "user-1", "inspector", "supplier-a", "", "", 0.0,
+            None, "fail", None, None, "", "", "user-1", "inspector", "supplier-a", "", "", 0.0,
         );
         assert!(result.is_err());
         assert_eq!(fs::read(temp.path().join("meta.json")).unwrap(), original);
