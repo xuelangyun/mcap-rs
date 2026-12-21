@@ -1870,3 +1870,26 @@ mod tests {
         assert_eq!(&workbook[..2], b"PK");
     }
 }
+
+
+#[cfg(test)]
+mod upload_review_sync_tests {
+    use super::*;
+
+    #[test]
+    fn review_sync_queue_is_persistent_and_scoped_to_cloud_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("review-queue.sqlite")).unwrap();
+        store.enqueue_review_sync("user-a", "task/episode-1", r#"{"status":"pass"}"#).unwrap();
+        store.enqueue_review_sync("user-b", "task/episode-1", r#"{"status":"fail"}"#).unwrap();
+
+        let user_a = store.pending_review_sync("user-a").unwrap();
+        assert_eq!(user_a, vec![("task/episode-1".to_owned(), r#"{"status":"pass"}"#.to_owned())]);
+
+        store.fail_review_sync("user-a", "task/episode-1", "offline").unwrap();
+        assert_eq!(store.pending_review_sync("user-a").unwrap().len(), 1);
+        store.finish_review_sync("user-a", "task/episode-1").unwrap();
+        assert!(store.pending_review_sync("user-a").unwrap().is_empty());
+        assert_eq!(store.pending_review_sync("user-b").unwrap().len(), 1);
+    }
+}
