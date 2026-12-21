@@ -18,6 +18,94 @@ const FAIL_MARKER_FILE: &str = ".qc_fail";
 const QC_RECORD_FILE: &str = "qc_record.json";
 const UPLOAD_RECEIPT_FILE: &str = ".qc_upload.json";
 const HASH_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const MULTIPART_THRESHOLD: u64 = 16 * 1024 * 1024;
+const ADAPTIVE_MIN_PART_SIZE: u64 = 4 * 1024 * 1024;
+const ADAPTIVE_MAX_IDEAL_PART_SIZE: u64 = 64 * 1024 * 1024;
+const ADAPTIVE_HARD_MAX_PART_SIZE: u64 = 5 * 1024 * 1024 * 1024;
+const ADAPTIVE_MAX_PART_NUM_INNER: u64 = 1000;
+const ADAPTIVE_MAX_IDEAL_PART_NUM: u64 = 500;
+const ADAPTIVE_ALIGN_BYTES: u64 = 1024 * 1024;
+const SMALL_PART_SIZE: u64 = 8 * 1024 * 1024;
+const OSS_MAX_UPLOAD_PARTS: u64 = 10_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadPartPlan {
+    pub part_size: u64,
+    pub part_count: u32,
+    pub parallel: u32,
+}
+
+fn ceil_div(value: u64, divisor: u64) -> u64 {
+    value / divisor + u64::from(value % divisor != 0)
+}
+
+/// Go uploader parity: choose an aligned multipart size while keeping the part count below OSS limits.
+pub fn calc_adaptive_part_size(file_size: u64) -> u64 {
+    if file_size <= MULTIPART_THRESHOLD {
+        return SMALL_PART_SIZE;
+    }
+    let mut part_size = ceil_div(file_size, ADAPTIVE_MAX_PART_NUM_INNER)
+        .clamp(ADAPTIVE_MIN_PART_SIZE, ADAPTIVE_HARD_MAX_PART_SIZE);
+    let mut part_count = ceil_div(file_size, part_size);
+    while part_count > ADAPTIVE_MAX_IDEAL_PART_NUM
+        && part_size < ADAPTIVE_MAX_IDEAL_PART_SIZE
+    {
+        let next_count = (part_count / 5).max(1);
+        part_count = next_count;
+        part_size = ceil_div(file_size, part_count);
+    }
+    part_size = ceil_div(part_size, ADAPTIVE_ALIGN_BYTES)
+        .saturating_mul(ADAPTIVE_ALIGN_BYTES)
+        .min(ADAPTIVE_MAX_IDEAL_PART_SIZE)
+        .min(file_size);
+    while ceil_div(file_size, part_size) >= OSS_MAX_UPLOAD_PARTS
+        && part_size < ADAPTIVE_HARD_MAX_PART_SIZE
+    {
+        part_size = part_size.saturating_add(ADAPTIVE_MIN_PART_SIZE);
+    }
+    part_size.min(ADAPTIVE_HARD_MAX_PART_SIZE)
+}
+
+/// Go uploader parity: staircase per-file part concurrency, bounded by the caller's limit.
+pub fn calc_adaptive_parallel(file_size: u64, part_size: u64, parallel_limit: u32) -> u32 {
+    if file_size <= MULTIPART_THRESHOLD || part_size == 0 {
+        return 1;
+    }
+    let part_count = ceil_div(file_size, part_size);
+    if part_count <= 1 {
+        return 1;
+    }
+    let mut parallel = match part_count {
+        2..=3 => 2,
+        4..=20 => 4,
+        21..=300 => 8,
+        301..=500 => 10,
+        _ => 12,
+    };
+    if parallel_limit > 0 {
+        parallel = parallel.min(parallel_limit);
+    }
+    parallel.min(part_count as u32).max(1)
+}
+
+/// Build the Go-compatible part plan; files at or below 16 MiB use a single PUT.
+pub fn build_upload_part_plan(file_size: u64, parallel_limit: u32) -> UploadPartPlan {
+    if file_size == 0 {
+        return UploadPartPlan { part_size: 0, part_count: 1, parallel: 1 };
+    }
+    if file_size <= MULTIPART_THRESHOLD {
+        return UploadPartPlan { part_size: file_size, part_count: 1, parallel: 1 };
+    }
+    let limit = if parallel_limit == 0 { 12 } else { parallel_limit };
+    let part_size = calc_adaptive_part_size(file_size);
+    let part_count = ceil_div(file_size, part_size).max(1);
+    UploadPartPlan {
+        part_size,
+        part_count: part_count.min(u32::MAX as u64) as u32,
+        parallel: calc_adaptive_parallel(file_size, part_size, limit),
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -436,6 +524,37 @@ pub fn manifest_equal(left: &[ManifestEntry], right: &[ManifestEntry]) -> bool {
 mod tests {
     use super::*;
     use std::{io::Write, sync::atomic::AtomicBool};
+
+    #[test]
+    fn upload_part_plan_matches_go_threshold_and_parallel_steps() {
+        let mib = 1024_u64 * 1024;
+        assert_eq!(build_upload_part_plan(0, 12), UploadPartPlan {
+            part_size: 0, part_count: 1, parallel: 1
+        });
+        assert_eq!(build_upload_part_plan(16 * mib, 12), UploadPartPlan {
+            part_size: 16 * mib, part_count: 1, parallel: 1
+        });
+        assert_eq!(build_upload_part_plan(16 * mib + 1, 12), UploadPartPlan {
+            part_size: 4 * mib, part_count: 5, parallel: 4
+        });
+        assert_eq!(build_upload_part_plan(1024 * mib, 12), UploadPartPlan {
+            part_size: 4 * mib, part_count: 256, parallel: 8
+        });
+        assert_eq!(build_upload_part_plan(20 * 1024 * mib, 12), UploadPartPlan {
+            part_size: 64 * mib, part_count: 320, parallel: 10
+        });
+        assert_eq!(build_upload_part_plan(1024 * mib, 3).parallel, 3);
+    }
+
+    #[test]
+    fn adaptive_part_size_respects_alignment_and_oss_part_limit() {
+        let file_size = 1024_u64 * 1024 * 1024 * 1024;
+        let part_size = calc_adaptive_part_size(file_size);
+        assert_eq!(part_size % (1024 * 1024), 0);
+        assert!(part_size >= ADAPTIVE_MIN_PART_SIZE);
+        assert!(part_size <= ADAPTIVE_HARD_MAX_PART_SIZE);
+        assert!(ceil_div(file_size, part_size) < OSS_MAX_UPLOAD_PARTS);
+    }
 
     #[test]
     fn writes_and_validates_upload_receipt_atomically() {
