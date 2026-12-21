@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn upload_manifest_requires_one_fin_and_both_metadata_files() {
         let entry = |path: &str| ManifestEntry {
-            path: path.to_owned(), size: 1, sha256: "00".to_owned()
+            path: path.to_owned(), size: 1, sha256: "0".repeat(64)
         };
         let valid = [
             entry("record.FIN.mcap"),
