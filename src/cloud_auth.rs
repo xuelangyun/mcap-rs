@@ -396,6 +396,29 @@ impl CloudAuthClient {
         self.refresh(api_url, app_version).await
     }
 
+    pub async fn record_review(
+        &self,
+        api_url: &str,
+        app_version: &str,
+        review: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        if !review.is_object() {
+            bail!("云端质检记录必须是 JSON 对象。");
+        }
+        let token = {
+            let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.device.as_ref().map(|device| device.token.clone())
+        }.context("请先登录云端账号。")?;
+        self.request(
+            api_url,
+            app_version,
+            Method::POST,
+            "/api/reviews",
+            Some(&token),
+            Some(review),
+        ).await
+    }
+
     pub async fn check_uploads_status(
         &self,
         api_url: &str,
