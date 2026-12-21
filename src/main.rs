@@ -639,35 +639,6 @@ async fn authorize_cloud_upload(
         ).into_response();
     }
 
-    // Match Go's AssertReviewSynced gate: finish sending local review records
-    // before asking the cloud service to authorize the corresponding episode.
-    let settings = state.upload_settings.get();
-    flush_pending_review_sync(&state).await;
-    let cloud_snapshot = state.cloud_auth.snapshot(&settings.api_url);
-    let Some(user_id) = cloud_snapshot.session.map(|user| user.id) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ApiError { error: "请先登录云端账号".to_owned() }),
-        ).into_response();
-    };
-    let (pending_reviews, failed_reviews) = match state.store.review_sync_counts(&user_id) {
-        Ok(counts) => counts,
-        Err(error) => return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError { error: format!("检查云端质检同步状态失败: {error}") }),
-        ).into_response(),
-    };
-    if pending_reviews > 0 || failed_reviews > 0 {
-        return (
-            StatusCode::CONFLICT,
-            Json(ApiError {
-                error: format!(
-                    "云端尚未确认全部质检记录（待同步 {pending_reviews} 条，失败 {failed_reviews} 条），暂不能申请上传授权"
-                ),
-            }),
-        ).into_response();
-    }
-
     if request.manifest.iter().any(|entry| entry.size < 0) {
         return (
             StatusCode::BAD_REQUEST,
@@ -704,6 +675,36 @@ async fn authorize_cloud_upload(
             Json(ApiError { error: "上传目录不在当前已挂载的采集目录中".to_owned() }),
         ).into_response();
     };
+    // Match Go's AssertReviewSynced gate for this episode, without blocking
+    // uploads because an unrelated episode has a pending or failed review.
+    let settings = state.upload_settings.get();
+    flush_pending_review_sync(&state).await;
+    let cloud_snapshot = state.cloud_auth.snapshot(&settings.api_url);
+    let Some(user_id) = cloud_snapshot.session.map(|user| user.id) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiError { error: "请先登录云端账号".to_owned() }),
+        ).into_response();
+    };
+    match state.store.review_sync_status(&user_id, &target_id) {
+        Ok(Some((status, error))) => {
+            let message = if error.is_empty() {
+                format!("当前采集任务的质检记录仍在云端同步队列中（{status}），暂不能上传")
+            } else {
+                format!("当前采集任务的质检记录尚未同步成功：{error}")
+            };
+            return (
+                StatusCode::CONFLICT,
+                Json(ApiError { error: message }),
+            ).into_response();
+        }
+        Ok(None) => {}
+        Err(error) => return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: format!("检查当前任务质检同步状态失败: {error}") }),
+        ).into_response(),
+    }
+
     if row.status != "pass" || !row.error.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
