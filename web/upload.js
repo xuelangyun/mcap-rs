@@ -15,6 +15,7 @@
   };
   let snapshot = null;
   let busy = false;
+  const reviewStartedAt = new Map();
 
   function showNotice(message) {
     el.notice.textContent = message || "";
@@ -100,6 +101,9 @@
       play.disabled = !item.file || Boolean(item.error);
       if (item.error) play.title = item.error;
       play.addEventListener("click", () => {
+        if (!reviewStartedAt.has(item.id)) {
+          reviewStartedAt.set(item.id, new Date().toISOString());
+        }
         window.dispatchEvent(new CustomEvent("mcap:play-episode", {
           detail: { filePath: item.file, name: item.id, topic: "/cam_arm_l/color/video" }
         }));
@@ -216,9 +220,15 @@
         status === "pending" ? "/api/upload/review/undo" : "/api/upload/review",
         status === "pending"
           ? { root: item.root, id: item.id }
-          : { root: item.root, id: item.id, status }
+          : {
+              root: item.root,
+              id: item.id,
+              status,
+              startedAt: reviewStartedAt.get(item.id) || new Date().toISOString()
+            }
       );
       snapshot = data.snapshot;
+      reviewStartedAt.delete(item.id);
       showNotice(data.warning || "质检状态已更新。");
       render();
       await loadReviewSync();
