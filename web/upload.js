@@ -57,7 +57,8 @@
 
   function render() {
     const rows = snapshot && Array.isArray(snapshot.episodes) ? snapshot.episodes : [];
-    el.count.textContent = rows.length.toLocaleString() + " 条";
+    const warningCount = snapshot && Array.isArray(snapshot.warnings) ? snapshot.warnings.length : 0;
+    el.count.textContent = rows.length.toLocaleString() + " 条" + (warningCount ? " · " + warningCount + " 条扫描警告" : "");
     el.table.replaceChildren();
     if (!rows.length) {
       const empty = document.createElement("p");
