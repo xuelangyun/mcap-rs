@@ -549,6 +549,7 @@ impl CloudAuthClient {
             state.policy = None;
             state.tasks.clear();
             state.items.clear();
+            state.meta_defaults = None;
             state.bootstrapped_at = None;
         }
         match fs::remove_file(&self.device_path) {
