@@ -939,7 +939,7 @@ fn unix_seconds_to_ns(value: &str) -> Option<String> {
         return None;
     }
     let seconds = seconds.parse::<i128>().ok()?;
-    let fraction = format!("{fraction:0>9}").parse::<i128>().ok()?;
+    let fraction = format!("{fraction:0<9}").parse::<i128>().ok()?;
     let total = seconds.checked_mul(1_000_000_000)?.checked_add(fraction)?;
     Some(if negative { (-total).to_string() } else { total.to_string() })
 }
