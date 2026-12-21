@@ -439,10 +439,7 @@ fn normalize_oss_endpoint(raw_endpoint: &str, fallback_region: &str) -> Result<(
         format!("https://{raw}")
     };
     let parsed = url::Url::parse(&with_scheme).context("OSS Endpoint 格式无效")?;
-    if parsed.scheme() != "https"
-        && !(parsed.scheme() == "http"
-            && parsed.host_str().is_some_and(|host| host == "localhost" || host == "127.0.0.1"))
-    {
+    if parsed.scheme() != "https" {
         bail!("OSS Endpoint 必须使用 HTTPS");
     }
     if !parsed.username().is_empty()
@@ -499,6 +496,7 @@ mod endpoint_tests {
 
     #[test]
     fn endpoint_rejects_plaintext_and_path_prefix() {
+        assert!(normalize_oss_endpoint("http://localhost:9000", "cn-beijing").is_err());
         assert!(normalize_oss_endpoint("http://oss-cn-beijing.aliyuncs.com", "cn-beijing").is_err());
         assert!(normalize_oss_endpoint("https://oss.example.com/path", "cn-beijing").is_err());
     }
