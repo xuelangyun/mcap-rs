@@ -587,6 +587,28 @@ impl Store {
         Ok(changed)
     }
 
+    pub fn review_sync_counts(&self, owner_id: &str) -> Result<(usize, usize)> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let mut statement = connection.prepare(
+            "SELECT status,COUNT(*) FROM upload_review_sync
+             WHERE owner_id=?1 AND status IN ('pending','failed') GROUP BY status"
+        )?;
+        let rows = statement.query_map(params![owner_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?))
+        })?;
+        let mut pending = 0;
+        let mut failed = 0;
+        for row in rows {
+            let (status, count) = row?;
+            match status.as_str() {
+                "pending" => pending = count,
+                "failed" => failed = count,
+                _ => {}
+            }
+        }
+        Ok((pending, failed))
+    }
+
     pub fn pending_review_sync(&self, owner_id: &str) -> Result<Vec<(String, String)>> {
         let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
         let mut statement = connection.prepare(
@@ -1907,6 +1929,8 @@ mod upload_review_sync_tests {
         store.enqueue_review_sync("", "task/offline", r#"{"status":"pending"}"#).unwrap();
         assert_eq!(store.claim_unowned_review_sync("user-a").unwrap(), 1);
         assert_eq!(store.pending_review_sync("user-a").unwrap().len(), 1);
+        assert_eq!(store.review_sync_counts("user-a").unwrap(), (1, 0));
+        assert_eq!(store.review_sync_counts("user-b").unwrap(), (0, 0));
         assert!(store.pending_review_sync("user-b").unwrap().is_empty());
         store.finish_review_sync("user-a", "task/offline").unwrap();
 
