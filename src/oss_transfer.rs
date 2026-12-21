@@ -306,6 +306,13 @@ mod tests {
     }
 
     #[test]
+    fn sts_expiry_is_not_retried_as_a_transient_upload_error() {
+        assert!(is_sts_expired_error(&anyhow::anyhow!("OSS error: SecurityTokenExpired")));
+        assert!(is_sts_expired_error(&anyhow::anyhow!("InvalidSecurityToken")));
+        assert!(!is_sts_expired_error(&anyhow::anyhow!("RequestTimeout")));
+    }
+
+    #[test]
     fn rejects_modified_source_file() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("record.mcap");
@@ -564,7 +571,7 @@ impl OssTransferClient {
 
     /// Upload a file without buffering the whole file in memory.
     ///
-    /// Files up to the Go-compatible 16 MiB threshold use PutObject. Larger
+    /// Files below the Go-compatible 16 MiB threshold use PutObject. Larger
     /// files use the shared Go-compatible part plan, bounded concurrent
     /// UploadPart requests, durable local acknowledgements, and ListParts
     /// reconciliation before resuming.
@@ -604,9 +611,7 @@ impl OssTransferClient {
             bail!("OSS 上传源必须是普通文件");
         }
         let file_size = before.len();
-        const MULTIPART_THRESHOLD: u64 = 16 * 1024 * 1024;
-
-        if file_size <= MULTIPART_THRESHOLD {
+        if file_size < crate::uploader::MULTIPART_THRESHOLD {
             let mut file = tokio::fs::File::open(local_path)
                 .await
                 .with_context(|| format!("打开上传文件失败: {}", local_path.display()))?;
