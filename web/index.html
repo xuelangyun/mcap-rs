@@ -123,6 +123,12 @@
         </div>
         <p id="uploadReviewNotice" class="status-notice" aria-live="polite" hidden></p>
         <p id="uploadReviewError" class="error-banner" role="alert" hidden></p>
+        <div class="review-sync-summary" aria-live="polite">
+          <strong>云端质检同步</strong>
+          <span id="reviewSyncPending">待同步 0 条</span>
+          <span id="reviewSyncFailed">失败 0 条</span>
+        </div>
+        <div id="reviewSyncFailures" class="review-sync-failures" aria-live="polite"></div>
         <p class="muted-text">质检结果先安全保存到本机；登录云端后自动上报，网络异常时保留待同步记录并重试。已上传条目不可修改。</p>
       </section>
       <section class="stats-section-card">
