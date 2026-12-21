@@ -454,7 +454,22 @@ impl Store {
                 PRIMARY KEY(owner_id, source_id)
              );
              CREATE INDEX IF NOT EXISTS idx_upload_review_sync_status
-               ON upload_review_sync(owner_id, status, updated_at);"
+               ON upload_review_sync(owner_id, status, updated_at);
+             CREATE TABLE IF NOT EXISTS upload_metadata_backups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                episode_id TEXT NOT NULL DEFAULT '',
+                directory_hash TEXT NOT NULL,
+                backup_kind TEXT NOT NULL DEFAULT 'pending_save',
+                status TEXT NOT NULL DEFAULT 'pending',
+                before_meta_json TEXT NOT NULL DEFAULT '',
+                before_qc_json TEXT NOT NULL DEFAULT '',
+                after_meta_json TEXT NOT NULL DEFAULT '',
+                after_qc_json TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_upload_metadata_backups_pending
+               ON upload_metadata_backups(directory_hash, backup_kind, status, id);"
         ).context("初始化云端质检同步队列表失败")?;
         let has_metadata_column: i64 = connection.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name='metadata_json'",
@@ -680,6 +695,45 @@ impl Store {
             "UPDATE upload_review_sync SET status='failed',last_error=?3,updated_at=?4
              WHERE owner_id=?1 AND source_id=?2",
             params![owner_id, source_id, error, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_metadata_backup(
+        &self, episode_id: &str, directory_hash: &str,
+        before_meta: Option<&str>, before_qc: Option<&str>,
+        after_meta: &str, after_qc: &str,
+    ) -> Result<i64> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        connection.execute(
+            "INSERT INTO upload_metadata_backups(
+                episode_id,directory_hash,backup_kind,status,before_meta_json,before_qc_json,
+                after_meta_json,after_qc_json,created_at,updated_at
+             ) VALUES(?1,?2,'pending_save','pending',?3,?4,?5,?6,?7,?7)",
+            params![episode_id,directory_hash,before_meta.unwrap_or(""),before_qc.unwrap_or(""),after_meta,after_qc,now],
+        )?;
+        Ok(connection.last_insert_rowid())
+    }
+
+    pub fn pending_metadata_backup(&self, directory_hash: &str) -> Result<Option<(i64,String,String,String,String,String,String)>> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        connection.query_row(
+            "SELECT id,episode_id,status,before_meta_json,before_qc_json,after_meta_json,after_qc_json
+             FROM upload_metadata_backups
+             WHERE directory_hash=?1 AND backup_kind='pending_save' AND status='pending'
+             ORDER BY id DESC LIMIT 1",
+            params![directory_hash],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
+        ).optional().map_err(Into::into)
+    }
+
+    pub fn update_metadata_backup_status(&self, id: i64, status: &str) -> Result<()> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        connection.execute(
+            "UPDATE upload_metadata_backups SET status=?2,updated_at=?3 WHERE id=?1",
+            params![id,status,now],
         )?;
         Ok(())
     }
@@ -1953,6 +2007,32 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod metadata_backup_tests {
+    use super::*;
+    #[test]
+    fn metadata_backup_journal_survives_reopen_and_status_transition() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        let store = Store::open(&path).unwrap();
+        let id = store.save_metadata_backup(
+            "episode-1","directory-hash",Some("{\"old\":true}"),None,
+            "{\"new\":true}","{\"status\":\"pass\"}",
+        ).unwrap();
+        let pending = store.pending_metadata_backup("directory-hash").unwrap().unwrap();
+        assert_eq!(pending.0,id);
+        assert_eq!(pending.3,"{\"old\":true}");
+        assert_eq!(pending.4,"");
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.pending_metadata_backup("directory-hash").unwrap().unwrap().0,id);
+        reopened.update_metadata_backup_status(id,"committed").unwrap();
+        assert!(reopened.pending_metadata_backup("directory-hash").unwrap().is_none());
+    }
+
+
+}
 
 #[cfg(test)]
 mod upload_review_sync_tests {
