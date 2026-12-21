@@ -1,0 +1,155 @@
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const el = {
+    root: $("uploadRootInput"),
+    scan: $("uploadScanBtn"),
+    notice: $("uploadReviewNotice"),
+    error: $("uploadReviewError"),
+    count: $("uploadReviewCount"),
+    table: $("uploadReviewTable")
+  };
+  let snapshot = null;
+  let busy = false;
+
+  function showNotice(message) {
+    el.notice.textContent = message || "";
+    el.notice.hidden = !message;
+    el.error.hidden = true;
+  }
+
+  function showError(message) {
+    el.error.textContent = message || "操作失败";
+    el.error.hidden = false;
+    el.notice.hidden = true;
+  }
+
+  async function request(url, body) {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "application/json" },
+      body: JSON.stringify(body),
+      cache: "no-store"
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "请求失败 (" + response.status + ")");
+    return data;
+  }
+
+  function cell(row, value, className) {
+    const td = document.createElement("td");
+    td.textContent = value == null ? "-" : String(value);
+    if (className) td.className = className;
+    row.append(td);
+    return td;
+  }
+
+  function button(label, status, row) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-secondary btn-sm";
+    btn.textContent = label;
+    btn.disabled = busy || row.uploaded || row.status === status;
+    btn.addEventListener("click", () => review(row, status));
+    return btn;
+  }
+
+  function render() {
+    const rows = snapshot && Array.isArray(snapshot.episodes) ? snapshot.episodes : [];
+    el.count.textContent = rows.length.toLocaleString() + " 条";
+    el.table.replaceChildren();
+    if (!rows.length) {
+      const empty = document.createElement("p");
+      empty.className = "results-empty-note";
+      empty.textContent = "没有找到可质检的数据条目。";
+      el.table.append(empty);
+      return;
+    }
+
+    const table = document.createElement("table");
+    table.className = "upload-review-table";
+    const thead = document.createElement("thead");
+    const head = document.createElement("tr");
+    for (const title of ["任务 / UUID", "质检状态", "时长", "上传状态", "操作"]) cell(head, title);
+    thead.append(head);
+    table.append(thead);
+    const tbody = document.createElement("tbody");
+    for (const item of rows) {
+      const tr = document.createElement("tr");
+      const identity = cell(tr, item.id, "mono");
+      identity.title = item.directory || "";
+      cell(tr, item.status === "pass" ? "合格" : item.status === "fail" ? "不合格" : "待质检");
+      cell(tr, Number(item.durationSeconds || 0).toFixed(1) + " 秒", "tabular");
+      cell(tr, item.uploaded ? "已上传" : "未上传");
+      const actions = document.createElement("td");
+      actions.className = "upload-review-actions";
+      actions.append(
+        button("合格", "pass", item),
+        button("不合格", "fail", item),
+        button("撤销质检", "pending", item)
+      );
+      if (item.uploaded) actions.title = "已上传条目禁止修改质检状态";
+      tr.append(actions);
+      tbody.append(tr);
+    }
+    table.append(tbody);
+    el.table.append(table);
+  }
+
+  async function scan() {
+    const root = el.root.value.trim();
+    if (!root) {
+      showError("请先输入采集根目录路径。");
+      el.root.focus();
+      return;
+    }
+    busy = true;
+    el.scan.disabled = true;
+    el.scan.textContent = "正在扫描…";
+    try {
+      snapshot = await request("/api/upload/library/scan", { path: root });
+      showNotice("扫描完成：" + (snapshot.episodes || []).length.toLocaleString() + " 条数据。");
+      render();
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      busy = false;
+      el.scan.disabled = false;
+      el.scan.textContent = "扫描目录";
+      render();
+    }
+  }
+
+  async function review(item, status) {
+    if (busy || item.uploaded) return;
+    const labels = { pass: "标记为合格", fail: "标记为不合格并移入 fail_data", pending: "撤销质检并恢复待质检" };
+    if (!window.confirm("确定将 " + item.id + " " + labels[status] + "？")) return;
+    busy = true;
+    render();
+    try {
+      const data = await request(
+        status === "pending" ? "/api/upload/review/undo" : "/api/upload/review",
+        status === "pending"
+          ? { root: item.root, id: item.id }
+          : { root: item.root, id: item.id, status }
+      );
+      snapshot = data.snapshot;
+      showNotice(data.warning || "质检状态已更新。");
+      render();
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  el.scan.addEventListener("click", scan);
+  el.root.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      scan();
+    }
+  });
+})();
