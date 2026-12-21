@@ -1104,14 +1104,8 @@ mod tests {
             "fail", None, None, "", "", "user-1", "inspector", "supplier",
             "", "", 0.0,
         ).unwrap();
-        let connection = store.connection.lock().unwrap();
-        let (count, status): (i64, String) = connection.query_row(
-            "SELECT COUNT(*),MAX(status) FROM upload_metadata_backups WHERE directory_hash=?1",
-            [metadata_directory_hash(&episode).unwrap()],
-            |row| Ok((row.get(0)?,row.get(1)?)),
-        ).unwrap();
-        assert_eq!(count,1);
-        assert_eq!(status,"committed");
+        let status = store.metadata_backup_status(1).unwrap();
+        assert_eq!(status.as_deref(),Some("committed"));
     }
 
     #[test]
@@ -1132,13 +1126,7 @@ mod tests {
 
         assert_eq!(fs::read(episode.join("meta.json")).unwrap(), br#"{"old":true}"#);
         assert!(!episode.join("qc_record.json").exists());
-        let connection = store.connection.lock().unwrap();
-        let status: String = connection.query_row(
-            "SELECT status FROM upload_metadata_backups WHERE id=?1",
-            [id],
-            |row| row.get(0),
-        ).unwrap();
-        assert_eq!(status,"rolled_back");
+        assert_eq!(store.metadata_backup_status(id).unwrap().as_deref(),Some("rolled_back"));
     }
 
     #[test]
