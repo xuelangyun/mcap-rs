@@ -271,6 +271,15 @@ mod tests {
 }
 
 
+/// Metadata returned by OSS ListParts. The local checkpoint must still
+/// provide the ETag used by CompleteMultipartUpload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemotePart {
+    pub part_number: u32,
+    pub etag: String,
+    pub size: u64,
+}
+
 /// Authenticated OSS transfer adapter. It intentionally exposes individual
 /// operations; scheduling, retries, and file-level progress remain owned by
 /// the upload manager rather than being hidden inside this client.
@@ -412,6 +421,43 @@ impl OssTransferClient {
             .await
             .context("OSS CompleteMultipartUpload 失败")?;
         Ok(())
+    }
+
+    /// Fetch every remote multipart part, following OSS ListParts pagination.
+    /// Local checkpoint ETags remain the source of truth when completing an upload.
+    pub async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<RemotePart>> {
+        if key.trim().is_empty() || upload_id.trim().is_empty() {
+            bail!("OSS ListParts 参数不完整");
+        }
+
+        let bucket = self.client.bucket(&self.bucket)?;
+        let mut marker = 0_i32;
+        let mut output = Vec::new();
+        loop {
+            let page = bucket
+                .list_parts(key, upload_id)?
+                .max_parts(1000)
+                .part_number_marker(marker)
+                .send()
+                .await
+                .context("OSS ListParts 失败")?;
+            output.extend(page.parts.into_iter().map(|part| RemotePart {
+                part_number: part.part_number as u32,
+                etag: part.etag,
+                size: part.size,
+            }));
+            if !page.is_truncated {
+                break;
+            }
+            let next = page.next_part_number_marker.parse::<i32>()
+                .context("OSS ListParts 返回无效分页标记")?;
+            if next <= marker {
+                bail!("OSS ListParts 分页标记没有前进");
+            }
+            marker = next;
+        }
+        output.sort_unstable_by_key(|part| part.part_number);
+        Ok(output)
     }
 
     pub async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
