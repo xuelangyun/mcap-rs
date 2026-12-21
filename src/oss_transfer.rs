@@ -668,10 +668,20 @@ impl OssTransferClient {
         let remote_parts = match self.list_parts(key, &checkpoint.upload_id).await {
             Ok(parts) => parts,
             Err(error) if is_no_such_upload_error(&error) => {
-                // Match the Go uploader: discard a dead multipart checkpoint and
-                // let the next attempt create a fresh UploadId.
+                // The server may have expired an interrupted multipart session.
+                // Start a fresh session in this invocation instead of requiring
+                // an external task retry just to recover the checkpoint.
                 remove_checkpoint(&checkpoint_file)?;
-                return Err(error);
+                let upload_id = self.initiate_multipart(key, sha256).await?;
+                checkpoint = UploadCheckpoint::new(
+                    local_path,
+                    &self.bucket,
+                    key,
+                    &upload_id,
+                    plan.part_size,
+                )?;
+                save_checkpoint(&checkpoint_file, &checkpoint)?;
+                self.list_parts(key, &checkpoint.upload_id).await?
             }
             Err(error) => return Err(error),
         };
