@@ -1093,6 +1093,55 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_metadata_journal_commits_after_both_files_are_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(temp.path().join("journal.sqlite")).unwrap();
+        let episode = temp.path().join("episode");
+        fs::create_dir_all(&episode).unwrap();
+        fs::write(episode.join("meta.json"), br#"{"old":true}"#).unwrap();
+        save_manual_review_metadata(
+            Some(&store), &episode, "episode-1", "record.FIN.mcap",
+            "fail", None, None, "", "", "user-1", "inspector", "supplier",
+            "", "", 0.0,
+        ).unwrap();
+        let connection = store.connection.lock().unwrap();
+        let (count, status): (i64, String) = connection.query_row(
+            "SELECT COUNT(*),MAX(status) FROM upload_metadata_backups WHERE directory_hash=?1",
+            [metadata_directory_hash(&episode).unwrap()],
+            |row| Ok((row.get(0)?,row.get(1)?)),
+        ).unwrap();
+        assert_eq!(count,1);
+        assert_eq!(status,"committed");
+    }
+
+    #[test]
+    fn sqlite_pending_metadata_journal_rolls_back_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(temp.path().join("journal.sqlite")).unwrap();
+        let episode = temp.path().join("episode");
+        fs::create_dir_all(&episode).unwrap();
+        fs::write(episode.join("meta.json"), br#"{"new":true}"#).unwrap();
+        fs::write(episode.join("qc_record.json"), br#"{"status":"fail"}"#).unwrap();
+        let hash = metadata_directory_hash(&episode).unwrap();
+        let id = store.save_metadata_backup(
+            "episode-1", &hash, Some(r#"{"old":true}"#), None,
+            r#"{"new":true}"#, r#"{"status":"fail"}"#,
+        ).unwrap();
+
+        recover_database_metadata_backup(Some(&store), &episode).unwrap();
+
+        assert_eq!(fs::read(episode.join("meta.json")).unwrap(), br#"{"old":true}"#);
+        assert!(!episode.join("qc_record.json").exists());
+        let connection = store.connection.lock().unwrap();
+        let status: String = connection.query_row(
+            "SELECT status FROM upload_metadata_backups WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(status,"rolled_back");
+    }
+
+    #[test]
     fn metadata_recovery_rolls_back_both_files_after_interrupted_pair_write() {
         use base64::Engine as _;
         let temp = tempfile::tempdir().unwrap();
