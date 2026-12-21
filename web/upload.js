@@ -84,7 +84,18 @@
       cell(tr, item.uploaded ? "已上传" : "未上传");
       const actions = document.createElement("td");
       actions.className = "upload-review-actions";
+      const play = document.createElement("button");
+      play.type = "button";
+      play.className = "btn btn-secondary btn-sm";
+      play.textContent = "播放左眼";
+      play.disabled = !item.file;
+      play.addEventListener("click", () => {
+        window.dispatchEvent(new CustomEvent("mcap:play-episode", {
+          detail: { filePath: item.file, name: item.id, topic: "/cam_arm_l/color/video" }
+        }));
+      });
       actions.append(
+        play,
         button("合格", "pass", item),
         button("不合格", "fail", item),
         button("撤销质检", "pending", item)
