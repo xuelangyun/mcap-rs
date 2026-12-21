@@ -399,9 +399,24 @@ fn unix_seconds_to_ns_local(value: &str) -> Option<String> {
     Some(if negative { (-total).to_string() } else { total.to_string() })
 }
 
+fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("读取文件失败：{}", path.display())),
+    }
+}
+
 fn recover_metadata_journal(directory: &Path) -> Result<()> {
     use base64::Engine as _;
     let path = directory.join(METADATA_JOURNAL);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() =>
+            bail!("元数据恢复日志不是普通文件"),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("检查元数据恢复日志失败"),
+    }
     let raw = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -460,6 +475,8 @@ pub fn save_manual_review_metadata(
     if !matches!(status, "pass" | "fail" | "pending") {
         bail!("无效的质检结果：{status}");
     }
+    let _review_guard = REVIEW_LOCK.get_or_init(|| Mutex::new(()))
+        .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir_meta = fs::symlink_metadata(directory).context("检查质检目录失败")?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         bail!("质检目录不是普通目录");
@@ -574,8 +591,8 @@ pub fn save_manual_review_metadata(
     meta_bytes.push(b'\\n');
     let mut qc_bytes = serde_json::to_vec_pretty(&Value::Object(qc)).context("序列化 qc_record.json 失败")?;
     qc_bytes.push(b'\\n');
-    let before_meta = fs::read(&meta_path).ok();
-    let before_qc = fs::read(&qc_path).ok();
+    let before_meta = read_optional_bytes(&meta_path)?;
+    let before_qc = read_optional_bytes(&qc_path)?;
     let journal = serde_json::json!({
         "status": "pending",
         "files": [
