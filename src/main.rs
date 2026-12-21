@@ -1542,4 +1542,12 @@ mod tests {
         assert_eq!(listed.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["a-dir", "b-dir"]);
         let _ = std::fs::remove_dir_all(root);
     }
+    #[test]
+    fn converts_review_unix_timestamps_to_exact_nanoseconds() {
+        assert_eq!(unix_seconds_to_ns("1700000000.123456789").as_deref(), Some("1700000000123456789"));
+        assert_eq!(unix_seconds_to_ns("1.2").as_deref(), Some("1200000000"));
+        assert_eq!(unix_seconds_to_ns("-1.25").as_deref(), Some("-1250000000"));
+        assert_eq!(unix_seconds_to_ns("1.1234567890"), None);
+    }
+
 }
