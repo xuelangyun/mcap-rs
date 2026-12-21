@@ -330,7 +330,7 @@ impl OssTransferClient {
         }
         self.client
             .bucket(&self.bucket)?
-            .put_object(key)
+            .put_object(key)?
             .body(body)
             .metadata("sha256", sha256.trim())
             .send()
@@ -346,7 +346,7 @@ impl OssTransferClient {
         let result = self
             .client
             .bucket(&self.bucket)?
-            .initiate_multipart_upload(key)
+            .initiate_multipart_upload(key)?
             .metadata("sha256", sha256.trim())
             .send()
             .await
@@ -373,7 +373,7 @@ impl OssTransferClient {
         let result = self
             .client
             .bucket(&self.bucket)?
-            .upload_part(key, upload_id, part_number)
+            .upload_part(key, upload_id, part_number)?
             .body(body)
             .send()
             .await
@@ -403,7 +403,7 @@ impl OssTransferClient {
         let mut request = self
             .client
             .bucket(&self.bucket)?
-            .complete_multipart_upload(key, upload_id);
+            .complete_multipart_upload(key, upload_id)?;
         for (number, etag) in ordered {
             request = request.part(number as i32, etag);
         }
@@ -420,7 +420,7 @@ impl OssTransferClient {
         }
         self.client
             .bucket(&self.bucket)?
-            .abort_multipart_upload(key, upload_id)
+            .abort_multipart_upload(key, upload_id)?
             .send()
             .await
             .context("OSS AbortMultipartUpload 失败")?;
