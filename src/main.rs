@@ -1620,6 +1620,36 @@ mod tests {
     use axum::http::HeaderValue;
 
     #[test]
+    fn matches_unique_cloud_task_using_normalized_prt_directory_code() {
+        let tasks = vec![
+            cloud_auth::CloudTask { id: "PRT-544".into(), name: "Pick and place".into(), ..Default::default() },
+            cloud_auth::CloudTask { id: "PRT-545".into(), name: "Other task".into(), ..Default::default() },
+        ];
+        let matched = match_cloud_task("PRT_0544_site_001_operator_02", &tasks, "");
+        assert_eq!(matched.as_ref().map(|task| task.id.as_str()), Some("PRT-544"));
+    }
+
+    #[test]
+    fn refuses_ambiguous_cloud_task_match() {
+        let tasks = vec![
+            cloud_auth::CloudTask { id: "PRT-544".into(), ..Default::default() },
+            cloud_auth::CloudTask { id: "PRT544".into(), ..Default::default() },
+        ];
+        assert!(match_cloud_task("PRT-544_site_001_op02", &tasks, "").is_none());
+    }
+
+    #[test]
+    fn non_prt_directory_can_match_task_label_or_existing_task_id() {
+        let tasks = vec![
+            cloud_auth::CloudTask { id: "task-id-1".into(), name: "Kitchen Assembly".into(), ..Default::default() },
+        ];
+        let by_label = match_cloud_task("Kitchen_Assembly_site_002_op03", &tasks, "");
+        assert_eq!(by_label.as_ref().map(|task| task.id.as_str()), Some("task-id-1"));
+        let by_existing_id = match_cloud_task("unknown_directory_site_002_op03", &tasks, "task-id-1");
+        assert_eq!(by_existing_id.as_ref().map(|task| task.id.as_str()), Some("task-id-1"));
+    }
+
+    #[test]
     fn loopback_accepts_ipv4_ipv6_and_localhost_with_ports() {
         for host in ["127.0.0.1:8080", "localhost:8080", "[::1]:8080"] {
             let mut headers = HeaderMap::new();
