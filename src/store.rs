@@ -577,13 +577,27 @@ impl Store {
         if owner_id.trim().is_empty() {
             return Ok(0);
         }
-        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
-        let changed = connection.execute(
-            "UPDATE OR IGNORE upload_review_sync
-             SET owner_id=?1,updated_at=?2
-             WHERE owner_id='' AND status='pending'",
-            params![owner_id, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64],
+        let mut connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let transaction = connection.transaction()?;
+        let changed = transaction.execute(
+            "INSERT INTO upload_review_sync(owner_id,source_id,payload_json,status,last_error,updated_at)
+             SELECT ?1,source_id,payload_json,status,last_error,updated_at
+             FROM upload_review_sync WHERE owner_id='' AND status='pending'
+             ON CONFLICT(owner_id,source_id) DO UPDATE SET
+               payload_json=CASE WHEN excluded.updated_at >= upload_review_sync.updated_at
+                                 THEN excluded.payload_json ELSE upload_review_sync.payload_json END,
+               status=CASE WHEN excluded.updated_at >= upload_review_sync.updated_at
+                           THEN 'pending' ELSE upload_review_sync.status END,
+               last_error=CASE WHEN excluded.updated_at >= upload_review_sync.updated_at
+                               THEN '' ELSE upload_review_sync.last_error END,
+               updated_at=MAX(upload_review_sync.updated_at,excluded.updated_at)",
+            params![owner_id],
         )?;
+        transaction.execute(
+            "DELETE FROM upload_review_sync WHERE owner_id='' AND status='pending'",
+            [],
+        )?;
+        transaction.commit()?;
         Ok(changed)
     }
 
@@ -1958,6 +1972,10 @@ mod upload_review_sync_tests {
 
         store.enqueue_review_sync("user-a", "task/episode-1", r#"{"status":"pass"}"#).unwrap();
         store.enqueue_review_sync("user-b", "task/episode-1", r#"{"status":"fail"}"#).unwrap();
+        store.enqueue_review_sync("", "task/episode-1", r#"{"status":"pending"}"#).unwrap();
+        assert_eq!(store.claim_unowned_review_sync("user-a").unwrap(), 1);
+        assert!(store.pending_review_sync("").unwrap().is_empty());
+        assert_eq!(store.pending_review_sync("user-a").unwrap()[0].1, r#"{"status":"pending"}"#);
 
         let user_a = store.pending_review_sync("user-a").unwrap();
         assert_eq!(user_a, vec![("task/episode-1".to_owned(), r#"{"status":"pass"}"#.to_owned())]);
