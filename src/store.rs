@@ -19,6 +19,32 @@ pub struct Store {
     path: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadTaskRecord {
+    pub owner_id: String,
+    pub source_id: String,
+    pub episode_id: String,
+    pub status: String,
+    pub upload_id: String,
+    pub prefix: String,
+    pub progress: f64,
+    pub transferred_bytes: i64,
+    pub total_bytes: i64,
+    pub speed_bytes_per_sec: f64,
+    pub current_file: String,
+    pub part_size: i64,
+    pub part_count: i64,
+    pub part_parallel: i64,
+    pub error_message: String,
+    pub recovery_note: String,
+    pub retry_at_unix_ms: i64,
+    pub retry_count: i64,
+    pub manual_retry_only: bool,
+    pub completed_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Overview {
@@ -455,6 +481,32 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_upload_review_sync_status
                ON upload_review_sync(owner_id, status, updated_at);
+             CREATE TABLE IF NOT EXISTS upload_tasks (
+                owner_id TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                episode_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'queued',
+                upload_id TEXT NOT NULL DEFAULT '',
+                prefix TEXT NOT NULL DEFAULT '',
+                progress REAL NOT NULL DEFAULT 0,
+                transferred_bytes INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                speed_bytes_per_sec REAL NOT NULL DEFAULT 0,
+                current_file TEXT NOT NULL DEFAULT '',
+                part_size INTEGER NOT NULL DEFAULT 0,
+                part_count INTEGER NOT NULL DEFAULT 0,
+                part_parallel INTEGER NOT NULL DEFAULT 0,
+                error_message TEXT NOT NULL DEFAULT '',
+                recovery_note TEXT NOT NULL DEFAULT '',
+                retry_at_unix_ms INTEGER NOT NULL DEFAULT 0,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                manual_retry_only INTEGER NOT NULL DEFAULT 0,
+                completed_at TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(owner_id, source_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_upload_tasks_owner_status
+               ON upload_tasks(owner_id, status, updated_at);
              CREATE TABLE IF NOT EXISTS upload_metadata_backups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 episode_id TEXT NOT NULL DEFAULT '',
@@ -574,6 +626,100 @@ impl Store {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    pub fn load_upload_tasks(&self, owner_id: &str) -> Result<Vec<UploadTaskRecord>> {
+        if owner_id.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let mut statement = connection.prepare(
+            "SELECT owner_id, source_id, episode_id, status, upload_id, prefix,
+                    progress, transferred_bytes, total_bytes, speed_bytes_per_sec,
+                    current_file, part_size, part_count, part_parallel,
+                    error_message, recovery_note, retry_at_unix_ms, retry_count,
+                    manual_retry_only, completed_at, updated_at
+             FROM upload_tasks WHERE owner_id=?1 ORDER BY rowid"
+        )?;
+        let rows = statement.query_map([owner_id.trim()], |row| {
+            Ok(UploadTaskRecord {
+                owner_id: row.get(0)?,
+                source_id: row.get(1)?,
+                episode_id: row.get(2)?,
+                status: row.get(3)?,
+                upload_id: row.get(4)?,
+                prefix: row.get(5)?,
+                progress: row.get(6)?,
+                transferred_bytes: row.get(7)?,
+                total_bytes: row.get(8)?,
+                speed_bytes_per_sec: row.get(9)?,
+                current_file: row.get(10)?,
+                part_size: row.get(11)?,
+                part_count: row.get(12)?,
+                part_parallel: row.get(13)?,
+                error_message: row.get(14)?,
+                recovery_note: row.get(15)?,
+                retry_at_unix_ms: row.get(16)?,
+                retry_count: row.get(17)?,
+                manual_retry_only: row.get::<_, i64>(18)? != 0,
+                completed_at: row.get(19)?,
+                updated_at: row.get(20)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn upsert_upload_task(&self, task: &UploadTaskRecord) -> Result<()> {
+        if task.owner_id.trim().is_empty() || task.source_id.trim().is_empty() {
+            anyhow::bail!("上传任务必须包含账号 ID 和数据 ID");
+        }
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        connection.execute(
+            "INSERT INTO upload_tasks (
+                owner_id, source_id, episode_id, status, upload_id, prefix,
+                progress, transferred_bytes, total_bytes, speed_bytes_per_sec,
+                current_file, part_size, part_count, part_parallel,
+                error_message, recovery_note, retry_at_unix_ms, retry_count,
+                manual_retry_only, completed_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18, ?19, ?20, ?21
+             )
+             ON CONFLICT(owner_id, source_id) DO UPDATE SET
+                episode_id=excluded.episode_id, status=excluded.status,
+                upload_id=excluded.upload_id, prefix=excluded.prefix,
+                progress=excluded.progress, transferred_bytes=excluded.transferred_bytes,
+                total_bytes=excluded.total_bytes, speed_bytes_per_sec=excluded.speed_bytes_per_sec,
+                current_file=excluded.current_file, part_size=excluded.part_size,
+                part_count=excluded.part_count, part_parallel=excluded.part_parallel,
+                error_message=excluded.error_message, recovery_note=excluded.recovery_note,
+                retry_at_unix_ms=excluded.retry_at_unix_ms, retry_count=excluded.retry_count,
+                manual_retry_only=excluded.manual_retry_only, completed_at=excluded.completed_at,
+                updated_at=excluded.updated_at",
+            params![
+                task.owner_id.trim(), task.source_id.trim(), task.episode_id, task.status,
+                task.upload_id, task.prefix, task.progress, task.transferred_bytes,
+                task.total_bytes, task.speed_bytes_per_sec, task.current_file, task.part_size,
+                task.part_count, task.part_parallel, task.error_message, task.recovery_note,
+                task.retry_at_unix_ms, task.retry_count, i64::from(task.manual_retry_only),
+                task.completed_at, task.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_upload_task(&self, owner_id: &str, source_id: &str) -> Result<bool> {
+        if owner_id.trim().is_empty() || source_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        Ok(connection.execute(
+            "DELETE FROM upload_tasks WHERE owner_id=?1 AND source_id=?2",
+            params![owner_id.trim(), source_id.trim()],
+        )? > 0)
     }
 
     pub fn enqueue_review_sync(&self, owner_id: &str, source_id: &str, payload_json: &str) -> Result<()> {
@@ -1595,6 +1741,57 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert_eq!(table_exists,1);
+    }
+
+    #[test]
+    fn upload_task_rows_persist_and_are_scoped_by_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("upload-tasks.sqlite");
+        let store = Store::open(&db_path).unwrap();
+        let task = UploadTaskRecord {
+            owner_id: "account-a".into(),
+            source_id: "task/episode-1".into(),
+            episode_id: "episode-1".into(),
+            status: "uploading".into(),
+            upload_id: "upload-1".into(),
+            prefix: "supplier/task/episode-1/".into(),
+            progress: 0.375,
+            transferred_bytes: 384,
+            total_bytes: 1024,
+            speed_bytes_per_sec: 128.0,
+            current_file: "record.FIN.mcap".into(),
+            part_size: 4 * 1024 * 1024,
+            part_count: 8,
+            part_parallel: 4,
+            error_message: String::new(),
+            recovery_note: String::new(),
+            retry_at_unix_ms: 0,
+            retry_count: 1,
+            manual_retry_only: false,
+            completed_at: String::new(),
+            updated_at: "2026-12-21T10:00:00Z".into(),
+        };
+        store.upsert_upload_task(&task).unwrap();
+        assert_eq!(store.load_upload_tasks("account-a").unwrap(), vec![task.clone()]);
+        assert!(store.load_upload_tasks("account-b").unwrap().is_empty());
+        drop(store);
+
+        let reopened = Store::open(&db_path).unwrap();
+        assert_eq!(reopened.load_upload_tasks("account-a").unwrap(), vec![task.clone()]);
+        assert!(reopened.delete_upload_task("account-a", "task/episode-1").unwrap());
+        assert!(reopened.load_upload_tasks("account-a").unwrap().is_empty());
+    }
+
+    #[test]
+    fn upload_task_upsert_rejects_missing_owner_or_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("upload-tasks.sqlite")).unwrap();
+        let mut task = UploadTaskRecord::default();
+        task.source_id = "task/episode-1".into();
+        assert!(store.upsert_upload_task(&task).is_err());
+        task.owner_id = "account-a".into();
+        task.source_id.clear();
+        assert!(store.upsert_upload_task(&task).is_err());
     }
 
     #[test]
