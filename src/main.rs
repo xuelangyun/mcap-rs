@@ -712,6 +712,53 @@ async fn authorize_cloud_upload(
         ).into_response();
     }
 
+    // Never trust a review_id supplied by the caller. Resolve the episode's
+    // current identity and require the cloud status API to confirm the exact
+    // review (source + UUID + pass status) before STS authorization.
+    let identity = match crate::uploader::compute_recording_identity(
+        std::path::Path::new(&row.directory),
+        std::path::Path::new(&row.file),
+    ) {
+        Ok(identity) => identity,
+        Err(error) => return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError { error: format!("读取采集文件身份失败: {error}") }),
+        ).into_response(),
+    };
+    let review_status = match state.cloud_auth.check_uploads_status(
+        &settings.api_url,
+        &settings.client_version,
+        cloud_auth::UploadStatusRequest {
+            sources: vec![cloud_auth::UploadStatusSource {
+                source_id: target_id.clone(),
+                identity: cloud_auth::RecordingIdentity {
+                    final_file: identity.final_file,
+                    size: identity.size as i64,
+                    mtime_ms: identity.mtime_ms,
+                    record_sha256: identity.record_sha256,
+                },
+            }],
+        },
+    ).await {
+        Ok(response) => response,
+        Err(error) => return (
+            StatusCode::BAD_GATEWAY,
+            Json(ApiError { error: format!("核对云端质检记录失败: {error}") }),
+        ).into_response(),
+    };
+    let review_confirmed = review_status.reviews.iter().any(|review| {
+        review.id == request.review_id
+            && review.source_id.replace('\\', "/") == target_id
+            && review.episode_id == row.uuid
+            && review.status == "pass"
+    });
+    if !review_confirmed {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError { error: "云端未确认当前采集任务对应的合格质检记录，拒绝申请上传授权".to_owned() }),
+        ).into_response();
+    }
+
     let directory = std::path::PathBuf::from(&row.directory);
     let (actual_manifest, actual_meta) = match tokio::task::spawn_blocking(move || {
         let manifest = crate::uploader::create_manifest(&directory, None)?;
