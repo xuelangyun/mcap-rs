@@ -145,6 +145,14 @@
     }
   }
 
+  fetch("/api/upload/state", { cache: "no-store" })
+    .then((response) => response.ok ? response.json() : null)
+    .then((data) => {
+      const roots = data && Array.isArray(data.roots) ? data.roots : [];
+      if (roots.length && !el.root.value) el.root.value = roots[0];
+    })
+    .catch(() => {});
+
   el.scan.addEventListener("click", scan);
   el.root.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
