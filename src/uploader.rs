@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{Read, BufReader},
+    cell::RefCell,
+    io::Read,
     path::{Path, PathBuf},
     collections::{HashMap, VecDeque},
     sync::{
@@ -18,6 +19,12 @@ const FAIL_MARKER_FILE: &str = ".qc_fail";
 const QC_RECORD_FILE: &str = "qc_record.json";
 const UPLOAD_RECEIPT_FILE: &str = ".qc_upload.json";
 const HASH_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    // Reuse one 4 MiB hashing buffer per worker thread, matching Go sync.Pool
+    // without allocating a second equally-sized BufReader buffer.
+    static HASH_BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; HASH_BUFFER_BYTES]);
+}
 pub const MULTIPART_THRESHOLD: u64 = 16 * 1024 * 1024;
 const ADAPTIVE_MIN_PART_SIZE: u64 = 4 * 1024 * 1024;
 const ADAPTIVE_MAX_IDEAL_PART_SIZE: u64 = 64 * 1024 * 1024;
@@ -164,7 +171,7 @@ pub struct HashCache {
 impl HashCache {
     pub fn new(capacity: usize) -> Self {
         Self {
-            capacity: capacity.max(1),
+            capacity: if capacity == 0 { 2048 } else { capacity },
             entries: Mutex::new(HashMap::new()),
             order: Mutex::new(VecDeque::new()),
         }
@@ -310,22 +317,24 @@ pub fn compute_file_sha256_with_cache(
     if let Some(hash) = cache.get(path, &identity) {
         return Ok(hash);
     }
-    let file = File::open(path).context("打开待哈希文件失败")?;
-    let mut reader = BufReader::with_capacity(HASH_BUFFER_BYTES, file);
+    let mut file = File::open(path).context("打开待哈希文件失败")?;
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; HASH_BUFFER_BYTES];
-    loop {
-        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            bail!("操作已取消");
+    HASH_BUFFER.with(|buffer| -> Result<()> {
+        let mut buffer = buffer.borrow_mut();
+        loop {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                bail!("操作已取消");
+            }
+            let count = file.read(&mut buffer).context("读取待哈希文件失败")?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
         }
-        let count = reader.read(&mut buffer).context("读取待哈希文件失败")?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
+        Ok(())
+    })?;
     let after = fs::symlink_metadata(path).context("复查待哈希文件信息失败")?;
-    if after.file_type().is_symlink() || file_identity(&after)? != identity {
+    if after.file_type().is_symlink() || !after.is_file() || file_identity(&after)? != identity {
         bail!("读取期间文件发生变化，请重试");
     }
     let hash = format!("{:x}", hasher.finalize());
@@ -634,6 +643,18 @@ mod tests {
         for invalid in ["", "/", "/a/", "a", "a//b/", "a/../b/", "a\\b/", "a:b/"] {
             assert!(!valid_upload_prefix(invalid), "{invalid}");
         }
+    }
+
+    #[test]
+    fn hash_cache_zero_capacity_uses_go_default_capacity() {
+        let cache = HashCache::new(0);
+        let temp = tempfile::tempdir().unwrap();
+        for index in 0..2049 {
+            let path = temp.path().join(format!("{index}.bin"));
+            cache.put(path, FileIdentity { size: 1, modified_ns: index }, index.to_string());
+        }
+        let entries = cache.entries.lock().unwrap();
+        assert_eq!(entries.len(), 2048);
     }
 
     #[test]
