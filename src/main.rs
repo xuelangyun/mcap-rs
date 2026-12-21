@@ -977,10 +977,28 @@ async fn sync_manual_review(
     let settings = state.upload_settings.get();
     let cloud = cloud_snapshot_with_review_counts(&state, &settings.api_url);
     let _sync_guard = state.review_sync_lock.lock().await;
-    let user_id = cloud.session.filter(|_| cloud.logged_in).map(|user| user.id);
+    let user = cloud.session.clone().filter(|_| cloud.logged_in);
+    let user_id = user.as_ref().map(|value| value.id.clone());
     let Some(row) = snapshot.episodes.iter().find(|row| row.id == id) else {
         return "本机质检已更新；未能定位数据条目，云端同步暂未提交。".to_owned();
     };
+    if status == "pass" || status == "fail" {
+        let operator = user.as_ref().map(|value| value.username.as_str()).unwrap_or("");
+        let supplier = user.as_ref().map(|value| value.supplier.as_str()).unwrap_or("");
+        if let Err(error) = uploader_library::save_manual_review_metadata(
+            Path::new(&row.directory),
+            &row.uuid,
+            &row.relative_file,
+            status,
+            operator,
+            supplier,
+            &row.start_time_unix,
+            &row.end_time_unix,
+            row.duration_seconds,
+        ) {
+            return format!("本机质检已更新；写入质检元数据失败，云端同步暂未提交：{error}");
+        }
+    }
     let meta_path = Path::new(&row.directory).join("meta.json");
     let meta = match std::fs::read(&meta_path) {
         Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
