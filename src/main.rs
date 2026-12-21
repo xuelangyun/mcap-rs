@@ -47,6 +47,7 @@ struct StateData {
     upload_settings: Arc<upload_settings::UploadSettingsStore>,
     cloud_auth: Arc<cloud_auth::CloudAuthClient>,
     upload_library: Arc<upload_library_store::UploadLibraryStore>,
+    review_sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Serialize)]
@@ -211,6 +212,7 @@ async fn main() -> anyhow::Result<()> {
         upload_settings,
         cloud_auth,
         upload_library,
+        review_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     // Keep the cloud policy lease fresh while the app is running, matching Go's
@@ -218,6 +220,7 @@ async fn main() -> anyhow::Result<()> {
     {
         let cloud = state.cloud_auth.clone();
         let settings = state.upload_settings.clone();
+        let state_for_sync = state.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3));
             let mut ticks = 0u64;
@@ -231,6 +234,9 @@ async fn main() -> anyhow::Result<()> {
                 let snapshot = cloud.snapshot(&current.api_url);
                 if snapshot.logged_in || ticks % 5 == 0 {
                     let _ = cloud.refresh(&current.api_url, &current.client_version).await;
+                }
+                if ticks % 10 == 0 {
+                    flush_pending_review_sync(&state_for_sync).await;
                 }
             }
         });
@@ -928,6 +934,7 @@ async fn sync_manual_review(
 ) -> String {
     let settings = state.upload_settings.get();
     let cloud = state.cloud_auth.snapshot(&settings.api_url);
+    let _sync_guard = state.review_sync_lock.lock().await;
     let Some(user) = cloud.session.filter(|_| cloud.logged_in) else {
         return "本机质检已更新；尚未登录云端账号，云端同步暂未提交。".to_owned();
     };
@@ -995,6 +1002,24 @@ async fn sync_manual_review(
             let message = error.to_string();
             let _ = state.store.fail_review_sync(&user.id, id, &message);
             format!("本机质检已更新；云端暂未同步，记录已保存在 SQLite 待重试队列：{message}")
+        }
+    }
+}
+
+async fn flush_pending_review_sync(state: &StateData) {
+    let _sync_guard = state.review_sync_lock.lock().await;
+    let settings = state.upload_settings.get();
+    let cloud = state.cloud_auth.snapshot(&settings.api_url);
+    let Some(user) = cloud.session.filter(|_| cloud.logged_in) else { return; };
+    let Ok(pending) = state.store.pending_review_sync(&user.id) else { return; };
+    for (source_id, payload_json) in pending {
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
+            let _ = state.store.fail_review_sync(&user.id, &source_id, "本地待同步质检 JSON 无效");
+            continue;
+        };
+        match state.cloud_auth.record_review(&settings.api_url, &settings.client_version, payload).await {
+            Ok(_) => { let _ = state.store.finish_review_sync(&user.id, &source_id); }
+            Err(error) => { let _ = state.store.fail_review_sync(&user.id, &source_id, &error.to_string()); }
         }
     }
 }
