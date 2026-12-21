@@ -511,7 +511,7 @@ pub fn save_manual_review_metadata(
 
     meta.insert("episode-uuid".into(), Value::String(episode_id.to_owned()));
     if !source_recording_id.trim().is_empty() {
-        meta.entry("source_recording_id".into())
+        meta.entry("source_recording_id")
             .or_insert_with(|| Value::String(source_recording_id.replace(std::path::MAIN_SEPARATOR, "/"))));
     }
     if !operator_name.trim().is_empty() {
@@ -520,15 +520,17 @@ pub fn save_manual_review_metadata(
         if missing_operator {
             meta.insert("operator-id".into(), Value::String(operator_name.trim().to_owned()));
         }
-        if !meta.contains_key("collector") {
-            meta.insert("collector".into(), serde_json::json!({
-                "username": operator_name.trim(),
-                "supplier": supplier
-            }));
-        }
     }
-    meta.entry("task_variation".into()).or_insert_with(|| Value::String(String::new()));
-    meta.entry("collection_items".into()).or_insert_with(|| Value::Array(Vec::new()));
+    if !meta.contains_key("collector")
+        && (!operator_name.trim().is_empty() || !supplier.trim().is_empty())
+    {
+        meta.insert("collector".into(), serde_json::json!({
+            "username": operator_name.trim(),
+            "supplier": supplier
+        }));
+    }
+    meta.entry("task_variation").or_insert_with(|| Value::String(String::new()));
+    meta.entry("collection_items").or_insert_with(|| Value::Array(Vec::new()));
     if !start_time_unix.is_empty() && !end_time_unix.is_empty() {
         meta.insert("start_time_unix".into(), Value::String(start_time_unix.to_owned()));
         meta.insert("end_time_unix".into(), Value::String(end_time_unix.to_owned()));
@@ -597,6 +599,22 @@ pub fn save_manual_review_metadata(
     qc_bytes.push(b'\\n');
     let before_meta = read_optional_bytes(&meta_path)?;
     let before_qc = read_optional_bytes(&qc_path)?;
+    if let Some(original) = before_meta.as_ref() {
+        let backup_path = directory.join("meta.before-qc.json");
+        match fs::symlink_metadata(&backup_path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() =>
+                bail!("原始元数据备份不是普通文件"),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut backup = fs::OpenOptions::new().write(true).create_new(true)
+                    .open(&backup_path).context("创建原始元数据备份失败")?;
+                use std::io::Write;
+                backup.write_all(original).context("写入原始元数据备份失败")?;
+                backup.sync_all().context("同步原始元数据备份失败")?;
+            }
+            Err(error) => return Err(error).context("检查原始元数据备份失败"),
+        }
+    }
     let journal = serde_json::json!({
         "status": "pending",
         "files": [
