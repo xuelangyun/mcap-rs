@@ -50,7 +50,7 @@
     btn.type = "button";
     btn.className = "btn btn-secondary btn-sm";
     btn.textContent = label;
-    btn.disabled = busy || row.uploaded || row.status === status;
+    btn.disabled = busy || row.uploaded || Boolean(row.error) || row.status === status;
     btn.addEventListener("click", () => review(row, status));
     return btn;
   }
