@@ -784,6 +784,23 @@ impl Store {
         Ok((pending, failed))
     }
 
+    /// Return the pending/failed sync state for one episode only.
+    /// A missing row means its review was successfully delivered or was never queued;
+    /// the cloud authorization endpoint remains authoritative for review_id validity.
+    pub fn review_sync_status(&self, owner_id: &str, source_id: &str) -> Result<Option<(String, String)>> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let mut statement = connection.prepare(
+            "SELECT status,last_error FROM upload_review_sync
+             WHERE owner_id=?1 AND source_id=?2 LIMIT 1"
+        )?;
+        let mut rows = statement.query(params![owner_id, source_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some((row.get(0)?, row.get(1)?)))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn failed_review_sync(&self, owner_id: &str) -> Result<Vec<(String, String, i64)>> {
         let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
         let mut statement = connection.prepare(
@@ -2243,6 +2260,25 @@ mod metadata_backup_tests {
 #[cfg(test)]
 mod upload_review_sync_tests {
     use super::*;
+
+    #[test]
+    fn review_sync_status_is_scoped_to_episode() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("state.db")).unwrap();
+        store.enqueue_review_sync("user-a", "episode-a", r#"{"status":"pass"}"#).unwrap();
+        store.enqueue_review_sync("user-a", "episode-b", r#"{"status":"pass"}"#).unwrap();
+        assert_eq!(
+            store.review_sync_status("user-a", "episode-a").unwrap(),
+            Some(("pending".to_owned(), String::new()))
+        );
+        assert_eq!(store.review_sync_status("user-a", "episode-c").unwrap(), None);
+        store.reject_review_sync("user-a", "episode-a", "rejected").unwrap();
+        assert_eq!(
+            store.review_sync_status("user-a", "episode-a").unwrap(),
+            Some(("failed".to_owned(), "rejected".to_owned()))
+        );
+        assert_eq!(store.review_sync_status("user-b", "episode-a").unwrap(), None);
+    }
 
     #[test]
     fn review_sync_queue_is_persistent_and_scoped_to_cloud_user() {
