@@ -974,4 +974,56 @@ mod tests {
         assert!(!temp.path().join("qc_record.json").exists());
     }
 
+    #[test]
+    fn metadata_recovery_rolls_back_both_files_after_interrupted_pair_write() {
+        use base64::Engine as _;
+        let temp = tempfile::tempdir().unwrap();
+        let old_meta = br#"{"old":true}"#;
+        fs::write(temp.path().join("meta.json"), br#"{"new":true}"#).unwrap();
+        fs::write(temp.path().join("qc_record.json"), br#"{"status":"pass"}"#).unwrap();
+        let journal = serde_json::json!({
+            "status":"pending",
+            "files":[
+                {"name":"meta.json","before":base64::engine::general_purpose::STANDARD.encode(old_meta)},
+                {"name":"qc_record.json","before":null}
+            ]
+        });
+        fs::write(temp.path().join(METADATA_JOURNAL), serde_json::to_vec(&journal).unwrap()).unwrap();
+
+        recover_metadata_journal(temp.path()).unwrap();
+
+        assert_eq!(fs::read(temp.path().join("meta.json")).unwrap(), old_meta);
+        assert!(!temp.path().join("qc_record.json").exists());
+        assert!(!temp.path().join(METADATA_JOURNAL).exists());
+    }
+
+    #[test]
+    fn metadata_recovery_keeps_committed_pair_and_only_cleans_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let meta = br#"{"new":true}"#;
+        let qc = br#"{"status":"pass"}"#;
+        fs::write(temp.path().join("meta.json"), meta).unwrap();
+        fs::write(temp.path().join("qc_record.json"), qc).unwrap();
+        fs::write(temp.path().join(METADATA_JOURNAL), br#"{"status":"committed","files":[]}"#).unwrap();
+
+        recover_metadata_journal(temp.path()).unwrap();
+
+        assert_eq!(fs::read(temp.path().join("meta.json")).unwrap(), meta);
+        assert_eq!(fs::read(temp.path().join("qc_record.json")).unwrap(), qc);
+        assert!(!temp.path().join(METADATA_JOURNAL).exists());
+    }
+
+    #[test]
+    fn existing_environment_id_is_not_replaced_by_directory_inference() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("meta.json"), br#"{"environment-id":"env-existing"}"#).unwrap();
+        save_manual_review_metadata(
+            temp.path(), "episode-1", "record.FIN.mcap",
+            "pass", "site_001", "op02", "user-1", "inspector", "supplier-a",
+            "", "", 0.0,
+        ).unwrap();
+        let meta: serde_json::Value = serde_json::from_slice(&fs::read(temp.path().join("meta.json")).unwrap()).unwrap();
+        assert_eq!(meta["environment-id"], "env-existing");
+    }
+
 }
