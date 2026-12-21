@@ -1888,8 +1888,12 @@ mod upload_review_sync_tests {
 
         store.fail_review_sync("user-a", "task/episode-1", "offline").unwrap();
         assert_eq!(store.pending_review_sync("user-a").unwrap().len(), 1);
-        store.finish_review_sync("user-a", "task/episode-1").unwrap();
-        assert!(store.pending_review_sync("user-a").unwrap().is_empty());
-        assert_eq!(store.pending_review_sync("user-b").unwrap().len(), 1);
+        drop(store);
+
+        let reopened = Store::open(dir.path().join("review-queue.sqlite")).unwrap();
+        assert_eq!(reopened.pending_review_sync("user-a").unwrap().len(), 1);
+        reopened.finish_review_sync("user-a", "task/episode-1").unwrap();
+        assert!(reopened.pending_review_sync("user-a").unwrap().is_empty());
+        assert_eq!(reopened.pending_review_sync("user-b").unwrap().len(), 1);
     }
 }
