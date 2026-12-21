@@ -1902,8 +1902,9 @@ mod upload_review_sync_tests {
 
         let reopened = Store::open(dir.path().join("review-queue.sqlite")).unwrap();
         assert_eq!(reopened.pending_review_sync("user-a").unwrap().len(), 1);
-        reopened.finish_review_sync("user-a", "task/episode-1").unwrap();
+        reopened.reject_review_sync("user-a", "task/episode-1", "HTTP 422 [INVALID_META]").unwrap();
         assert!(reopened.pending_review_sync("user-a").unwrap().is_empty());
         assert_eq!(reopened.pending_review_sync("user-b").unwrap().len(), 1);
+        reopened.finish_review_sync("user-b", "task/episode-1").unwrap();
     }
 }
