@@ -952,7 +952,6 @@ async fn upload_reconcile(
 
     for batch in candidates.chunks(100) {
         let sources = batch.iter().map(|(row, identity)| cloud_auth::UploadStatusSource {
-    let Some(row) = snapshot.episodes.into_iter().find(|row| row.id.replace('\\', "/") == target_id) else {
             identity: cloud_auth::RecordingIdentity {
                 final_file: identity.final_file.clone(),
                 size: identity.size as i64,
@@ -978,7 +977,6 @@ async fn upload_reconcile(
             .collect::<std::collections::HashMap<_, _>>();
         for (row, identity) in batch {
             result.checked += 1;
-    let Some(row) = snapshot.episodes.into_iter().find(|row| row.id.replace('\\', "/") == target_id) else {
             let Some(upload) = uploads.get(&key) else {
                 if row.uploaded {
                     result.missing_on_cloud += 1;
@@ -1224,7 +1222,6 @@ async fn sync_manual_review(
     }
     let payload = serde_json::json!({
         "episodeId": row.uuid,
-    let Some(row) = snapshot.episodes.into_iter().find(|row| row.id.replace('\\', "/") == target_id) else {
         "status": status,
         "taskId": task_id,
         "meta": meta,
