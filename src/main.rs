@@ -1040,8 +1040,10 @@ async fn upload_review(
     let root = PathBuf::from(request.root);
     let id = request.id;
     let status = request.status;
+    let worker_id = id.clone();
+    let worker_status = status.clone();
     match tokio::task::spawn_blocking(move || {
-        uploader_library::review_upload_episode(&root, &id, &status)
+        uploader_library::review_upload_episode(&root, &worker_id, &worker_status)
     }).await {
         Ok(Ok(snapshot)) => {
             let warning = sync_manual_review(&state, &snapshot, &id, &status).await;
@@ -1064,8 +1066,9 @@ async fn upload_review_undo(
 ) -> impl IntoResponse {
     let root = PathBuf::from(request.root);
     let id = request.id;
+    let worker_id = id.clone();
     match tokio::task::spawn_blocking(move || {
-        uploader_library::review_upload_episode(&root, &id, "pending")
+        uploader_library::review_upload_episode(&root, &worker_id, "pending")
     }).await {
         Ok(Ok(snapshot)) => {
             let warning = sync_manual_review(&state, &snapshot, &id, "pending").await;
