@@ -327,9 +327,7 @@ pub struct RemotePart {
     pub size: u64,
 }
 
-/// Authenticated OSS transfer adapter. It intentionally exposes individual
-/// operations; scheduling, retries, and file-level progress remain owned by
-/// the upload manager rather than being hidden inside this client.
+/// Authenticated OSS transfer adapter with bounded per-file part scheduling.
 pub struct OssTransferClient {
     client: aliyun_oss::client::OSSClient,
     bucket: String,
@@ -393,6 +391,63 @@ impl OssTransferClient {
             .await
             .context("OSS PutObject 失败")?;
         Ok(())
+    }
+
+    async fn put_bytes_with_retry(
+        &self,
+        key: &str,
+        body: bytes::Bytes,
+        sha256: &str,
+        on_traffic: &Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    ) -> Result<()> {
+        let mut last_error = None;
+        for attempt in 0..3_u64 {
+            match self.put_bytes(key, body.clone(), sha256).await {
+                Ok(()) => {
+                    if let Some(callback) = on_traffic {
+                        callback(body.len() as u64);
+                    }
+                    return Ok(());
+                }
+                Err(error) if is_sts_expired_error(&error) => return Err(error),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis((attempt + 1) * 300)).await;
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("OSS PutObject 重试失败")))
+    }
+
+    async fn upload_part_with_retry(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        body: bytes::Bytes,
+        on_traffic: &Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    ) -> Result<String> {
+        let mut last_error = None;
+        for attempt in 0..3_u64 {
+            match self.upload_part(key, upload_id, part_number, body.clone()).await {
+                Ok(etag) => {
+                    if let Some(callback) = on_traffic {
+                        callback(body.len() as u64);
+                    }
+                    return Ok(etag);
+                }
+                Err(error) if is_sts_expired_error(&error) => return Err(error),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis((attempt + 1) * 300)).await;
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("OSS UploadPart 重试失败: part={part_number}")))
     }
 
     pub async fn initiate_multipart(&self, key: &str, sha256: &str) -> Result<String> {
@@ -521,6 +576,23 @@ impl OssTransferClient {
         checkpoint_dir: &Path,
         parallel_limit: u32,
     ) -> Result<()> {
+        self.upload_file_with_progress(
+            local_path, key, sha256, checkpoint_dir, parallel_limit, None, None,
+        ).await
+    }
+
+    /// Upload while reporting logical progress separately from attempted network bytes.
+    /// A restored checkpoint is reported as logical progress but not as network traffic.
+    pub async fn upload_file_with_progress(
+        &self,
+        local_path: &Path,
+        key: &str,
+        sha256: &str,
+        checkpoint_dir: &Path,
+        parallel_limit: u32,
+        on_progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        on_traffic: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    ) -> Result<()> {
         use crate::uploader::build_upload_part_plan;
 
         if key.trim().is_empty() || sha256.trim().is_empty() {
@@ -551,7 +623,11 @@ impl OssTransferClient {
             {
                 bail!("上传期间文件发生变化，请重试");
             }
-            return self.put_bytes(key, bytes::Bytes::from(body), sha256).await;
+            self.put_bytes_with_retry(key, bytes::Bytes::from(body), sha256, &on_traffic).await?;
+            if let Some(callback) = &on_progress {
+                callback(file_size);
+            }
+            return Ok(());
         }
 
         let plan = build_upload_part_plan(file_size, parallel_limit);
@@ -581,6 +657,9 @@ impl OssTransferClient {
         let remote_parts = self.list_parts(key, &checkpoint.upload_id).await?;
         checkpoint.reconcile_remote_parts(&remote_parts)?;
         save_checkpoint(&checkpoint_file, &checkpoint)?;
+        if let Some(callback) = &on_progress {
+            callback(checkpoint.contiguous_bytes());
+        }
         let checkpoint = Arc::new(AsyncMutex::new(checkpoint));
 
         let pending = {
@@ -610,15 +689,19 @@ impl OssTransferClient {
                         .context("OSS 分片大小超出当前平台内存范围")?;
                     let mut body = vec![0_u8; length];
                     file.read_exact(&mut body).await.context("读取 OSS 分片失败")?;
-                    let etag = self.upload_part(
+                    let etag = self.upload_part_with_retry(
                         &key_owned,
                         &upload_id,
                         part_number,
                         bytes::Bytes::from(body),
+                        &on_traffic,
                     ).await?;
                     let mut state = checkpoint_state.lock().await;
                     state.record_part(part_number, &etag, part_size)?;
                     save_checkpoint(&checkpoint_path, &state)?;
+                    if let Some(callback) = &on_progress {
+                        callback(part_size);
+                    }
                     Ok::<(), anyhow::Error>(())
                 });
             }
@@ -653,6 +736,14 @@ impl OssTransferClient {
             .context("OSS AbortMultipartUpload 失败")?;
         Ok(())
     }
+}
+
+fn is_sts_expired_error(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}").to_ascii_lowercase();
+    message.contains("securitytokenexpired")
+        || message.contains("invalidsecuritytoken")
+        || message.contains("expiredtoken")
+        || message.contains("security token is expired")
 }
 
 fn normalize_oss_endpoint(raw_endpoint: &str, fallback_region: &str) -> Result<(String, String)> {
