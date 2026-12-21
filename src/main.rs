@@ -1052,7 +1052,14 @@ async fn flush_pending_review_sync(state: &StateData) {
         };
         match state.cloud_auth.record_review(&settings.api_url, &settings.client_version, payload).await {
             Ok(_) => { let _ = state.store.finish_review_sync(&user.id, &source_id); }
-            Err(error) => { let _ = state.store.fail_review_sync(&user.id, &source_id, &error.to_string()); }
+            Err(error) => {
+                let message = error.to_string();
+                if is_permanent_review_rejection(&message) {
+                    let _ = state.store.reject_review_sync(&user.id, &source_id, &message);
+                } else {
+                    let _ = state.store.fail_review_sync(&user.id, &source_id, &message);
+                }
+            }
         }
     }
 }
@@ -1542,6 +1549,16 @@ mod tests {
         assert_eq!(listed.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["a-dir", "b-dir"]);
         let _ = std::fs::remove_dir_all(root);
     }
+    #[test]
+    fn review_sync_classifies_only_client_conflicts_as_permanent() {
+        assert!(is_permanent_review_rejection("HTTP 400 [INVALID]: bad payload"));
+        assert!(is_permanent_review_rejection("HTTP 409 [CONFLICT]: already reviewed"));
+        assert!(is_permanent_review_rejection("HTTP 422 [INVALID]: missing field"));
+        assert!(!is_permanent_review_rejection("HTTP 401 [UNAUTHORIZED]: expired"));
+        assert!(!is_permanent_review_rejection("HTTP 429 [RATE_LIMIT]: slow down"));
+        assert!(!is_permanent_review_rejection("HTTP 500 [INTERNAL]: failed"));
+    }
+
     #[test]
     fn converts_review_unix_timestamps_to_exact_nanoseconds() {
         assert_eq!(unix_seconds_to_ns("1700000000.123456789").as_deref(), Some("1700000000123456789"));
