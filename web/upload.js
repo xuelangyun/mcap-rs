@@ -8,7 +8,10 @@
     notice: $("uploadReviewNotice"),
     error: $("uploadReviewError"),
     count: $("uploadReviewCount"),
-    table: $("uploadReviewTable")
+    table: $("uploadReviewTable"),
+    syncPending: $("reviewSyncPending"),
+    syncFailed: $("reviewSyncFailed"),
+    syncFailures: $("reviewSyncFailures")
   };
   let snapshot = null;
   let busy = false;
@@ -115,6 +118,69 @@
     el.table.append(table);
   }
 
+  async function loadReviewSync() {
+    if (!el.syncFailures) return;
+    try {
+      const response = await fetch("/api/upload/review-sync", { cache: "no-store" });
+      if (response.status === 401) {
+        el.syncPending.textContent = "待同步 —";
+        el.syncFailed.textContent = "失败 —";
+        el.syncFailures.textContent = "登录云端账号后可查看同步失败记录。";
+        return;
+      }
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "读取质检同步状态失败");
+      const failures = Array.isArray(data.failed) ? data.failed : [];
+      el.syncPending.textContent = "待同步 " + Number(data.pending || 0).toLocaleString() + " 条";
+      el.syncFailed.textContent = "失败 " + failures.length.toLocaleString() + " 条";
+      el.syncFailures.replaceChildren();
+      if (!failures.length) {
+        const note = document.createElement("span");
+        note.className = "muted-text";
+        note.textContent = "没有需要人工处理的云端质检失败记录。";
+        el.syncFailures.append(note);
+        return;
+      }
+      for (const failure of failures) {
+        const item = document.createElement("div");
+        item.className = "review-sync-failure";
+        const main = document.createElement("div");
+        main.className = "review-sync-failure-main";
+        const id = document.createElement("span");
+        id.className = "review-sync-failure-id mono";
+        id.textContent = failure.sourceId || "未知条目";
+        const error = document.createElement("span");
+        error.className = "review-sync-failure-error";
+        error.textContent = failure.error || "云端拒绝了该记录";
+        main.append(id, error);
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "btn btn-secondary btn-sm";
+        retry.textContent = "重新提交";
+        retry.addEventListener("click", () => retryReviewSync(failure.sourceId, retry));
+        item.append(main, retry);
+        el.syncFailures.append(item);
+      }
+    } catch (error) {
+      el.syncFailures.textContent = "读取云端质检同步状态失败：" + error.message;
+    }
+  }
+
+  async function retryReviewSync(sourceId, button) {
+    if (!sourceId || button.disabled) return;
+    button.disabled = true;
+    button.textContent = "提交中…";
+    try {
+      await request("/api/upload/review-sync/retry", { sourceId });
+      showNotice("已重新加入云端质检同步队列。");
+      await loadReviewSync();
+    } catch (error) {
+      showError(error.message);
+      button.disabled = false;
+      button.textContent = "重新提交";
+    }
+  }
+
   async function scan() {
     const root = el.root.value.trim();
     if (!root) {
@@ -155,6 +221,7 @@
       snapshot = data.snapshot;
       showNotice(data.warning || "质检状态已更新。");
       render();
+      await loadReviewSync();
     } catch (error) {
       showError(error.message);
     } finally {
@@ -171,6 +238,7 @@
     })
     .catch(() => {});
 
+  loadReviewSync();
   el.scan.addEventListener("click", scan);
   el.root.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
