@@ -415,11 +415,14 @@ impl OssTransferClient {
     ) -> Result<()> {
         let mut last_error = None;
         for attempt in 0..3_u64 {
-            if let Some(callback) = on_traffic {
-                callback(body.len() as u64);
-            }
             match self.put_bytes(key, body.clone(), sha256).await {
                 Ok(()) => {
+                    // The SDK exposes no streaming progress hook; count completed
+                    // request bodies here rather than counting bytes for requests
+                    // that may have failed before reaching OSS.
+                    if let Some(callback) = on_traffic {
+                        callback(body.len() as u64);
+                    }
                     return Ok(());
                 }
                 Err(error) if is_sts_expired_error(&error) => return Err(error),
@@ -444,11 +447,13 @@ impl OssTransferClient {
     ) -> Result<String> {
         let mut last_error = None;
         for attempt in 0..3_u64 {
-            if let Some(callback) = on_traffic {
-                callback(body.len() as u64);
-            }
             match self.upload_part(key, upload_id, part_number, body.clone()).await {
                 Ok(etag) => {
+                    // See put_bytes_with_retry: this is acknowledged request-body
+                    // volume, not a byte-accurate wire meter.
+                    if let Some(callback) = on_traffic {
+                        callback(body.len() as u64);
+                    }
                     return Ok(etag);
                 }
                 Err(error) if is_sts_expired_error(&error) => return Err(error),
