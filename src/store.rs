@@ -152,6 +152,7 @@ pub struct StatsEpisodeItem {
     pub scan_status: String,
     pub qc_status: String,
     pub uploaded: bool,
+    pub upload_completed_at: String,
     pub primary_topic: String,
     pub primary_duration_ns: i64,
     pub primary_frame_count: i64,
@@ -1109,7 +1110,7 @@ impl Store {
             "SELECT episode_id,path,task_dir,task_code,task_name,operate_time,operate_date,
                     operator_code,operator_source,scan_status,qc_status,uploaded,primary_topic,
                     primary_duration_ns,primary_frame_count,file_size,inspector_username,
-                    schedule_warning,last_seen_at,source_bucket
+                    schedule_warning,last_seen_at,source_bucket,metadata_json
              FROM episodes {where_sql}
              ORDER BY {order}
              LIMIT ? OFFSET ?"
@@ -1117,6 +1118,11 @@ impl Store {
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(query_args.iter()), |row| {
             let timestamp: i64 = row.get(18)?;
+            let metadata_raw: String = row.get(20)?;
+            let metadata = serde_json::from_str::<serde_json::Value>(&metadata_raw)
+                .unwrap_or(serde_json::Value::Null);
+            let upload_completed_at = metadata.get("uploadCompletedAt")
+                .and_then(serde_json::Value::as_str).unwrap_or("").to_string();
             Ok(StatsEpisodeItem {
                 episode_id: row.get(0)?,
                 relative_path: row.get(1)?,
@@ -1131,6 +1137,7 @@ impl Store {
                 scan_status: row.get(9)?,
                 qc_status: row.get(10)?,
                 uploaded: row.get::<_, i64>(11)? == 1,
+                upload_completed_at,
                 primary_topic: row.get(12)?,
                 primary_duration_ns: row.get(13)?,
                 primary_frame_count: row.get(14)?,
@@ -1782,6 +1789,14 @@ mod tests {
             ).unwrap();
         }
 
+        {
+            let connection = store.connection.lock().unwrap();
+            connection.execute(
+                "UPDATE episodes SET metadata_json=?1 WHERE episode_id='ep-pass-30'",
+                [r#"{"uploadCompletedAt":"2026-12-19T08:09:10Z"}"#],
+            ).unwrap();
+        }
+
         let mut detail_filter = StatsFilter::default();
         detail_filter.operator_code = "op01".into();
         detail_filter.page = 1;
@@ -1794,6 +1809,7 @@ mod tests {
         assert_eq!(page.items[0].episode_id, "ep-pass-30");
         assert_eq!(page.items[0].source_bucket, "data_original");
         assert_eq!(page.items[0].primary_duration_ns, 30_000_000_000);
+        assert_eq!(page.items[0].upload_completed_at, "2026-12-19T08:09:10Z");
 
         let workbook = crate::export::generate(&store, &StatsFilter::default()).unwrap();
         assert!(workbook.len() > 1_000);
