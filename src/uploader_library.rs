@@ -378,6 +378,15 @@ fn write_episode_status(directory: &Path, status: &str) -> Result<()> {
         "pending" => "",
         _ => bail!("无效的质检状态：{status}"),
     };
+    let record = directory.join(QC_RECORD);
+    match fs::symlink_metadata(&record) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            bail!("qc_record.json 不是普通文件");
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("检查 qc_record.json 失败"),
+    }
     for name in [PASS_MARKER, FAIL_MARKER] {
         let path = directory.join(name);
         match fs::remove_file(&path) {
@@ -395,11 +404,7 @@ fn write_episode_status(directory: &Path, status: &str) -> Result<()> {
         file.sync_all().context("持久化质检标记失败")?;
     }
 
-    let record = directory.join(QC_RECORD);
-    if let Ok(meta) = fs::symlink_metadata(&record) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            bail!("qc_record.json 不是普通文件");
-        }
+    if fs::symlink_metadata(&record).is_ok() {
         if let Ok(bytes) = fs::read(&record) {
             if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 if let Some(object) = value.as_object_mut() {
@@ -483,7 +488,11 @@ pub fn review_upload_episode(raw_root: &Path, id: &str, status: &str) -> Result<
         let lock_path = PathBuf::from(format!("{}.qc-moving", target_dir.display()));
         let _lock = fs::OpenOptions::new().write(true).create_new(true).open(&lock_path)
             .with_context(|| format!("归档目标正在被操作或存在中断锁：{}", lock_path.display()))?;
-        write_episode_status(&current_dir, "fail")?;
+        if let Err(error) = write_episode_status(&current_dir, "fail") {
+            drop(_lock);
+            let _ = fs::remove_file(&lock_path);
+            return Err(error);
+        }
         if let Err(error) = fs::rename(&current_dir, &target_dir) {
             let _ = write_episode_status(&current_dir, &row.status);
             drop(_lock);
