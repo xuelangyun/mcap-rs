@@ -540,6 +540,36 @@ pub fn manifest_equal(left: &[ManifestEntry], right: &[ManifestEntry]) -> bool {
     left == right
 }
 
+/// Validate the Go upload preflight contract before requesting cloud authorization.
+/// A package must contain exactly one primary FIN MCAP plus both metadata files.
+pub fn validate_upload_manifest(manifest: &[ManifestEntry]) -> Result<()> {
+    let mut fin_count = 0usize;
+    let mut has_meta = false;
+    let mut has_qc = false;
+
+    for entry in manifest {
+        let normalized = entry.path.replace('\\', "/");
+        let name = normalized.rsplit('/').next().unwrap_or(&normalized);
+        if name.to_ascii_lowercase().ends_with("fin.mcap") {
+            fin_count += 1;
+        }
+        if normalized == "meta.json" {
+            has_meta = true;
+        }
+        if normalized == QC_RECORD_FILE {
+            has_qc = true;
+        }
+    }
+
+    if fin_count != 1 {
+        bail!("合格采集目录必须包含唯一 FIN.mcap，禁止上传无关目录或多个采集目录的集合");
+    }
+    if !has_meta || !has_qc {
+        bail!("数据目录缺少 meta.json 或 qc_record.json");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,6 +685,31 @@ mod tests {
         }
         let entries = cache.entries.lock().unwrap();
         assert_eq!(entries.len(), 2048);
+    }
+
+    #[test]
+    fn upload_manifest_requires_one_fin_and_both_metadata_files() {
+        let entry = |path: &str| ManifestEntry {
+            path: path.to_owned(), size: 1, sha256: "00".to_owned()
+        };
+        let valid = [
+            entry("record.FIN.mcap"),
+            entry("meta.json"),
+            entry("qc_record.json"),
+        ];
+        assert!(validate_upload_manifest(&valid).is_ok());
+
+        let missing_fin = [entry("meta.json"), entry("qc_record.json")];
+        assert!(validate_upload_manifest(&missing_fin).is_err());
+
+        let duplicate_fin = [
+            entry("record.FIN.mcap"), entry("other.fin.MCAP"),
+            entry("meta.json"), entry("qc_record.json"),
+        ];
+        assert!(validate_upload_manifest(&duplicate_fin).is_err());
+
+        let missing_metadata = [entry("record.FIN.mcap"), entry("meta.json")];
+        assert!(validate_upload_manifest(&missing_metadata).is_err());
     }
 
     #[test]
