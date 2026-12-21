@@ -952,6 +952,7 @@ async fn upload_reconcile(
 
     for batch in candidates.chunks(100) {
         let sources = batch.iter().map(|(row, identity)| cloud_auth::UploadStatusSource {
+            source_id: row.id.replace('\\', "/"),
             identity: cloud_auth::RecordingIdentity {
                 final_file: identity.final_file.clone(),
                 size: identity.size as i64,
@@ -977,6 +978,7 @@ async fn upload_reconcile(
             .collect::<std::collections::HashMap<_, _>>();
         for (row, identity) in batch {
             result.checked += 1;
+            let key = row.id.replace('\\', "/");
             let Some(upload) = uploads.get(&key) else {
                 if row.uploaded {
                     result.missing_on_cloud += 1;
