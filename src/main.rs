@@ -990,6 +990,7 @@ async fn sync_manual_review(
             &row.uuid,
             &row.relative_file,
             status,
+            user.as_ref().map(|value| value.id.as_str()).unwrap_or(""),
             operator,
             supplier,
             &row.start_time_unix,
