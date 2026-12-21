@@ -458,11 +458,44 @@ fn recover_metadata_journal(directory: &Path) -> Result<()> {
     Ok(())
 }
 
+fn metadata_directory_hash(directory: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let absolute = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    let digest = Sha256::digest(absolute.to_string_lossy().as_bytes());
+    Ok(format!("{digest:x}"))
+}
+
+fn recover_database_metadata_backup(
+    store: Option<&crate::store::Store>,
+    directory: &Path,
+) -> Result<()> {
+    let Some(store) = store else { return Ok(()); };
+    let hash = metadata_directory_hash(directory)?;
+    let Some((id, _episode_id, _status, before_meta, before_qc, _after_meta, _after_qc)) =
+        store.pending_metadata_backup(&hash)? else { return Ok(()); };
+    for (name, before) in [("meta.json", before_meta), (QC_RECORD, before_qc)] {
+        let target = directory.join(name);
+        if before.is_empty() {
+            match fs::remove_file(&target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).with_context(|| format!("回滚 {name} 失败")),
+            }
+        } else {
+            atomic_write(directory, &target, before.as_bytes())
+                .with_context(|| format!("从 SQLite 备份回滚 {name} 失败"))?;
+        }
+    }
+    store.update_metadata_backup_status(id, "rolled_back")?;
+    Ok(())
+}
+
 /// 对齐 Go SaveManualReviewMetadata：保留已有字段，补齐可推断字段，并通过恢复日志提交两个 JSON 文件。
 pub fn save_manual_review_metadata(
     directory: &Path,
     episode_id: &str,
     source_recording_id: &str,
+    store: Option<&crate::store::Store>,
     status: &str,
     task: Option<&crate::cloud_auth::CloudTask>,
     defaults: Option<&serde_json::Value>,
@@ -486,6 +519,7 @@ pub fn save_manual_review_metadata(
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         bail!("质检目录不是普通目录");
     }
+    recover_database_metadata_backup(store, directory)?;
     recover_metadata_journal(directory)?;
     let meta_path = directory.join("meta.json");
     let qc_path = directory.join(QC_RECORD);
@@ -668,9 +702,22 @@ pub fn save_manual_review_metadata(
     let mut journal_bytes = serde_json::to_vec_pretty(&journal)?;
     journal_bytes.push(b'\n');
     atomic_write(directory, &directory.join(METADATA_JOURNAL), &journal_bytes)?;
+    let backup_id = if let Some(store) = store {
+        Some(store.save_metadata_backup(
+            episode_id,
+            &metadata_directory_hash(directory)?,
+            before_meta.as_deref().map(|bytes| std::str::from_utf8(bytes)).transpose()
+                .context("原始 meta.json 不是 UTF-8 文本")?,
+            before_qc.as_deref().map(|bytes| std::str::from_utf8(bytes)).transpose()
+                .context("原始 qc_record.json 不是 UTF-8 文本")?,
+            std::str::from_utf8(&meta_bytes).context("新 meta.json 不是 UTF-8 文本")?,
+            std::str::from_utf8(&qc_bytes).context("新 qc_record.json 不是 UTF-8 文本")?,
+        )?)
+    } else { None };
     if let Err(error) = atomic_write(directory, &meta_path, &meta_bytes)
         .and_then(|_| atomic_write(directory, &qc_path, &qc_bytes)) {
-        let rollback = recover_metadata_journal(directory);
+        let rollback = recover_database_metadata_backup(store, directory)
+            .and_then(|_| recover_metadata_journal(directory));
         if let Err(rollback_error) = rollback {
             return Err(error).context(format!("元数据写入失败，且回滚失败：{rollback_error}"));
         }
@@ -681,6 +728,9 @@ pub fn save_manual_review_metadata(
     committed_bytes.push(b'\n');
     atomic_write(directory, &directory.join(METADATA_JOURNAL), &committed_bytes)?;
     fs::remove_file(directory.join(METADATA_JOURNAL)).context("清理元数据恢复日志失败")?;
+    if let (Some(store), Some(id)) = (store, backup_id) {
+        store.update_metadata_backup_status(id, "committed")?;
+    }
     Ok(())
 }
 
@@ -967,6 +1017,7 @@ mod tests {
         fs::write(temp.path().join("meta.json"), br#"{"custom":"keep","task-id":"task-7"}"#).unwrap();
         fs::write(temp.path().join("qc_record.json"), br#"{"custom_qc":true,"inspection_started_at":"2026-12-21T10:00:00Z"}"#).unwrap();
         save_manual_review_metadata(
+            None,
             temp.path(), "episode-9", "task/episode-9/record.FIN.mcap",
             "pass", None, None, "site_001", "op02", "user-1", "inspector", "supplier-a",
             "1700000000.123456789", "1700000010.123456789", 10.0,
