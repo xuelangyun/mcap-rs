@@ -629,6 +629,24 @@ async fn authorize_cloud_upload(
             Json(ApiError { error: "上传授权参数不完整或 metadataPolicy 不受支持".to_owned() }),
         ).into_response();
     }
+
+    if request.manifest.iter().any(|entry| entry.size < 0) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError { error: "上传清单包含无效文件大小".to_owned() }),
+        ).into_response();
+    }
+    let local_manifest = request.manifest.iter().map(|entry| crate::uploader::ManifestEntry {
+        path: entry.path.clone(),
+        size: entry.size as u64,
+        sha256: entry.sha256.clone(),
+    }).collect::<Vec<_>>();
+    if let Err(error) = crate::uploader::validate_upload_manifest(&local_manifest) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError { error: error.to_string() }),
+        ).into_response();
+    }
     let settings = state.upload_settings.get();
     match state.cloud_auth.authorize_upload(&settings.api_url, &settings.client_version, request).await {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
