@@ -74,6 +74,21 @@ struct UploadLibraryScanRequest {
     path: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadReviewRequest {
+    root: String,
+    id: String,
+    status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadReviewUndoRequest {
+    root: String,
+    id: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ScanApiResponse {
@@ -223,6 +238,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/config", get(config))
         .route("/api/scan", post(scan))
         .route("/api/upload/library/scan", post(upload_library_scan))
+        .route("/api/upload/review", post(upload_review))
+        .route("/api/upload/review/undo", post(upload_review_undo))
         .route("/api/upload/root", post(upload_root))
         .route("/api/upload/roots/add", post(upload_root_add))
         .route("/api/upload/roots/remove", post(upload_root_remove))
@@ -897,6 +914,56 @@ async fn upload_library_refresh(State(state): State<StateData>) -> impl IntoResp
     match result {
         Ok(snapshot) => upload_state_response(&state, snapshot).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+
+async fn upload_review(Json(request): Json<UploadReviewRequest>) -> impl IntoResponse {
+    let root = PathBuf::from(request.root);
+    let id = request.id;
+    let status = request.status;
+    match tokio::task::spawn_blocking(move || {
+        uploader_library::review_upload_episode(&root, &id, &status)
+    }).await {
+        Ok(Ok(snapshot)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "snapshot": snapshot,
+                "warning": "已更新本机质检标记与目录归档；当前 Rust 版本尚未同步 Go 端的云端质检记录上报。"
+            })),
+        ).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError { error: error.to_string() }),
+        ).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: format!("手动质检任务失败: {error}") }),
+        ).into_response(),
+    }
+}
+
+async fn upload_review_undo(Json(request): Json<UploadReviewUndoRequest>) -> impl IntoResponse {
+    let root = PathBuf::from(request.root);
+    let id = request.id;
+    match tokio::task::spawn_blocking(move || {
+        uploader_library::review_upload_episode(&root, &id, "pending")
+    }).await {
+        Ok(Ok(snapshot)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "snapshot": snapshot,
+                "warning": "已重置本机为待质检；当前 Rust 版本尚未同步 Go 端的云端质检记录上报。"
+            })),
+        ).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError { error: error.to_string() }),
+        ).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: format!("撤销质检任务失败: {error}") }),
+        ).into_response(),
     }
 }
 
