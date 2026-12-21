@@ -252,7 +252,7 @@ mod tests {
         checkpoint.record_part(2, "etag-2", 4).unwrap();
         assert_eq!(checkpoint.contiguous_bytes(), 0);
         assert!(checkpoint.validate_parts().is_ok());
-        checkpoint.record_part(3, "etag-3", 1).unwrap();
+        checkpoint.record_part(3, "etag-3", 2).unwrap();
         assert!(checkpoint.validate_parts().is_ok());
         checkpoint.record_part(4, "etag-4", 1).unwrap();
         assert!(checkpoint.validate_parts().is_err());
