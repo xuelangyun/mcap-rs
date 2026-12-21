@@ -464,6 +464,7 @@ pub fn save_manual_review_metadata(
     episode_id: &str,
     source_recording_id: &str,
     status: &str,
+    operator_id: &str,
     operator_name: &str,
     supplier: &str,
     start_time_unix: &str,
@@ -565,18 +566,21 @@ pub fn save_manual_review_metadata(
     }
     let mut incomplete = Vec::new();
     if !has_timing { incomplete.push(Value::String("collection_timing".into())); }
-    if meta.get("task-id").and_then(Value::as_str).unwrap_or("").is_empty() {
-        incomplete.push(Value::String("task".into()));
-    }
+    // 当前 Rust UI 尚未接入 Go 的 CloudTask 选择器，因此不能声称任务已匹配。
+    incomplete.push(Value::String("task".into()));
     if meta.get("environment-id").and_then(Value::as_str).unwrap_or("").is_empty() {
         incomplete.push(Value::String("environment-id".into()));
     }
     qc.insert("incomplete_fields".into(), Value::Array(incomplete));
     if !operator_name.trim().is_empty() {
-        qc.insert("inspector".into(), serde_json::json!({
+        let mut inspector = serde_json::json!({
             "username": operator_name.trim(),
             "supplier": supplier
-        }));
+        });
+        if !operator_id.trim().is_empty() {
+            inspector["id"] = Value::String(operator_id.trim().to_owned());
+        }
+        qc.insert("inspector".into(), inspector);
     }
     if let Some(collector) = meta.get("collector") {
         qc.insert("collector".into(), collector.clone());
@@ -903,7 +907,7 @@ mod tests {
         fs::write(temp.path().join("qc_record.json"), br#"{"custom_qc":true,"inspection_started_at":"2026-12-21T10:00:00Z"}"#).unwrap();
         save_manual_review_metadata(
             temp.path(), "episode-9", "task/episode-9/record.FIN.mcap",
-            "pass", "operator-1", "supplier-a",
+            "pass", "user-1", "operator-1", "supplier-a",
             "1700000000.123456789", "1700000010.123456789", 10.0,
         ).unwrap();
 
@@ -919,7 +923,8 @@ mod tests {
         assert_eq!(qc["inspection_started_at"], "2026-12-21T10:00:00Z");
         assert_eq!(qc["start_time_ns"], "1700000000123456789");
         assert_eq!(qc["end_time_ns"], "1700000010123456789");
-        assert_eq!(qc["incomplete_fields"], serde_json::json!([]));
+        assert_eq!(qc["inspector"]["id"], "user-1");
+        assert_eq!(qc["incomplete_fields"], serde_json::json!(["task"]));
         assert!(!temp.path().join(METADATA_JOURNAL).exists());
     }
 
@@ -930,7 +935,7 @@ mod tests {
         fs::write(temp.path().join("meta.json"), original).unwrap();
         let result = save_manual_review_metadata(
             temp.path(), "episode-9", "record.FIN.mcap",
-            "fail", "operator-1", "supplier-a", "", "", 0.0,
+            "fail", "user-1", "operator-1", "supplier-a", "", "", 0.0,
         );
         assert!(result.is_err());
         assert_eq!(fs::read(temp.path().join("meta.json")).unwrap(), original);
