@@ -2500,3 +2500,53 @@ th[aria-sort="descending"] .sort-indicator::after {
     min-width: 680px;
   }
 }
+
+
+.review-sync-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 0.8rem;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+.review-sync-summary strong {
+  color: var(--text);
+  font-weight: 650;
+}
+.review-sync-failures {
+  display: grid;
+  gap: 0.4rem;
+  margin-top: 0.45rem;
+}
+.review-sync-failure {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.7rem;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  font-size: 0.76rem;
+}
+.review-sync-failure-main {
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+}
+.review-sync-failure-id {
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+.review-sync-failure-error {
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 600px) {
+  .review-sync-failure {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
