@@ -1077,6 +1077,7 @@ async fn sync_manual_review(
     }
     if can_write_metadata {
         if let Err(error) = uploader_library::save_manual_review_metadata(
+            Some(&state.store),
             Path::new(&row.directory),
             &row.uuid,
             &row.relative_file,
