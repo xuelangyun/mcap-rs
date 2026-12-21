@@ -306,6 +306,12 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_expired_multipart_upload_ids() {
+        assert!(is_no_such_upload_error(&anyhow::anyhow!("OSS error: NoSuchUpload")));
+        assert!(!is_no_such_upload_error(&anyhow::anyhow!("RequestTimeout")));
+    }
+
+    #[test]
     fn sts_expiry_is_not_retried_as_a_transient_upload_error() {
         assert!(is_sts_expired_error(&anyhow::anyhow!("OSS error: SecurityTokenExpired")));
         assert!(is_sts_expired_error(&anyhow::anyhow!("InvalidSecurityToken")));
@@ -659,7 +665,16 @@ impl OssTransferClient {
             created
         };
 
-        let remote_parts = self.list_parts(key, &checkpoint.upload_id).await?;
+        let remote_parts = match self.list_parts(key, &checkpoint.upload_id).await {
+            Ok(parts) => parts,
+            Err(error) if is_no_such_upload_error(&error) => {
+                // Match the Go uploader: discard a dead multipart checkpoint and
+                // let the next attempt create a fresh UploadId.
+                remove_checkpoint(&checkpoint_file)?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         checkpoint.reconcile_remote_parts(&remote_parts)?;
         save_checkpoint(&checkpoint_file, &checkpoint)?;
         if let Some(callback) = &on_progress {
@@ -726,7 +741,12 @@ impl OssTransferClient {
         let parts = final_checkpoint.completed_parts.values()
             .map(|part| (part.part_number, part.etag.clone()))
             .collect::<Vec<_>>();
-        self.complete_multipart(key, &final_checkpoint.upload_id, &parts).await?;
+        if let Err(error) = self.complete_multipart(key, &final_checkpoint.upload_id, &parts).await {
+            if is_no_such_upload_error(&error) {
+                remove_checkpoint(&checkpoint_file)?;
+            }
+            return Err(error);
+        }
         remove_checkpoint(&checkpoint_file)?;
         Ok(())
     }
@@ -743,6 +763,10 @@ impl OssTransferClient {
             .context("OSS AbortMultipartUpload 失败")?;
         Ok(())
     }
+}
+
+fn is_no_such_upload_error(error: &anyhow::Error) -> bool {
+    format!("{error:#}").to_ascii_lowercase().contains("nosuchupload")
 }
 
 fn is_sts_expired_error(error: &anyhow::Error) -> bool {
