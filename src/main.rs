@@ -953,9 +953,7 @@ async fn sync_manual_review(
     let settings = state.upload_settings.get();
     let cloud = state.cloud_auth.snapshot(&settings.api_url);
     let _sync_guard = state.review_sync_lock.lock().await;
-    let Some(user) = cloud.session.filter(|_| cloud.logged_in) else {
-        return "本机质检已更新；尚未登录云端账号，云端同步暂未提交。".to_owned();
-    };
+    let user_id = cloud.session.filter(|_| cloud.logged_in).map(|user| user.id);
     let Some(row) = snapshot.episodes.iter().find(|row| row.id == id) else {
         return "本机质检已更新；未能定位数据条目，云端同步暂未提交。".to_owned();
     };
@@ -1014,21 +1012,25 @@ async fn sync_manual_review(
         Ok(value) => value,
         Err(error) => return format!("本机质检已更新；构建云端记录失败：{error}"),
     };
-    if let Err(error) = state.store.enqueue_review_sync(&user.id, id, &payload_json) {
+    let owner_id = user_id.as_deref().unwrap_or("");
+    if let Err(error) = state.store.enqueue_review_sync(owner_id, id, &payload_json) {
         return format!("本机质检已更新；云端待同步记录写入 SQLite 失败：{error}");
     }
+    let Some(user_id) = user_id else {
+        return "本机质检已更新；云端记录已保存在本地队列，登录后自动同步。".to_owned();
+    };
     match state.cloud_auth.record_review(&settings.api_url, &settings.client_version, payload).await {
         Ok(_) => {
-            let _ = state.store.finish_review_sync(&user.id, id);
+            let _ = state.store.finish_review_sync(&user_id, id);
             "本机质检与云端质检记录均已同步。".to_owned()
         }
         Err(error) => {
             let message = error.to_string();
             if is_permanent_review_rejection(&message) {
-                let _ = state.store.reject_review_sync(&user.id, id, &message);
+                let _ = state.store.reject_review_sync(&user_id, id, &message);
                 format!("本机质检已更新；云端拒绝了该记录，已保存在 SQLite 异常队列，需检查元数据：{message}")
             } else {
-                let _ = state.store.fail_review_sync(&user.id, id, &message);
+                let _ = state.store.fail_review_sync(&user_id, id, &message);
                 format!("本机质检已更新；云端暂未同步，记录已保存在 SQLite 待重试队列：{message}")
             }
         }
@@ -1044,6 +1046,7 @@ async fn flush_pending_review_sync(state: &StateData) {
     let settings = state.upload_settings.get();
     let cloud = state.cloud_auth.snapshot(&settings.api_url);
     let Some(user) = cloud.session.filter(|_| cloud.logged_in) else { return; };
+    let _ = state.store.claim_unowned_review_sync(&user.id);
     let Ok(pending) = state.store.pending_review_sync(&user.id) else { return; };
     for (source_id, payload_json) in pending {
         let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
