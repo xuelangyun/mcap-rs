@@ -208,6 +208,11 @@ pub fn shared_hash_cache() -> &'static HashCache {
     HASH_CACHE.get_or_init(|| HashCache::new(2048))
 }
 
+fn excluded_upload_mcap(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".mcap") && !lower.ends_with("fin.mcap")
+}
+
 fn ignored_upload_entry(name: &str) -> bool {
     if name.starts_with('.') {
         return true;
@@ -360,6 +365,11 @@ fn collect_manifest_files(
         if metadata.is_dir() {
             collect_manifest_files(root, &path, output, cancelled)?;
         } else if metadata.is_file() {
+            // Match Go CreateManifest: retain *FIN.mcap files and exclude
+            // auxiliary MCAP files such as *.SYNC.mcap from the upload package.
+            if excluded_upload_mcap(&name) {
+                continue;
+            }
             let relative = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
             output.push((relative, path, metadata.len()));
         } else {
@@ -624,6 +634,22 @@ mod tests {
         for invalid in ["", "/", "/a/", "a", "a//b/", "a/../b/", "a\\b/", "a:b/"] {
             assert!(!valid_upload_prefix(invalid), "{invalid}");
         }
+    }
+
+    #[test]
+    fn manifest_excludes_non_fin_mcap_files_like_go() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("record.FIN.mcap"), b"fin").unwrap();
+        fs::write(temp.path().join("record.SYNC.mcap"), b"sync").unwrap();
+        fs::write(temp.path().join("record.mcap"), b"other").unwrap();
+        fs::write(temp.path().join("meta.json"), b"{}").unwrap();
+
+        let manifest = create_manifest(temp.path(), None).unwrap();
+        let paths = manifest.iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>();
+        assert!(paths.contains(&"record.FIN.mcap"));
+        assert!(paths.contains(&"meta.json"));
+        assert!(!paths.contains(&"record.SYNC.mcap"));
+        assert!(!paths.contains(&"record.mcap"));
     }
 
     #[test]
