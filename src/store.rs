@@ -728,6 +728,15 @@ impl Store {
         ).optional().map_err(Into::into)
     }
 
+    pub fn metadata_backup_status(&self, id: i64) -> Result<Option<String>> {
+        let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        connection.query_row(
+            "SELECT status FROM upload_metadata_backups WHERE id=?1",
+            params![id],
+            |row| row.get(0),
+        ).optional().map_err(Into::into)
+    }
+
     pub fn update_metadata_backup_status(&self, id: i64, status: &str) -> Result<()> {
         let connection = self.connection.lock().map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
