@@ -1908,6 +1908,7 @@ mod upload_review_sync_tests {
         assert_eq!(store.claim_unowned_review_sync("user-a").unwrap(), 1);
         assert_eq!(store.pending_review_sync("user-a").unwrap().len(), 1);
         assert!(store.pending_review_sync("user-b").unwrap().is_empty());
+        store.finish_review_sync("user-a", "task/offline").unwrap();
 
         store.enqueue_review_sync("user-a", "task/episode-1", r#"{"status":"pass"}"#).unwrap();
         store.enqueue_review_sync("user-b", "task/episode-1", r#"{"status":"fail"}"#).unwrap();
