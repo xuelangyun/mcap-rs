@@ -492,10 +492,10 @@ fn recover_database_metadata_backup(
 
 /// 对齐 Go SaveManualReviewMetadata：保留已有字段，补齐可推断字段，并通过恢复日志提交两个 JSON 文件。
 pub fn save_manual_review_metadata(
+    store: Option<&crate::store::Store>,
     directory: &Path,
     episode_id: &str,
     source_recording_id: &str,
-    store: Option<&crate::store::Store>,
     status: &str,
     task: Option<&crate::cloud_auth::CloudTask>,
     defaults: Option<&serde_json::Value>,
