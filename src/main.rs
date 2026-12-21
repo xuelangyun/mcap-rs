@@ -91,6 +91,12 @@ struct UploadReviewUndoRequest {
     id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewSyncRetryRequest {
+    source_id: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ScanApiResponse {
@@ -247,6 +253,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/upload/library/scan", post(upload_library_scan))
         .route("/api/upload/review", post(upload_review))
         .route("/api/upload/review/undo", post(upload_review_undo))
+        .route("/api/upload/review-sync", get(get_review_sync_state))
+        .route("/api/upload/review-sync/retry", post(retry_review_sync_record))
         .route("/api/upload/root", post(upload_root))
         .route("/api/upload/roots/add", post(upload_root_add))
         .route("/api/upload/roots/remove", post(upload_root_remove))
@@ -1080,6 +1088,49 @@ async fn flush_pending_review_sync(state: &StateData) {
                 }
             }
         }
+    }
+}
+
+async fn get_review_sync_state(State(state): State<StateData>) -> impl IntoResponse {
+    let settings = state.upload_settings.get();
+    let cloud = cloud_snapshot_with_review_counts(&state, &settings.api_url);
+    let Some(user) = cloud.session.filter(|_| cloud.logged_in) else {
+        return (StatusCode::UNAUTHORIZED, Json(ApiError { error: "请先登录云端账号查看质检同步记录".to_owned() })).into_response();
+    };
+    match state.store.failed_review_sync(&user.id) {
+        Ok(rows) => {
+            let failed = rows.into_iter().map(|(source_id, error, updated_at)| {
+                serde_json::json!({ "sourceId": source_id, "error": error, "updatedAt": updated_at })
+            }).collect::<Vec<_>>();
+            (StatusCode::OK, Json(serde_json::json!({
+                "pending": cloud.pending_reviews,
+                "failed": failed
+            }))).into_response()
+        }
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+}
+
+async fn retry_review_sync_record(
+    State(state): State<StateData>,
+    Json(request): Json<ReviewSyncRetryRequest>,
+) -> impl IntoResponse {
+    let source_id = request.source_id.trim().replace('\\', "/");
+    if source_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(ApiError { error: "缺少质检记录 ID".to_owned() })).into_response();
+    }
+    let settings = state.upload_settings.get();
+    let cloud = cloud_snapshot_with_review_counts(&state, &settings.api_url);
+    let Some(user) = cloud.session.filter(|_| cloud.logged_in) else {
+        return (StatusCode::UNAUTHORIZED, Json(ApiError { error: "请先登录云端账号".to_owned() })).into_response();
+    };
+    match state.store.retry_review_sync(&user.id, &source_id) {
+        Ok(true) => {
+            flush_pending_review_sync(&state).await;
+            (StatusCode::OK, Json(cloud_snapshot_with_review_counts(&state, &settings.api_url))).into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, Json(ApiError { error: "未找到该账号下的失败质检记录".to_owned() })).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
     }
 }
 
