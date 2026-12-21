@@ -661,8 +661,8 @@ async fn authorize_cloud_upload(
             Json(ApiError { error: format!("刷新上传目录失败: {error}") }),
         ).into_response(),
     };
-    let target_id = request.relative_directory.replace('\\\\', "/");
-    let Some(row) = snapshot.episodes.into_iter().find(|row| row.id.replace('\\\\', "/") == target_id) else {
+    let target_id = request.relative_directory.replace('\\', "/");
+    let Some(row) = snapshot.episodes.into_iter().find(|row| row.id.replace('\\', "/") == target_id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(ApiError { error: "上传目录不在当前已挂载的采集目录中".to_owned() }),
@@ -952,7 +952,7 @@ async fn upload_reconcile(
 
     for batch in candidates.chunks(100) {
         let sources = batch.iter().map(|(row, identity)| cloud_auth::UploadStatusSource {
-            source_id: row.id.replace('\\', "/"),
+    let Some(row) = snapshot.episodes.into_iter().find(|row| row.id.replace('\\', "/") == target_id) else {
             identity: cloud_auth::RecordingIdentity {
                 final_file: identity.final_file.clone(),
                 size: identity.size as i64,
@@ -978,7 +978,7 @@ async fn upload_reconcile(
             .collect::<std::collections::HashMap<_, _>>();
         for (row, identity) in batch {
             result.checked += 1;
-            let key = row.id.replace('\\', "/");
+    let Some(row) = snapshot.episodes.into_iter().find(|row| row.id.replace('\\', "/") == target_id) else {
             let Some(upload) = uploads.get(&key) else {
                 if row.uploaded {
                     result.missing_on_cloud += 1;
@@ -1224,7 +1224,7 @@ async fn sync_manual_review(
     }
     let payload = serde_json::json!({
         "episodeId": row.uuid,
-        "sourceId": row.id.replace('\\', "/"),
+    let Some(row) = snapshot.episodes.into_iter().find(|row| row.id.replace('\\', "/") == target_id) else {
         "status": status,
         "taskId": task_id,
         "meta": meta,
