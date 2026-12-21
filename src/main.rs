@@ -985,11 +985,18 @@ async fn sync_manual_review(
     if status == "pass" || status == "fail" {
         let operator = user.as_ref().map(|value| value.username.as_str()).unwrap_or("");
         let supplier = user.as_ref().map(|value| value.supplier.as_str()).unwrap_or("");
+        let task_directory = Path::new(&row.directory).parent()
+            .and_then(Path::file_name)
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let inferred = qcmeta::parse_task_dir(&task_directory);
         if let Err(error) = uploader_library::save_manual_review_metadata(
             Path::new(&row.directory),
             &row.uuid,
             &row.relative_file,
             status,
+            &inferred.site_code,
+            &inferred.operator_suffix,
             user.as_ref().map(|value| value.id.as_str()).unwrap_or(""),
             operator,
             supplier,
