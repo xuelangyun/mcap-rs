@@ -583,7 +583,7 @@ async fn cloud_login(
         &request.username,
         &request.password,
     ).await {
-        Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Ok(_) => (StatusCode::OK, Json(cloud_snapshot_with_review_counts(&state, &settings.api_url))).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
     }
 }
@@ -600,7 +600,7 @@ async fn cloud_register(
         &request.password,
         &request.supplier,
     ).await {
-        Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Ok(_) => (StatusCode::OK, Json(cloud_snapshot_with_review_counts(&state, &settings.api_url))).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
     }
 }
@@ -699,7 +699,7 @@ async fn check_cloud_upload_status(
 async fn cloud_logout(State(state): State<StateData>) -> impl IntoResponse {
     let settings = state.upload_settings.get();
     match state.cloud_auth.logout(&settings.api_url, &settings.client_version).await {
-        Ok(snapshot) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Ok(_) => (StatusCode::OK, Json(cloud_snapshot_with_review_counts(&state, &settings.api_url))).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
     }
 }
