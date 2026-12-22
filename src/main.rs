@@ -3530,6 +3530,59 @@ mod upload_event_journal_tests {
 }
 
 #[cfg(test)]
+mod upload_log_journal_tests {
+    use super::*;
+
+    fn journal() -> UploadLogJournal {
+        UploadLogJournal { seq: 0, entries: VecDeque::new(), cleared: HashMap::new() }
+    }
+
+    #[test]
+    fn log_history_is_owner_scoped_and_each_cursor_gets_its_own_delta() {
+        let mut logs = journal();
+        logs.append("account-a", "a1".into());
+        logs.append("account-b", "b1".into());
+        logs.append("account-a", "a2".into());
+        let (seq_a, a, reset_a) = logs.since("account-a", 1, 250);
+        let (seq_b, b, reset_b) = logs.since("account-b", 0, 250);
+        assert_eq!(seq_a, 3);
+        assert_eq!(a, vec!["a2"]);
+        assert!(!reset_a);
+        assert_eq!(b, vec!["b1"]);
+        assert!(reset_b);
+    }
+
+    #[test]
+    fn clear_resets_only_the_selected_account_log_history() {
+        let mut logs = journal();
+        logs.append("account-a", "private-a".into());
+        logs.append("account-b", "private-b".into());
+        let cleared_seq = logs.clear_owner("account-a");
+        let (seq_a, a, reset_a) = logs.since("account-a", 1, 250);
+        let (_, b, reset_b) = logs.since("account-b", 1, 250);
+        assert_eq!(seq_a, cleared_seq);
+        assert!(a.is_empty());
+        assert!(reset_a);
+        assert_eq!(b, vec!["private-b"]);
+        assert!(!reset_b);
+    }
+
+    #[test]
+    fn bounded_log_history_reports_overflow_and_returns_recent_tail() {
+        let mut logs = journal();
+        for i in 0..=UPLOAD_LOG_HISTORY_CAPACITY {
+            logs.append("account-a", format!("line-{i}"));
+        }
+        let (seq, lines, reset) = logs.since("account-a", 0, UPLOAD_LOG_INITIAL_LIMIT);
+        assert_eq!(seq, (UPLOAD_LOG_HISTORY_CAPACITY + 1) as u64);
+        assert!(reset);
+        assert_eq!(lines.len(), UPLOAD_LOG_INITIAL_LIMIT);
+        assert_eq!(lines.first().map(String::as_str), Some("line-1751"));
+        assert_eq!(lines.last().map(String::as_str), Some("line-2000"));
+    }
+}
+
+#[cfg(test)]
 mod upload_retry_tests {
     use super::*;
 
