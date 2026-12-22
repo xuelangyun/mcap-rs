@@ -391,7 +391,7 @@ impl OssTransferClient {
     /// Check whether an already-uploaded object matches the local manifest.
     /// `None` means OSS returned 404; other errors are surfaced.
     pub async fn object_matches(&self, key: &str, size: u64, sha256: &str) -> Result<Option<bool>> {
-        use aliyun_oss::error::{OssError, OssErrorKind};
+        use aliyun_oss::error::OssErrorKind;
 
         match self.client.bucket(&self.bucket)?.head_object(key)?.send().await {
             Ok(output) => {
@@ -402,11 +402,10 @@ impl OssTransferClient {
                     && remote_sha256.is_some_and(|value| value.eq_ignore_ascii_case(sha256))))
             }
             Err(error) => {
-                let missing = error.chain().find_map(|cause| cause.downcast_ref::<OssError>())
-                    .is_some_and(|oss_error| matches!(
-                        &oss_error.kind,
-                        OssErrorKind::ServiceError(service) if service.status_code == 404
-                    ));
+                let missing = matches!(
+                    &error.kind,
+                    OssErrorKind::ServiceError(service) if service.status_code == 404
+                );
                 if missing {
                     Ok(None)
                 } else {
