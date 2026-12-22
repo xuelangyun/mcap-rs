@@ -388,6 +388,34 @@ impl OssTransferClient {
         })
     }
 
+    /// Check whether an already-uploaded object matches the local manifest.
+    /// `None` means OSS returned 404; other errors are surfaced.
+    pub async fn object_matches(&self, key: &str, size: u64, sha256: &str) -> Result<Option<bool>> {
+        use aliyun_oss::error::{OssError, OssErrorKind};
+
+        match self.client.bucket(&self.bucket)?.head_object(key)?.send().await {
+            Ok(output) => {
+                let remote_sha256 = output.metadata.iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("x-oss-meta-sha256"))
+                    .map(|(_, value)| value.trim());
+                Ok(Some(output.content_length == Some(size)
+                    && remote_sha256.is_some_and(|value| value.eq_ignore_ascii_case(sha256))))
+            }
+            Err(error) => {
+                let missing = error.chain().find_map(|cause| cause.downcast_ref::<OssError>())
+                    .is_some_and(|oss_error| matches!(
+                        &oss_error.kind,
+                        OssErrorKind::ServiceError(service) if service.status_code == 404
+                    ));
+                if missing {
+                    Ok(None)
+                } else {
+                    Err(error).context("OSS HeadObject 校验失败")
+                }
+            }
+        }
+    }
+
     /// Direct PUT for files selected by the Go-compatible small-file policy.
     pub async fn put_bytes(&self, key: &str, body: bytes::Bytes, sha256: &str) -> Result<()> {
         if key.trim().is_empty() {
