@@ -717,6 +717,34 @@ async fn enqueue_upload_task(
     }))).into_response()
 }
 
+// Keep automatic retry timing aligned with Go: 30s, 60s, 120s, 240s, then 5m.
+fn next_upload_retry(retry_count: i64, now_ms: i64) -> (i64, i64) {
+    let next_count = retry_count.saturating_add(1).clamp(1, 5);
+    let delay_seconds = (30_i64.saturating_mul(1_i64 << (next_count - 1) as u32)).min(300);
+    (next_count, now_ms.saturating_add(delay_seconds * 1000))
+}
+
+// These failures describe a deterministic local-data/identity problem. Retrying
+// them on a timer cannot help; they require the source data to be corrected.
+fn requires_manual_upload_retry(message: &str) -> bool {
+    [
+        "上传数据已不在当前采集目录中",
+        "采集数据 UUID 已变化",
+        "只有目录状态正常、尚未上传的合格数据可以上传",
+        "上传入队后上传目录总大小发生变化",
+        "上传期间目录发生变化",
+        "上传清单包含不安全的相对路径",
+        "上传清单包含重复文件路径",
+        "上传清单包含无效 SHA-256",
+        "合格采集目录必须包含唯一 FIN.mcap",
+        "数据目录缺少 meta.json 或 qc_record.json",
+        "云端返回了不允许的 OSS Bucket",
+        "云端返回了不允许的 OSS Region",
+        "云端返回了不允许的 OSS Endpoint",
+        "云端返回的 OSS 前缀无效",
+    ].iter().any(|needle| message.contains(needle))
+}
+
 async fn wait_for_upload_worker_tick(
     workers: &mut tokio::task::JoinSet<String>,
     active_keys: &mut HashMap<String, ()>,
@@ -765,6 +793,7 @@ async fn upload_worker_loop(state: StateData) {
 
         let available_slots = settings.concurrency.max(1).saturating_sub(workers.len());
         let mut queued = Vec::with_capacity(available_slots);
+        let now_ms = chrono::Utc::now().timestamp_millis();
         for mut task in tasks {
             let key = upload_control_key(&task.owner_id, &task.source_id);
             // An in-process worker owns this task. Do not mistake its transient
@@ -780,6 +809,20 @@ async fn upload_worker_loop(state: StateData) {
                 task.updated_at = chrono::Utc::now().to_rfc3339();
                 if let Err(error) = state.store.upsert_upload_task(&task) {
                     eprintln!("恢复上传任务状态失败: {error}");
+                    continue;
+                }
+            } else if task.status == "error"
+                && !task.manual_retry_only
+                && (task.retry_at_unix_ms == 0 || task.retry_at_unix_ms <= now_ms)
+            {
+                // A due retry is promoted atomically through the persisted task
+                // record. The retry counter is retained for exponential backoff.
+                task.status = "queued".to_owned();
+                task.retry_at_unix_ms = 0;
+                task.error_message.clear();
+                task.updated_at = chrono::Utc::now().to_rfc3339();
+                if let Err(error) = state.store.upsert_upload_task(&task) {
+                    eprintln!("恢复自动重试任务失败: {error}");
                     continue;
                 }
             }
@@ -810,12 +853,35 @@ async fn upload_worker_loop(state: StateData) {
                             .ok()
                             .and_then(|items| items.into_iter().find(|item| item.source_id == task.source_id))
                             .unwrap_or(task.clone());
-                        if !matches!(failed.status.as_str(), "paused" | "cancelled") {
+                        if !matches!(failed.status.as_str(), "paused" | "cancelled" | "completed") {
+                            let message = format!("{error:#}");
                             failed.status = "error".to_owned();
-                            failed.error_message = format!("{error:#}");
-                            failed.retry_count = failed.retry_count.saturating_add(1);
+                            failed.error_message = message.clone();
+                            failed.speed_bytes_per_sec = 0.0;
+                            if requires_manual_upload_retry(&message) {
+                                failed.retry_at_unix_ms = 0;
+                                failed.retry_count = 0;
+                                failed.manual_retry_only = true;
+                                eprintln!("上传任务 {} 需要修正数据后手动重试: {message}", task.source_id);
+                            } else {
+                                let (retry_count, retry_at) = next_upload_retry(
+                                    failed.retry_count,
+                                    chrono::Utc::now().timestamp_millis(),
+                                );
+                                failed.retry_count = retry_count;
+                                failed.retry_at_unix_ms = retry_at;
+                                failed.manual_retry_only = false;
+                                eprintln!(
+                                    "上传任务 {} 将在 {} 秒后自动重试（第 {} 次）: {message}",
+                                    task.source_id,
+                                    (retry_at - chrono::Utc::now().timestamp_millis()).max(0) / 1000,
+                                    retry_count,
+                                );
+                            }
                             failed.updated_at = chrono::Utc::now().to_rfc3339();
-                            let _ = worker_state.store.upsert_upload_task(&failed);
+                            if let Err(save_error) = worker_state.store.upsert_upload_task(&failed) {
+                                eprintln!("保存上传任务失败状态失败: {save_error}");
+                            }
                         }
                     }
                 }
@@ -3023,5 +3089,32 @@ mod upload_review_validation_tests {
         let record = review("review-1", r"task\episode-1", "episode-1", "pass");
         assert!(cloud_review_matches_episode(&record, "review-1", "task/episode-1", "episode-1"));
         assert!(!cloud_review_matches_episode(&record, "review-1", "task/other", "episode-1"));
+    }
+}
+
+#[cfg(test)]
+mod upload_retry_tests {
+    use super::*;
+
+    #[test]
+    fn upload_retry_backoff_matches_go_schedule_and_caps_at_five_minutes() {
+        let now = 1_800_000_000_000_i64;
+        let expected = [30_i64, 60, 120, 240, 300, 300, 300];
+        let mut count = 0_i64;
+        for delay in expected {
+            let (next_count, retry_at) = next_upload_retry(count, now);
+            count = next_count;
+            assert_eq!(retry_at - now, delay * 1000);
+        }
+        assert_eq!(count, 5);
+    }
+
+    #[test]
+    fn deterministic_local_upload_errors_require_manual_retry() {
+        assert!(requires_manual_upload_retry("采集数据 UUID 已变化，拒绝继续上传"));
+        assert!(requires_manual_upload_retry("上传清单包含不安全的相对路径：../secret"));
+        assert!(requires_manual_upload_retry("数据目录缺少 meta.json 或 qc_record.json"));
+        assert!(!requires_manual_upload_retry("HTTP 503 Service Unavailable"));
+        assert!(!requires_manual_upload_retry("质检记录尚未完成云端同步"));
     }
 }
