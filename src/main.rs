@@ -1014,6 +1014,92 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
     Ok(())
 }
 
+fn upload_control_key(owner_id: &str, source_id: &str) -> String {
+    format!("{owner_id}\\0{source_id}")
+}
+
+async fn update_upload_task_action(
+    state: StateData,
+    request: UploadTaskActionRequest,
+    action: &'static str,
+) -> axum::response::Response {
+    let settings = state.upload_settings.get();
+    let cloud = state.cloud_auth.snapshot(&settings.api_url);
+    let Some(user) = cloud.session.filter(|_| cloud.logged_in) else {
+        return (StatusCode::UNAUTHORIZED, Json(ApiError {
+            error: "请先登录云端账号".to_owned(),
+        })).into_response();
+    };
+    let source_id = request.source_id.trim().replace('\\\\', "/");
+    if source_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(ApiError {
+            error: "缺少数据条目 ID".to_owned(),
+        })).into_response();
+    }
+    let mut tasks = match state.store.load_upload_tasks(&user.id) {
+        Ok(tasks) => tasks,
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError {
+            error: format!("读取上传任务失败：{error}"),
+        })).into_response(),
+    };
+    let Some(task) = tasks.iter_mut().find(|task| task.source_id == source_id) else {
+        return (StatusCode::NOT_FOUND, Json(ApiError {
+            error: "上传队列中不存在该任务".to_owned(),
+        })).into_response();
+    };
+
+    let next_status = match action {
+        "pause" if matches!(task.status.as_str(), "queued" | "preparing" | "authorizing" | "uploading" | "verifying") => "paused",
+        "resume" if task.status == "paused" => "queued",
+        "cancel" if !matches!(task.status.as_str(), "completed" | "cancelled") => "cancelled",
+        "pause" => return (StatusCode::CONFLICT, Json(ApiError { error: "当前任务状态不支持暂停".to_owned() })).into_response(),
+        "resume" => return (StatusCode::CONFLICT, Json(ApiError { error: "只有已暂停任务可以恢复".to_owned() })).into_response(),
+        "cancel" => return (StatusCode::CONFLICT, Json(ApiError { error: "当前任务不能取消".to_owned() })).into_response(),
+        _ => return (StatusCode::BAD_REQUEST, Json(ApiError { error: "不支持的上传任务操作".to_owned() })).into_response(),
+    };
+
+    let key = upload_control_key(&user.id, &source_id);
+    if let Some(control) = state.upload_controls.lock().await.get(&key) {
+        control.store(match action { "pause" => 1, "cancel" => 2, _ => 0 }, Ordering::Release);
+    }
+    task.status = next_status.to_owned();
+    task.error_message.clear();
+    task.updated_at = chrono::Utc::now().to_rfc3339();
+    let updated = task.clone();
+    if let Err(error) = state.store.upsert_upload_task(&updated) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError {
+            error: format!("更新上传任务失败：{error}"),
+        })).into_response();
+    }
+    Json(serde_json::json!({ "task": updated, "message": match action {
+        "pause" => "任务已暂停，上传断点已保留。",
+        "resume" => "任务已恢复到上传队列。",
+        "cancel" => "任务已取消。",
+        _ => "任务状态已更新。",
+    }})).into_response()
+}
+
+async fn pause_upload_task(
+    State(state): State<StateData>,
+    Json(request): Json<UploadTaskActionRequest>,
+) -> impl IntoResponse {
+    update_upload_task_action(state, request, "pause").await
+}
+
+async fn resume_upload_task(
+    State(state): State<StateData>,
+    Json(request): Json<UploadTaskActionRequest>,
+) -> impl IntoResponse {
+    update_upload_task_action(state, request, "resume").await
+}
+
+async fn cancel_upload_task(
+    State(state): State<StateData>,
+    Json(request): Json<UploadTaskActionRequest>,
+) -> impl IntoResponse {
+    update_upload_task_action(state, request, "cancel").await
+}
+
 async fn get_upload_tasks(State(state): State<StateData>) -> impl IntoResponse {
     let settings = state.upload_settings.get();
     let cloud = state.cloud_auth.snapshot(&settings.api_url);
