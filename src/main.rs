@@ -31,11 +31,11 @@ use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
     process::Command,
-    sync::{Arc, atomic::{AtomicU64, Ordering}},
+    sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}},
     time::Duration,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, RwLock, Semaphore};
 
 const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
 const APP_JS: &[u8] = include_bytes!("../web/app.js");
@@ -741,6 +741,8 @@ async fn upload_worker_loop(state: StateData) {
                 queued.push(task);
             }
         }
+        let file_concurrency = file_concurrency_for_packages(settings.concurrency);
+        let file_limiter = Arc::new(Semaphore::new(file_concurrency));
         let mut workers = Vec::with_capacity(queued.len());
         for task in queued {
             let worker_state = state.clone();
@@ -756,7 +758,7 @@ async fn upload_worker_loop(state: StateData) {
                     .and_then(|items| items.into_iter().find(|item| item.source_id == task.source_id))
                     .is_some_and(|item| item.status == "queued");
                 if still_queued && control.load(Ordering::Acquire) == 0 {
-                    if let Err(error) = execute_upload_task(&worker_state, task.clone(), control.clone()).await {
+                    if let Err(error) = execute_upload_task(&worker_state, task.clone(), control.clone(), file_limiter.clone()).await {
                         eprintln!("上传任务 {} 失败: {error:#}", task.source_id);
                         let mut failed = worker_state.store.load_upload_tasks(&task.owner_id)
                             .ok()
@@ -782,6 +784,7 @@ async fn execute_upload_task(
     state: &StateData,
     mut task: store::UploadTaskRecord,
     control: Arc<AtomicU64>,
+    file_limiter: Arc<Semaphore>,
 ) -> anyhow::Result<()> {
     if control.load(Ordering::Acquire) != 0 { return Ok(()); }
     let settings = state.upload_settings.get();
@@ -964,154 +967,112 @@ async fn execute_upload_task(
     let checkpoint_dir = checkpoint_root.join(checkpoint_id);
     tokio::fs::create_dir_all(&checkpoint_dir).await?;
     let mut oss = crate::oss_transfer::OssTransferClient::new(&auth.endpoint, &auth.region, &auth.bucket, credentials)?;
-    let mut completed_before = 0u64;
-    let prefix = auth.prefix.trim_end_matches('/').to_owned();
-    for entry in &manifest {
-        if control.load(Ordering::Acquire) != 0 { return Ok(()); }
-        let local_path = crate::uploader::validate_upload_path(&directory, &entry.path)?;
-        let metadata = tokio::fs::symlink_metadata(&local_path).await?;
-        anyhow::ensure!(!metadata.file_type().is_symlink() && metadata.is_file()
-            && metadata.len() == entry.size, "上传前文件发生变化：{}", entry.path);
-        let hash_path = local_path.clone();
-        let expected_hash = entry.sha256.clone();
-        let actual_hash = tokio::task::spawn_blocking(move ||
-            crate::uploader::compute_file_sha256(&hash_path, None)
-        ).await??;
-        anyhow::ensure!(actual_hash == expected_hash, "上传前文件 SHA-256 已变化：{}", entry.path);
+    let oss = Arc::new(RwLock::new(Arc::new(oss)));
+    let sts_refresh_gate = Arc::new(tokio::sync::Mutex::new(()));
+    let sts_generation = Arc::new(AtomicU64::new(0));
+    let progress_values = Arc::new(std::sync::Mutex::new(HashMap::<String, u64>::new()));
+    let abort_remaining_files = Arc::new(AtomicBool::new(false));
+    let file_context = FileUploadContext {
+        state: state.clone(),
+        task: task.clone(),
+        settings: settings.clone(),
+        directory: directory.clone(),
+        checkpoint_dir: checkpoint_dir.clone(),
+        prefix: prefix.clone(),
+        resume_existing_session,
+        total_bytes,
+        control: control.clone(),
+        file_limiter: file_limiter.clone(),
+        oss,
+        sts_refresh_gate,
+        sts_generation,
+        auth: auth.clone(),
+        authorize_request: authorize_request.clone(),
+        progress_values: progress_values.clone(),
+        abort_remaining_files: abort_remaining_files.clone(),
+    };
 
-        let base = completed_before;
-        let progress_store = state.store.clone();
-        let progress_template = task.clone();
-        let file_name = entry.path.clone();
-        let total = total_bytes;
-        let file_progress = Arc::new(AtomicU64::new(0));
-        let callback_progress = file_progress.clone();
-        let callback_control = control.clone();
-        let callback: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |file_bytes| {
-            if callback_control.load(Ordering::Acquire) != 0 { return; }
-            let file_total = callback_progress.fetch_add(file_bytes, Ordering::Relaxed).saturating_add(file_bytes);
-            let current = base.saturating_add(file_total).min(total.max(0) as u64);
-            let mut progress_task = progress_template.clone();
-            progress_task.current_file = file_name.clone();
-            progress_task.transferred_bytes = current as i64;
-            progress_task.progress = if total > 0 { current as f64 / total as f64 } else { 0.0 };
-            progress_task.updated_at = chrono::Utc::now().to_rfc3339();
-            let _ = progress_store.update_upload_task_progress(&progress_task);
-        });
-        let current_cloud = state.cloud_auth.snapshot(&settings.api_url);
-        anyhow::ensure!(current_cloud.logged_in && !current_cloud.locked
-            && current_cloud.session.as_ref().is_some_and(|session| session.id == task.owner_id),
-            "上传期间云端账号或准入策略发生变化，已停止后续文件");
-        let key = format!("{prefix}/{}", entry.path);
-        let remote_matches = if resume_existing_session {
-            oss.object_matches(&key, entry.size, &entry.sha256).await? == Some(true)
-        } else { false };
-        if control.load(Ordering::Acquire) != 0 { return Ok(()); }
-        if remote_matches {
-            completed_before = completed_before.saturating_add(entry.size);
-            task.transferred_bytes = completed_before as i64;
-            task.progress = if total_bytes > 0 { completed_before as f64 / total_bytes as f64 } else { 1.0 };
-            task.current_file = entry.path.clone();
-            task.updated_at = chrono::Utc::now().to_rfc3339();
-            let _ = state.store.update_upload_task_progress(&task)?;
-            continue;
-        }
-        let mut refreshed_sts = false;
-        loop {
-            if control.load(Ordering::Acquire) != 0 { return Ok(()); }
-            // upload_file_with_progress reports the checkpoint's already
-            // completed bytes again on every invocation. Reset the per-call
-            // accumulator before STS retry so resumed parts are not counted
-            // twice in task progress.
-            file_progress.store(0, Ordering::Relaxed);
-            let result = {
-                let upload_future = oss.upload_file_with_progress(&local_path, &key, &entry.sha256, &checkpoint_dir,
-                    12, Some(callback.clone()), None);
-                tokio::pin!(upload_future);
-            let mut report_interval = tokio::time::interval(Duration::from_secs(5));
-            report_interval.tick().await;
-                loop {
-                    tokio::select! {
-                    result = &mut upload_future => break result,
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                        if control.load(Ordering::Acquire) != 0 { return Ok(()); }
-                    }
-                    _ = report_interval.tick() => {
-                        if control.load(Ordering::Acquire) != 0 { return Ok(()); }
-                        let current = base.saturating_add(file_progress.load(Ordering::Relaxed))
-                            .min(total.max(0) as u64);
-                        let progress = if total > 0 { current as f64 / total as f64 } else { 0.0 };
-                        let _ = state.cloud_auth.report_upload_progress(
-                            &settings.api_url,
-                            &settings.client_version,
-                            cloud_auth::UploadProgressReport {
-                                source_id: task.source_id.clone(),
-                                upload_id: auth.upload_id.clone(),
-                                status: "uploading".to_owned(),
-                                progress,
-                                transferred_bytes: current as i64,
-                                total_bytes,
-                                error: None,
-                            },
-                        ).await;
-                    }
-                    }
+    let local_file_limit = file_concurrency_for_packages(settings.concurrency);
+    let mut uploads = futures_util::stream::iter(manifest.clone().into_iter())
+        .map(|entry| {
+            let context = file_context.clone();
+            async move {
+                if context.abort_remaining_files.load(Ordering::Acquire) {
+                    return Ok(());
                 }
-            };
-            match result {
-                Ok(()) => break,
-                Err(error) if crate::oss_transfer::is_sts_expired_error(&error) && !refreshed_sts => {
-                    let active = state.cloud_auth.snapshot(&settings.api_url);
-                    anyhow::ensure!(active.logged_in && !active.locked
-                        && active.session.as_ref().is_some_and(|session| session.id == task.owner_id),
-                        "STS 凭据过期，且当前账号或准入策略已变化，停止自动续权");
-                    let refreshed = state.cloud_auth.authorize_upload(
-                        &settings.api_url, &settings.client_version, authorize_request.clone(),
-                    ).await.context("OSS STS 凭据过期，重新授权失败")?;
-                    anyhow::ensure!(refreshed.status != "complete"
-                        && refreshed.upload_id == auth.upload_id
-                        && refreshed.prefix == auth.prefix
-                        && refreshed.bucket == auth.bucket
-                        && refreshed.region == auth.region
-                        && refreshed.endpoint == auth.endpoint,
-                        "STS 续权返回的上传会话与当前任务不一致，拒绝继续");
-                    let refreshed_credentials = refreshed.credentials.as_ref()
-                        .context("STS 续权未返回凭据")?;
-                    anyhow::ensure!(!refreshed_credentials.access_key_id.trim().is_empty()
-                        && !refreshed_credentials.access_key_secret.trim().is_empty()
-                        && !refreshed_credentials.security_token.trim().is_empty(),
-                        "STS 续权凭据不完整");
-                    oss = crate::oss_transfer::OssTransferClient::new(
-                        &refreshed.endpoint, &refreshed.region, &refreshed.bucket, refreshed_credentials,
-                    )?;
-                    auth = refreshed;
-                    refreshed_sts = true;
+                let result = upload_manifest_entry(context.clone(), entry).await;
+                if result.is_err() {
+                    context.abort_remaining_files.store(true, Ordering::Release);
                 }
-                Err(error) => return Err(error),
+                result
+            }
+        })
+        .buffer_unordered(local_file_limit);
+    let mut first_file_error: Option<anyhow::Error> = None;
+    let mut report_interval = tokio::time::interval(Duration::from_secs(5));
+    report_interval.tick().await;
+    loop {
+        tokio::select! {
+            result = futures_util::StreamExt::next(&mut uploads) => {
+                match result {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => {
+                        if first_file_error.is_none() {
+                            first_file_error = Some(error);
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                if control.load(Ordering::Acquire) != 0 {
+                    return Ok(());
+                }
+            }
+            _ = report_interval.tick() => {
+                if control.load(Ordering::Acquire) != 0 {
+                    return Ok(());
+                }
+                let current = total_file_progress(&progress_values).min(total_bytes.max(0) as u64);
+                let progress = if total_bytes > 0 { current as f64 / total_bytes as f64 } else { 0.0 };
+                let _ = state.cloud_auth.report_upload_progress(
+                    &settings.api_url,
+                    &settings.client_version,
+                    cloud_auth::UploadProgressReport {
+                        source_id: task.source_id.clone(),
+                        upload_id: auth.upload_id.clone(),
+                        status: "uploading".to_owned(),
+                        progress,
+                        transferred_bytes: current as i64,
+                        total_bytes,
+                        error: None,
+                    },
+                ).await;
             }
         }
-        completed_before = completed_before.saturating_add(entry.size);
-        task.transferred_bytes = completed_before as i64;
-        task.progress = if total_bytes > 0 { completed_before as f64 / total_bytes as f64 } else { 1.0 };
-        task.current_file = entry.path.clone();
-        task.updated_at = chrono::Utc::now().to_rfc3339();
-        let _ = state.store.update_upload_task_progress(&task)?;
-        // Keep the cloud-side task view in sync at file boundaries. Multipart
-        // callbacks are intentionally local-only to avoid one HTTP request per part.
-        let _ = state.cloud_auth.report_upload_progress(
-            &settings.api_url,
-            &settings.client_version,
-            cloud_auth::UploadProgressReport {
-                source_id: task.source_id.clone(),
-                upload_id: auth.upload_id.clone(),
-                status: "uploading".to_owned(),
-                progress: task.progress,
-                transferred_bytes: task.transferred_bytes,
-                total_bytes,
-                error: None,
-            },
-        ).await;
     }
+    if let Some(error) = first_file_error {
+        return Err(error);
+    }
+    if control.load(Ordering::Acquire) != 0 { return Ok(()); }
+
+    task.transferred_bytes = total_bytes;
+    task.progress = 1.0;
+    task.updated_at = chrono::Utc::now().to_rfc3339();
+    let _ = state.store.update_upload_task_progress(&task)?;
+    let _ = state.cloud_auth.report_upload_progress(
+        &settings.api_url,
+        &settings.client_version,
+        cloud_auth::UploadProgressReport {
+            source_id: task.source_id.clone(),
+            upload_id: auth.upload_id.clone(),
+            status: "uploading".to_owned(),
+            progress: 1.0,
+            transferred_bytes: total_bytes,
+            total_bytes,
+            error: None,
+        },
+    ).await;
 
     if control.load(Ordering::Acquire) != 0 { return Ok(()); }
     let after_directory = directory.clone();
@@ -1313,6 +1274,187 @@ async fn cloud_register(
         Ok(_) => (StatusCode::OK, Json(cloud_snapshot_with_review_counts(&state, &settings.api_url))).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(ApiError { error: error.to_string() })).into_response(),
     }
+}
+
+fn file_concurrency_for_packages(package_concurrency: usize) -> usize {
+    package_concurrency.saturating_mul(2).clamp(4, 12)
+}
+
+#[derive(Clone)]
+struct FileUploadContext {
+    state: StateData,
+    task: store::UploadTaskRecord,
+    settings: upload_settings::UploadSettings,
+    directory: PathBuf,
+    checkpoint_dir: PathBuf,
+    prefix: String,
+    resume_existing_session: bool,
+    total_bytes: i64,
+    control: Arc<AtomicU64>,
+    file_limiter: Arc<Semaphore>,
+    oss: Arc<RwLock<Arc<crate::oss_transfer::OssTransferClient>>>,
+    sts_refresh_gate: Arc<tokio::sync::Mutex<()>>,
+    sts_generation: Arc<AtomicU64>,
+    auth: cloud_auth::UploadAuthorizeResponse,
+    authorize_request: cloud_auth::UploadAuthorizeRequest,
+    progress_values: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    abort_remaining_files: Arc<AtomicBool>,
+}
+
+fn total_file_progress(values: &Arc<std::sync::Mutex<HashMap<String, u64>>>) -> u64 {
+    values.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values().copied().fold(0_u64, u64::saturating_add)
+}
+
+fn persist_file_progress(
+    context: &FileUploadContext,
+    file_path: &str,
+    bytes: u64,
+) {
+    let mut values = context.progress_values
+        .lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    values.insert(file_path.to_owned(), bytes);
+    let current = values.values().copied().fold(0_u64, u64::saturating_add)
+        .min(context.total_bytes.max(0) as u64);
+    let mut progress_task = context.task.clone();
+    progress_task.current_file = file_path.to_owned();
+    progress_task.transferred_bytes = current as i64;
+    progress_task.progress = if context.total_bytes > 0 {
+        current as f64 / context.total_bytes as f64
+    } else {
+        0.0
+    };
+    progress_task.updated_at = chrono::Utc::now().to_rfc3339();
+    let _ = context.state.store.update_upload_task_progress(&progress_task);
+}
+
+async fn upload_manifest_entry(
+    context: FileUploadContext,
+    entry: crate::uploader::ManifestEntry,
+) -> anyhow::Result<()> {
+    let _file_slot = context.file_limiter.clone().acquire_owned().await
+        .context("等待全局文件上传并发槽失败")?;
+    if context.control.load(Ordering::Acquire) != 0
+        || context.abort_remaining_files.load(Ordering::Acquire)
+    {
+        return Ok(());
+    }
+
+    let local_path = crate::uploader::validate_upload_path(&context.directory, &entry.path)?;
+    let metadata = tokio::fs::symlink_metadata(&local_path).await?;
+    anyhow::ensure!(
+        !metadata.file_type().is_symlink() && metadata.is_file() && metadata.len() == entry.size,
+        "上传前文件发生变化：{}", entry.path
+    );
+    let hash_path = local_path.clone();
+    let expected_hash = entry.sha256.clone();
+    let actual_hash = tokio::task::spawn_blocking(move ||
+        crate::uploader::compute_file_sha256(&hash_path, None)
+    ).await??;
+    anyhow::ensure!(actual_hash == expected_hash, "上传前文件 SHA-256 已变化：{}", entry.path);
+
+    let current_cloud = context.state.cloud_auth.snapshot(&context.settings.api_url);
+    anyhow::ensure!(
+        current_cloud.logged_in && !current_cloud.locked
+            && current_cloud.session.as_ref().is_some_and(|session| session.id == context.task.owner_id),
+        "上传期间云端账号或准入策略发生变化，已停止后续文件"
+    );
+
+    let key = format!("{}/{}", context.prefix, entry.path);
+    if context.resume_existing_session {
+        let client = context.oss.read().await.clone();
+        if client.object_matches(&key, entry.size, &entry.sha256).await? == Some(true) {
+            persist_file_progress(&context, &entry.path, entry.size);
+            return Ok(());
+        }
+    }
+    if context.control.load(Ordering::Acquire) != 0 {
+        return Ok(());
+    }
+
+    let file_progress = Arc::new(AtomicU64::new(0));
+    let callback_progress = file_progress.clone();
+    let callback_context = context.clone();
+    let callback_path = entry.path.clone();
+    let callback: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |delta| {
+        if callback_context.control.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let current = callback_progress.fetch_add(delta, Ordering::Relaxed)
+            .saturating_add(delta).min(entry.size);
+        persist_file_progress(&callback_context, &callback_path, current);
+    });
+
+    let mut observed_generation = context.sts_generation.load(Ordering::Acquire);
+    let mut retried_after_refresh = false;
+    loop {
+        if context.control.load(Ordering::Acquire) != 0 {
+            return Ok(());
+        }
+        file_progress.store(0, Ordering::Relaxed);
+        persist_file_progress(&context, &entry.path, 0);
+        let client = context.oss.read().await.clone();
+        let result = client.upload_file_with_progress(
+            &local_path,
+            &key,
+            &entry.sha256,
+            &context.checkpoint_dir,
+            12,
+            Some(callback.clone()),
+            None,
+        ).await;
+        match result {
+            Ok(()) => break,
+            Err(error) if crate::oss_transfer::is_sts_expired_error(&error) && !retried_after_refresh => {
+                let _refresh_guard = context.sts_refresh_gate.lock().await;
+                let current_generation = context.sts_generation.load(Ordering::Acquire);
+                if current_generation == observed_generation {
+                    let active = context.state.cloud_auth.snapshot(&context.settings.api_url);
+                    anyhow::ensure!(
+                        active.logged_in && !active.locked
+                            && active.session.as_ref().is_some_and(|session| session.id == context.task.owner_id),
+                        "STS 凭据过期，且当前账号或准入策略已变化，停止自动续权"
+                    );
+                    let refreshed = context.state.cloud_auth.authorize_upload(
+                        &context.settings.api_url,
+                        &context.settings.client_version,
+                        context.authorize_request.clone(),
+                    ).await.context("OSS STS 凭据过期，重新授权失败")?;
+                    anyhow::ensure!(
+                        refreshed.status != "complete"
+                            && refreshed.upload_id == context.auth.upload_id
+                            && refreshed.prefix == context.auth.prefix
+                            && refreshed.bucket == context.auth.bucket
+                            && refreshed.region == context.auth.region
+                            && refreshed.endpoint == context.auth.endpoint,
+                        "STS 续权返回的上传会话与当前任务不一致，拒绝继续"
+                    );
+                    let credentials = refreshed.credentials.as_ref()
+                        .context("STS 续权未返回凭据")?;
+                    anyhow::ensure!(
+                        !credentials.access_key_id.trim().is_empty()
+                            && !credentials.access_key_secret.trim().is_empty()
+                            && !credentials.security_token.trim().is_empty(),
+                        "STS 续权凭据不完整"
+                    );
+                    let refreshed_client = crate::oss_transfer::OssTransferClient::new(
+                        &refreshed.endpoint,
+                        &refreshed.region,
+                        &refreshed.bucket,
+                        credentials,
+                    )?;
+                    *context.oss.write().await = Arc::new(refreshed_client);
+                    context.sts_generation.fetch_add(1, Ordering::AcqRel);
+                }
+                observed_generation = context.sts_generation.load(Ordering::Acquire);
+                retried_after_refresh = true;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    persist_file_progress(&context, &entry.path, entry.size);
+    Ok(())
 }
 
 fn cloud_review_matches_episode(
