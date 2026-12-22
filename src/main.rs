@@ -1058,10 +1058,6 @@ async fn update_upload_task_action(
         _ => return (StatusCode::BAD_REQUEST, Json(ApiError { error: "不支持的上传任务操作".to_owned() })).into_response(),
     };
 
-    let key = upload_control_key(&user.id, &source_id);
-    if let Some(control) = state.upload_controls.lock().await.get(&key) {
-        control.store(match action { "pause" => 1, "cancel" => 2, _ => 0 }, Ordering::Release);
-    }
     task.status = next_status.to_owned();
     task.error_message.clear();
     task.updated_at = chrono::Utc::now().to_rfc3339();
@@ -1070,6 +1066,10 @@ async fn update_upload_task_action(
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError {
             error: format!("更新上传任务失败：{error}"),
         })).into_response();
+    }
+    let key = upload_control_key(&user.id, &source_id);
+    if let Some(control) = state.upload_controls.lock().await.get(&key) {
+        control.store(match action { "pause" => 1, "cancel" => 2, _ => 0 }, Ordering::Release);
     }
     Json(serde_json::json!({ "task": updated, "message": match action {
         "pause" => "任务已暂停，上传断点已保留。",
