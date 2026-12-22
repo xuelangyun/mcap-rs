@@ -712,7 +712,7 @@ async fn enqueue_upload_task(
     if let Err(error) = state.store.upsert_upload_task(&task) {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: format!("保存上传任务失败：{error}") })).into_response();
     }
-    let _ = state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
     (StatusCode::ACCEPTED, Json(serde_json::json!({
         "task": task,
         "reviewId": review.id,
@@ -817,7 +817,7 @@ async fn upload_worker_loop(state: StateData) {
                     eprintln!("恢复上传任务状态失败: {error}");
                     continue;
                 }
-                let _ = state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+                state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
             } else if task.status == "error"
                 && !task.manual_retry_only
                 && (task.retry_at_unix_ms == 0 || task.retry_at_unix_ms <= now_ms)
@@ -832,7 +832,7 @@ async fn upload_worker_loop(state: StateData) {
                     eprintln!("恢复自动重试任务失败: {error}");
                     continue;
                 }
-                let _ = state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+                state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
             }
             if task.status == "queued" && queued.len() < available_slots {
                 queued.push(task);
@@ -890,7 +890,7 @@ async fn upload_worker_loop(state: StateData) {
                             if let Err(save_error) = worker_state.store.upsert_upload_task(&failed) {
                                 eprintln!("保存上传任务失败状态失败: {save_error}");
                             } else {
-                                let _ = worker_state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+                                worker_state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
                             }
                         }
                     }
@@ -931,7 +931,7 @@ async fn execute_upload_task(
     task.error_message.clear();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "queued")? { return Ok(()); }
-    let _ = state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
     flush_pending_review_sync(state).await;
     match state.store.review_sync_status(&user.id, &task.source_id)? {
         Some((status, error)) => anyhow::bail!("质检记录尚未完成云端同步（{status}）：{error}"),
@@ -976,7 +976,7 @@ async fn execute_upload_task(
     task.status = "authorizing".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "preparing")? { return Ok(()); }
-    let _ = state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
     let mut authorize_request = cloud_auth::UploadAuthorizeRequest {
         review_id: review.id.clone(), relative_directory: task.source_id.clone(),
         manifest: cloud_manifest, resume: true, meta, metadata_policy: "cloud-original".to_owned(),
@@ -1066,7 +1066,7 @@ async fn execute_upload_task(
         task.updated_at = chrono::Utc::now().to_rfc3339();
         task.error_message.clear();
         if !state.store.update_upload_task_if_status(&task, "authorizing")? { return Ok(()); }
-    let _ = state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
         return Ok(());
     }
 
@@ -1089,7 +1089,7 @@ async fn execute_upload_task(
     task.status = "uploading".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "authorizing")? { return Ok(()); }
-    let _ = state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
 
     let checkpoint_root = Path::new(state.store.path()).parent().unwrap_or_else(|| Path::new("."))
         .join("mcap-time-upload").join("checkpoints");
@@ -1191,7 +1191,7 @@ async fn execute_upload_task(
     task.progress = 1.0;
     task.updated_at = chrono::Utc::now().to_rfc3339();
     let _ = state.store.update_upload_task_progress(&task)?;
-    let _ = state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
     let _ = state.cloud_auth.report_upload_progress(
         &settings.api_url,
         &settings.client_version,
@@ -1218,7 +1218,7 @@ async fn execute_upload_task(
     task.transferred_bytes = total_bytes;
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "uploading")? { return Ok(()); }
-    let _ = state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
 
     let current_cloud = state.cloud_auth.snapshot(&settings.api_url);
     anyhow::ensure!(current_cloud.logged_in && !current_cloud.locked
@@ -1228,7 +1228,7 @@ async fn execute_upload_task(
     task.status = "completing".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "verifying")? { return Ok(()); }
-    let _ = state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
     let completed = state.cloud_auth.complete_upload(&settings.api_url, &settings.client_version,
         &auth.upload_id, auth.resumed).await?;
     anyhow::ensure!(completed.ok, "云端未确认上传完成");
@@ -1242,7 +1242,7 @@ async fn execute_upload_task(
     task.error_message.clear();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "completing")? { return Ok(()); }
-    let _ = state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
     let _ = state.cloud_auth.report_upload_progress(&settings.api_url, &settings.client_version,
         cloud_auth::UploadProgressReport {
             source_id: task.source_id.clone(), upload_id: auth.upload_id,
@@ -1305,7 +1305,7 @@ async fn update_upload_task_action(
     if let Some(control) = state.upload_controls.lock().await.get(&key) {
         control.store(match action { "pause" => 1, "cancel" => 2, _ => 0 }, Ordering::Release);
     }
-    let _ = state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
     let updated = state.store.load_upload_tasks(&user.id).ok()
         .and_then(|tasks| tasks.into_iter().find(|task| task.source_id == source_id));
     Json(serde_json::json!({ "task": updated, "status": next_status, "message": match action {
@@ -1367,11 +1367,8 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
     let receiver = state.upload_events.subscribe();
     let stream = futures_util::stream::unfold((state, receiver, owner_id, true), |(state, mut receiver, owner_id, initial)| async move {
         if !initial {
-            loop {
-                match receiver.changed().await {
-                    Ok(()) => break,
-                    Err(_) => return None,
-                }
+            if receiver.changed().await.is_err() {
+                return None;
             }
         }
         let settings = state.upload_settings.get();
@@ -1569,7 +1566,7 @@ fn persist_file_progress(
     };
     progress_task.updated_at = chrono::Utc::now().to_rfc3339();
     if context.state.store.update_upload_task_progress(&progress_task).is_ok() {
-        let _ = context.state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+        context.state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
     }
 }
 
