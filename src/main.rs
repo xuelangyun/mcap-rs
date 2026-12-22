@@ -932,13 +932,17 @@ async fn execute_upload_task(
             && current_cloud.session.as_ref().is_some_and(|session| session.id == task.owner_id),
             "上传期间云端账号或准入策略发生变化，已停止后续文件");
         let key = format!("{prefix}/{}", entry.path);
-        if resume_existing_session && oss.object_matches(&key, entry.size, &entry.sha256).await? == Some(true) {
+        let remote_matches = if resume_existing_session {
+            oss.object_matches(&key, entry.size, &entry.sha256).await? == Some(true)
+        } else { false };
+        if control.load(Ordering::Acquire) != 0 { return Ok(()); }
+        if remote_matches {
             completed_before = completed_before.saturating_add(entry.size);
             task.transferred_bytes = completed_before as i64;
             task.progress = if total_bytes > 0 { completed_before as f64 / total_bytes as f64 } else { 1.0 };
             task.current_file = entry.path.clone();
             task.updated_at = chrono::Utc::now().to_rfc3339();
-            state.store.upsert_upload_task(&task)?;
+            let _ = state.store.update_upload_task_progress(&task)?;
             continue;
         }
         let mut refreshed_sts = false;
@@ -1113,7 +1117,7 @@ async fn update_upload_task_action(
     let next_status = match action {
         "pause" if matches!(task.status.as_str(), "queued" | "preparing" | "authorizing" | "uploading" | "verifying") => "paused",
         "resume" if task.status == "paused" => "queued",
-        "cancel" if !matches!(task.status.as_str(), "completed" | "cancelled") => "cancelled",
+        "cancel" if !matches!(task.status.as_str(), "completed" | "completing" | "cancelled") => "cancelled",
         "pause" => return (StatusCode::CONFLICT, Json(ApiError { error: "当前任务状态不支持暂停".to_owned() })).into_response(),
         "resume" => return (StatusCode::CONFLICT, Json(ApiError { error: "只有已暂停任务可以恢复".to_owned() })).into_response(),
         "cancel" => return (StatusCode::CONFLICT, Json(ApiError { error: "当前任务不能取消".to_owned() })).into_response(),
