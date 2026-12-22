@@ -16,6 +16,7 @@
   let snapshot = null;
   let busy = false;
   let uploadTasks = new Map();
+  let loadingTasks = false;
   const reviewStartedAt = new Map();
 
   function showNotice(message) {
@@ -234,6 +235,8 @@
   }
 
   async function loadUploadTasks() {
+    if (loadingTasks || document.hidden) return;
+    loadingTasks = true;
     try {
       const response = await fetch("/api/upload/tasks", { cache: "no-store" });
       if (response.status === 401) {
@@ -247,6 +250,8 @@
       render();
     } catch (error) {
       showError("读取上传任务失败：" + error.message);
+    } finally {
+      loadingTasks = false;
     }
   }
 
@@ -360,6 +365,9 @@
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) loadUploadTasks();
   });
+  window.setInterval(() => {
+    if (!document.hidden) loadUploadTasks();
+  }, 2500);
   el.scan.addEventListener("click", scan);
   el.root.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
