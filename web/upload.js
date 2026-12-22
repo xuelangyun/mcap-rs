@@ -384,9 +384,8 @@
     }
   });
   uploadEvents.addEventListener("error", () => {
-    // EventSource automatically reconnects; refresh once while disconnected
-    // so the UI does not remain stale during a transient network interruption.
-    loadUploadTasks();
+    // EventSource reconnects automatically and receives a fresh initial snapshot.
+    // Avoid turning transient disconnects into a repeated polling fallback.
   });
   el.scan.addEventListener("click", scan);
   el.root.addEventListener("keydown", (event) => {
