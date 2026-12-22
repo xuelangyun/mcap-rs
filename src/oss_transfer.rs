@@ -167,6 +167,12 @@ impl UploadCheckpoint {
     }
 
     pub fn validate_parts(&self) -> Result<()> {
+        // Checkpoint files are local, durable state and may be truncated or
+        // manually edited. Reject invalid divisors before div_ceil to avoid
+        // panicking the upload worker while recovering a task.
+        if self.part_size == 0 {
+            bail!("OSS checkpoint 分片大小不能为 0");
+        }
         let part_count = self.file_size.div_ceil(self.part_size);
         for (&number, part) in &self.completed_parts {
             if number == 0 || number != part.part_number || number as u64 > part_count {
@@ -317,6 +323,22 @@ mod tests {
         assert!(is_sts_expired_error(&anyhow::anyhow!("InvalidSecurityToken")));
         assert!(is_sts_expired_error(&anyhow::anyhow!("InvalidAccessKeyId")));
         assert!(!is_sts_expired_error(&anyhow::anyhow!("RequestTimeout")));
+    }
+
+    #[test]
+    fn rejects_zero_part_size_checkpoint_without_panicking() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("record.mcap");
+        fs::write(&source, b"data").unwrap();
+        let mut checkpoint =
+            UploadCheckpoint::new(&source, "bucket", "key", "upload-1", 4).unwrap();
+        checkpoint.part_size = 0;
+        assert!(checkpoint.validate_parts().is_err());
+
+        let path = temp.path().join("invalid-checkpoint.json");
+        fs::write(&path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        assert!(load_checkpoint(&path).is_err());
+        assert!(save_checkpoint(&path, &checkpoint).is_err());
     }
 
     #[test]
