@@ -116,6 +116,27 @@ fn upload_event_journal_since(state: &StateData, cursor: u64) -> (u64, Option<u6
     journal.since(cursor)
 }
 
+fn collect_upload_dirty_ids(
+    entries: &[UploadEventEntry],
+    owner_id: &str,
+) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+    let mut patch_ids = std::collections::HashSet::new();
+    let mut progress_ids = std::collections::HashSet::new();
+    for entry in entries.iter().filter(|entry| entry.owner_id == owner_id) {
+        match entry.kind {
+            UploadEventKind::Patch => {
+                patch_ids.insert(entry.source_id.clone());
+                progress_ids.remove(&entry.source_id);
+            }
+            UploadEventKind::Progress if !patch_ids.contains(&entry.source_id) => {
+                progress_ids.insert(entry.source_id.clone());
+            }
+            UploadEventKind::Progress => {}
+        }
+    }
+    (patch_ids, progress_ids)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Config {
@@ -1511,20 +1532,7 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
                     (state, receiver, owner_id, false, cursor, auth_check, last_emit, pending)));
             }
 
-            let mut patch_ids = std::collections::HashSet::<String>::new();
-            let mut progress_ids = std::collections::HashSet::<String>::new();
-            for entry in entries.iter().filter(|entry| entry.owner_id == owner_id) {
-                match entry.kind {
-                    UploadEventKind::Patch => {
-                        patch_ids.insert(entry.source_id.clone());
-                        progress_ids.remove(&entry.source_id);
-                    }
-                    UploadEventKind::Progress if !patch_ids.contains(&entry.source_id) => {
-                        progress_ids.insert(entry.source_id.clone());
-                    }
-                    UploadEventKind::Progress => {}
-                }
-            }
+            let (patch_ids, progress_ids) = collect_upload_dirty_ids(&entries, &owner_id);
             let previous_cursor = cursor;
             let mut requested_ids = patch_ids.iter().chain(progress_ids.iter()).cloned().collect::<Vec<_>>();
             requested_ids.sort_unstable();
@@ -3357,6 +3365,34 @@ mod upload_event_journal_tests {
         assert_eq!(client_one.2.len(), 2);
         assert_eq!(client_two.2.len(), 2);
         assert_eq!(journal.since(1).2[0].owner_id, "account-b");
+    }
+
+    #[test]
+    fn patch_supersedes_progress_and_events_are_owner_scoped() {
+        let entries = vec![
+            UploadEventEntry {
+                version: 1, owner_id: "account-a".into(), source_id: "task-1".into(),
+                kind: UploadEventKind::Progress,
+            },
+            UploadEventEntry {
+                version: 2, owner_id: "account-b".into(), source_id: "task-2".into(),
+                kind: UploadEventKind::Patch,
+            },
+            UploadEventEntry {
+                version: 3, owner_id: "account-a".into(), source_id: "task-1".into(),
+                kind: UploadEventKind::Patch,
+            },
+            UploadEventEntry {
+                version: 4, owner_id: "account-a".into(), source_id: "task-3".into(),
+                kind: UploadEventKind::Progress,
+            },
+        ];
+        let (patches, progress) = collect_upload_dirty_ids(&entries, "account-a");
+        assert_eq!(patches, ["task-1".to_owned()].into_iter().collect());
+        assert_eq!(progress, ["task-3".to_owned()].into_iter().collect());
+        let (other_patches, other_progress) = collect_upload_dirty_ids(&entries, "account-b");
+        assert_eq!(other_patches, ["task-2".to_owned()].into_iter().collect());
+        assert!(other_progress.is_empty());
     }
 
     #[test]
