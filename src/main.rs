@@ -920,7 +920,7 @@ async fn execute_upload_task(
             progress_task.transferred_bytes = current as i64;
             progress_task.progress = if total > 0 { current as f64 / total as f64 } else { 0.0 };
             progress_task.updated_at = chrono::Utc::now().to_rfc3339();
-            let _ = progress_store.upsert_upload_task(&progress_task);
+            let _ = progress_store.update_upload_task_progress(&progress_task);
         });
         let current_cloud = state.cloud_auth.snapshot(&settings.api_url);
         anyhow::ensure!(current_cloud.logged_in && !current_cloud.locked
@@ -1008,7 +1008,7 @@ async fn execute_upload_task(
         task.progress = if total_bytes > 0 { completed_before as f64 / total_bytes as f64 } else { 1.0 };
         task.current_file = entry.path.clone();
         task.updated_at = chrono::Utc::now().to_rfc3339();
-        state.store.upsert_upload_task(&task)?;
+        let _ = state.store.update_upload_task_progress(&task)?;
         // Keep the cloud-side task view in sync at file boundaries. Multipart
         // callbacks are intentionally local-only to avoid one HTTP request per part.
         let _ = state.cloud_auth.report_upload_progress(
