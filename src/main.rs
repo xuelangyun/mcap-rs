@@ -29,7 +29,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Component, Path, PathBuf},
     process::Command,
     sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}},
@@ -1367,8 +1367,23 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
     let receiver = state.upload_events.subscribe();
     let auth_check = tokio::time::interval(Duration::from_secs(5));
     let stream = futures_util::stream::unfold(
-        (state, receiver, owner_id, true, auth_check, tokio::time::Instant::now()),
-        |(state, mut receiver, owner_id, initial, mut auth_check, mut last_emit)| async move {
+        (
+            state,
+            receiver,
+            owner_id,
+            true,
+            auth_check,
+            tokio::time::Instant::now(),
+            HashMap::<String, store::UploadTaskRecord>::new(),
+            VecDeque::<Event>::new(),
+        ),
+        |(state, mut receiver, owner_id, initial, mut auth_check, mut last_emit, mut previous, mut pending)| async move {
+            if let Some(event) = pending.pop_front() {
+                return Some((
+                    Ok::<Event, std::convert::Infallible>(event),
+                    (state, receiver, owner_id, initial, auth_check, last_emit, previous, pending),
+                ));
+            }
             if !initial {
                 loop {
                     tokio::select! {
@@ -1389,8 +1404,7 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
                         }
                     }
                 }
-                // Match Go's 500ms update cadence. Further changes during this
-                // window are coalesced by watch and included in the same snapshot.
+                // Coalesce frequent part-progress updates at the same cadence as Go.
                 let remaining = Duration::from_millis(500).saturating_sub(last_emit.elapsed());
                 if !remaining.is_zero() {
                     tokio::time::sleep(remaining).await;
@@ -1399,17 +1413,113 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
             let _ = *receiver.borrow_and_update();
             let settings = state.upload_settings.get();
             let cloud = state.cloud_auth.snapshot(&settings.api_url);
-            if !cloud.logged_in || cloud.session.as_ref().is_none_or(|session| session.id != owner_id) { return None; }
-            let payload = match state.store.load_upload_tasks(&owner_id) {
-                Ok(tasks) => serde_json::json!({ "tasks": tasks, "ownerId": owner_id }),
-                Err(error) => serde_json::json!({ "error": format!("读取上传任务状态失败: {error}") }),
+            if !cloud.logged_in || cloud.session.as_ref().is_none_or(|session| session.id != owner_id) {
+                return None;
+            }
+
+            let tasks = match state.store.load_upload_tasks(&owner_id) {
+                Ok(tasks) => tasks,
+                Err(error) => {
+                    let event = Event::default()
+                        .event("tasks")
+                        .data(serde_json::json!({ "error": format!("读取上传任务状态失败: {error}") }).to_string());
+                    last_emit = tokio::time::Instant::now();
+                    return Some((
+                        Ok::<Event, std::convert::Infallible>(event),
+                        (state, receiver, owner_id, false, auth_check, last_emit, previous, pending),
+                    ));
+                }
             };
-            let event = Event::default().event("tasks").data(payload.to_string());
+            let current: HashMap<String, store::UploadTaskRecord> = tasks
+                .iter()
+                .cloned()
+                .map(|task| (task.source_id.clone(), task))
+                .collect();
+
+            if initial {
+                let event = Event::default()
+                    .event("tasks")
+                    .data(serde_json::json!({ "tasks": tasks, "ownerId": owner_id }).to_string());
+                previous = current;
+                last_emit = tokio::time::Instant::now();
+                return Some((
+                    Ok::<Event, std::convert::Infallible>(event),
+                    (state, receiver, owner_id, false, auth_check, last_emit, previous, pending),
+                ));
+            }
+
+            let mut changed_tasks = Vec::new();
+            let mut active_progress = Vec::new();
+            for task in &tasks {
+                let Some(old) = previous.get(&task.source_id) else {
+                    changed_tasks.push(task.clone());
+                    continue;
+                };
+                let structural_changed =
+                    old.episode_id != task.episode_id
+                    || old.status != task.status
+                    || old.upload_id != task.upload_id
+                    || old.prefix != task.prefix
+                    || old.part_size != task.part_size
+                    || old.part_count != task.part_count
+                    || old.part_parallel != task.part_parallel
+                    || old.error_message != task.error_message
+                    || old.recovery_note != task.recovery_note
+                    || old.retry_at_unix_ms != task.retry_at_unix_ms
+                    || old.retry_count != task.retry_count
+                    || old.manual_retry_only != task.manual_retry_only
+                    || old.completed_at != task.completed_at;
+                if structural_changed {
+                    changed_tasks.push(task.clone());
+                    continue;
+                }
+                let progress_changed =
+                    old.progress != task.progress
+                    || old.transferred_bytes != task.transferred_bytes
+                    || old.total_bytes != task.total_bytes
+                    || old.speed_bytes_per_sec != task.speed_bytes_per_sec
+                    || old.current_file != task.current_file;
+                if progress_changed && matches!(
+                    task.status.as_str(),
+                    "preparing" | "authorizing" | "uploading" | "verifying" | "completing"
+                ) {
+                    active_progress.push(serde_json::json!({
+                        "sourceId": task.source_id,
+                        "status": task.status,
+                        "progress": task.progress,
+                        "transferredBytes": task.transferred_bytes,
+                        "totalBytes": task.total_bytes,
+                        "speedBytesPerSec": task.speed_bytes_per_sec,
+                        "currentFile": task.current_file,
+                    }));
+                }
+            }
+            let removed: Vec<String> = previous.keys()
+                .filter(|id| !current.contains_key(*id))
+                .cloned()
+                .collect();
+            if !changed_tasks.is_empty() || !removed.is_empty() {
+                pending.push_back(Event::default().event("patch").data(
+                    serde_json::json!({ "tasks": changed_tasks, "removed": removed }).to_string()
+                ));
+            }
+            if !active_progress.is_empty() {
+                pending.push_back(Event::default().event("progress").data(
+                    serde_json::json!({ "activeTasks": active_progress }).to_string()
+                ));
+            }
+            previous = current;
             last_emit = tokio::time::Instant::now();
-            Some((Ok::<Event, std::convert::Infallible>(event), (state, receiver, owner_id, false, auth_check, last_emit)))
+            let event = pending.pop_front()?;
+            Some((
+                Ok::<Event, std::convert::Infallible>(event),
+                (state, receiver, owner_id, false, auth_check, last_emit, previous, pending),
+            ))
         },
     );
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")).into_response()
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+        .into_response()
 }
 async fn get_upload_state(State(state): State<StateData>) -> impl IntoResponse {
     let settings = state.upload_settings.get();
