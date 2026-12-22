@@ -1418,7 +1418,9 @@ async fn upload_manifest_entry(
     let Some(_file_slot) = context.file_limiter.acquire_or_cancel(&context.control).await else {
         return Ok(());
     };
-    if context.abort_remaining_files.load(Ordering::Acquire) {
+    if context.control.load(Ordering::Acquire) != 0
+        || context.abort_remaining_files.load(Ordering::Acquire)
+    {
         return Ok(());
     }
 
