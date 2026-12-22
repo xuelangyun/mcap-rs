@@ -1366,38 +1366,49 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
     let owner_id = user.id;
     let receiver = state.upload_events.subscribe();
     let auth_check = tokio::time::interval(Duration::from_secs(5));
-    let stream = futures_util::stream::unfold((state, receiver, owner_id, true, auth_check), |(state, mut receiver, owner_id, initial, mut auth_check)| async move {
-        if !initial {
-            loop {
-                tokio::select! {
-                    changed = receiver.changed() => {
-                        if changed.is_err() {
-                            return None;
+    let stream = futures_util::stream::unfold(
+        (state, receiver, owner_id, true, auth_check, tokio::time::Instant::now()),
+        |(state, mut receiver, owner_id, initial, mut auth_check, mut last_emit)| async move {
+            if !initial {
+                loop {
+                    tokio::select! {
+                        changed = receiver.changed() => {
+                            if changed.is_err() {
+                                return None;
+                            }
+                            break;
                         }
-                        break;
-                    }
-                    _ = auth_check.tick() => {
-                        let settings = state.upload_settings.get();
-                        let cloud = state.cloud_auth.snapshot(&settings.api_url);
-                        if !cloud.logged_in
-                            || cloud.session.as_ref().is_none_or(|session| session.id != owner_id)
-                        {
-                            return None;
+                        _ = auth_check.tick() => {
+                            let settings = state.upload_settings.get();
+                            let cloud = state.cloud_auth.snapshot(&settings.api_url);
+                            if !cloud.logged_in
+                                || cloud.session.as_ref().is_none_or(|session| session.id != owner_id)
+                            {
+                                return None;
+                            }
                         }
                     }
                 }
+                // Match Go's 500ms update cadence. Further changes during this
+                // window are coalesced by watch and included in the same snapshot.
+                let remaining = Duration::from_millis(500).saturating_sub(last_emit.elapsed());
+                if !remaining.is_zero() {
+                    tokio::time::sleep(remaining).await;
+                }
             }
-        }
-        let settings = state.upload_settings.get();
-        let cloud = state.cloud_auth.snapshot(&settings.api_url);
-        if !cloud.logged_in || cloud.session.as_ref().is_none_or(|session| session.id != owner_id) { return None; }
-        let payload = match state.store.load_upload_tasks(&owner_id) {
-            Ok(tasks) => serde_json::json!({ "tasks": tasks, "ownerId": owner_id }),
-            Err(error) => serde_json::json!({ "error": format!("读取上传任务状态失败: {error}") }),
-        };
-        let event = Event::default().event("tasks").data(payload.to_string());
-        Some((Ok::<Event, std::convert::Infallible>(event), (state, receiver, owner_id, false, auth_check)))
-    });
+            let _ = *receiver.borrow_and_update();
+            let settings = state.upload_settings.get();
+            let cloud = state.cloud_auth.snapshot(&settings.api_url);
+            if !cloud.logged_in || cloud.session.as_ref().is_none_or(|session| session.id != owner_id) { return None; }
+            let payload = match state.store.load_upload_tasks(&owner_id) {
+                Ok(tasks) => serde_json::json!({ "tasks": tasks, "ownerId": owner_id }),
+                Err(error) => serde_json::json!({ "error": format!("读取上传任务状态失败: {error}") }),
+            };
+            let event = Event::default().event("tasks").data(payload.to_string());
+            last_emit = tokio::time::Instant::now();
+            Some((Ok::<Event, std::convert::Infallible>(event), (state, receiver, owner_id, false, auth_check, last_emit)))
+        },
+    );
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")).into_response()
 }
 async fn get_upload_state(State(state): State<StateData>) -> impl IntoResponse {
