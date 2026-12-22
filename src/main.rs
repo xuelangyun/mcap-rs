@@ -2724,6 +2724,27 @@ mod tests {
 
 
     #[tokio::test]
+    async fn dynamic_file_limiter_wait_can_be_cancelled() {
+        let limiter = Arc::new(DynamicFileLimiter::new(1));
+        let held = limiter.acquire().await;
+        let control = Arc::new(AtomicU64::new(0));
+        let waiting_limiter = limiter.clone();
+        let waiting_control = control.clone();
+        let waiting = tokio::spawn(async move {
+            waiting_limiter.acquire_or_cancel(&waiting_control).await
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        control.store(1, Ordering::Release);
+        let result = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await.expect("cancelled limiter wait should return promptly")
+            .expect("wait task should not panic");
+        assert!(result.is_none());
+        assert_eq!(limiter.snapshot(), (1, 1));
+        drop(held);
+    }
+
+    #[tokio::test]
     async fn dynamic_file_limiter_applies_limit_changes_without_restarting_uploads() {
         let limiter = Arc::new(DynamicFileLimiter::new(2));
         let first = limiter.acquire().await;
