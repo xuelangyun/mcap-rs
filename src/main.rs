@@ -607,7 +607,7 @@ async fn enqueue_upload_task(
     let settings = state.upload_settings.get();
     let cloud = cloud_snapshot_with_review_counts(&state, &settings.api_url);
     let Some(user) = cloud.session.filter(|_| cloud.logged_in) else {
-        return (StatusCode::UNAUTHORIZED, Json(ApiError { error: "请先登录云端账号".to_owned() })).into_response();
+        return StatusCode::NO_CONTENT.into_response();
     };
     if cloud.locked {
         return (StatusCode::FORBIDDEN, Json(ApiError { error: cloud.lock_reason })).into_response();
