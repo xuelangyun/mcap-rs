@@ -1107,42 +1107,40 @@ async fn update_upload_task_action(
             error: "缺少数据条目 ID".to_owned(),
         })).into_response();
     }
-    let mut tasks = match state.store.load_upload_tasks(&user.id) {
-        Ok(tasks) => tasks,
+    let updated_at = chrono::Utc::now().to_rfc3339();
+    let Some(next_status) = (match state.store.control_upload_task_status(
+        &user.id, &source_id, action, &updated_at,
+    ) {
+        Ok(status) => status,
         Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError {
-            error: format!("读取上传任务失败：{error}"),
-        })).into_response(),
-    };
-    let Some(task) = tasks.iter_mut().find(|task| task.source_id == source_id) else {
-        return (StatusCode::NOT_FOUND, Json(ApiError {
-            error: "上传队列中不存在该任务".to_owned(),
-        })).into_response();
-    };
-
-    let next_status = match action {
-        "pause" if matches!(task.status.as_str(), "queued" | "preparing" | "authorizing" | "uploading" | "verifying") => "paused",
-        "resume" if task.status == "paused" => "queued",
-        "cancel" if !matches!(task.status.as_str(), "completed" | "completing" | "cancelled") => "cancelled",
-        "pause" => return (StatusCode::CONFLICT, Json(ApiError { error: "当前任务状态不支持暂停".to_owned() })).into_response(),
-        "resume" => return (StatusCode::CONFLICT, Json(ApiError { error: "只有已暂停任务可以恢复".to_owned() })).into_response(),
-        "cancel" => return (StatusCode::CONFLICT, Json(ApiError { error: "当前任务不能取消".to_owned() })).into_response(),
-        _ => return (StatusCode::BAD_REQUEST, Json(ApiError { error: "不支持的上传任务操作".to_owned() })).into_response(),
-    };
-
-    task.status = next_status.to_owned();
-    task.error_message.clear();
-    task.updated_at = chrono::Utc::now().to_rfc3339();
-    let updated = task.clone();
-    if let Err(error) = state.store.upsert_upload_task(&updated) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError {
             error: format!("更新上传任务失败：{error}"),
-        })).into_response();
-    }
+        })).into_response(),
+    }) else {
+        let exists = state.store.load_upload_tasks(&user.id).ok()
+            .is_some_and(|tasks| tasks.iter().any(|task| task.source_id == source_id));
+        return if exists {
+            (StatusCode::CONFLICT, Json(ApiError {
+                error: match action {
+                    "pause" => "当前任务状态不支持暂停",
+                    "resume" => "只有已暂停任务可以恢复",
+                    "cancel" => "当前任务不能取消",
+                    _ => "不支持的上传任务操作",
+                }.to_owned(),
+            })).into_response()
+        } else {
+            (StatusCode::NOT_FOUND, Json(ApiError {
+                error: "上传队列中不存在该任务".to_owned(),
+            })).into_response()
+        };
+    };
+
     let key = upload_control_key(&user.id, &source_id);
     if let Some(control) = state.upload_controls.lock().await.get(&key) {
         control.store(match action { "pause" => 1, "cancel" => 2, _ => 0 }, Ordering::Release);
     }
-    Json(serde_json::json!({ "task": updated, "message": match action {
+    let updated = state.store.load_upload_tasks(&user.id).ok()
+        .and_then(|tasks| tasks.into_iter().find(|task| task.source_id == source_id));
+    Json(serde_json::json!({ "task": updated, "status": next_status, "message": match action {
         "pause" => "任务已暂停，上传断点已保留。",
         "resume" => "任务已恢复到上传队列。",
         "cancel" => "任务已取消。",
