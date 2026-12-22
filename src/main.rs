@@ -1510,7 +1510,8 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
             }
             previous = current;
             last_emit = tokio::time::Instant::now();
-            let event = pending.pop_front()?;
+            let event = pending.pop_front()
+                .unwrap_or_else(|| Event::default().event("noop").data("{}"));
             Some((
                 Ok::<Event, std::convert::Infallible>(event),
                 (state, receiver, owner_id, false, auth_check, last_emit, previous, pending),
