@@ -670,6 +670,68 @@ impl Store {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
+    /// Loads only the requested tasks for one owner. The composite primary key
+    /// (owner_id, source_id) makes each lookup index-backed.
+    pub fn load_upload_tasks_by_ids(
+        &self,
+        owner_id: &str,
+        source_ids: &[String],
+    ) -> Result<Vec<UploadTaskRecord>> {
+        if owner_id.trim().is_empty() || source_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let mut result = Vec::with_capacity(source_ids.len());
+        // Stay below SQLite's conservative 999 bind-parameter limit.
+        for chunk in source_ids.chunks(500) {
+            let placeholders = (0..chunk.len())
+                .map(|index| format!("?{}", index + 2))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT owner_id, source_id, episode_id, status, upload_id, prefix,
+                        progress, transferred_bytes, total_bytes, speed_bytes_per_sec,
+                        current_file, part_size, part_count, part_parallel,
+                        error_message, recovery_note, retry_at_unix_ms, retry_count,
+                        manual_retry_only, completed_at, updated_at
+                 FROM upload_tasks
+                 WHERE owner_id=?1 AND source_id IN ({placeholders})"
+            );
+            let mut values = Vec::with_capacity(chunk.len() + 1);
+            values.push(rusqlite::types::Value::Text(owner_id.trim().to_owned()));
+            values.extend(chunk.iter().cloned().map(rusqlite::types::Value::Text));
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                Ok(UploadTaskRecord {
+                    owner_id: row.get(0)?,
+                    source_id: row.get(1)?,
+                    episode_id: row.get(2)?,
+                    status: row.get(3)?,
+                    upload_id: row.get(4)?,
+                    prefix: row.get(5)?,
+                    progress: row.get(6)?,
+                    transferred_bytes: row.get(7)?,
+                    total_bytes: row.get(8)?,
+                    speed_bytes_per_sec: row.get(9)?,
+                    current_file: row.get(10)?,
+                    part_size: row.get(11)?,
+                    part_count: row.get(12)?,
+                    part_parallel: row.get(13)?,
+                    error_message: row.get(14)?,
+                    recovery_note: row.get(15)?,
+                    retry_at_unix_ms: row.get(16)?,
+                    retry_count: row.get(17)?,
+                    manual_retry_only: row.get::<_, i64>(18)? != 0,
+                    completed_at: row.get(19)?,
+                    updated_at: row.get(20)?,
+                })
+            })?;
+            result.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        Ok(result)
+    }
+
     pub fn upsert_upload_task(&self, task: &UploadTaskRecord) -> Result<()> {
         if task.owner_id.trim().is_empty() || task.source_id.trim().is_empty() {
             anyhow::bail!("上传任务必须包含账号 ID 和数据 ID");
