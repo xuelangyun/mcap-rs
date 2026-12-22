@@ -133,9 +133,31 @@
       enqueue.disabled = busy || item.status !== "pass" || item.uploaded || Boolean(item.error)
         || Boolean(task && ["queued", "preparing", "authorizing", "uploading", "verifying", "completing", "completed", "paused"].includes(task.status));
       enqueue.addEventListener("click", () => enqueueUpload(item, enqueue));
+      actions.append(play, enqueue);
+      if (task && ["queued", "preparing", "authorizing", "uploading", "verifying"].includes(task.status)) {
+        const pause = document.createElement("button");
+        pause.type = "button";
+        pause.className = "btn btn-secondary btn-sm";
+        pause.textContent = "暂停";
+        pause.addEventListener("click", () => uploadTaskAction(item.id, "pause", pause));
+        actions.append(pause);
+      } else if (task && task.status === "paused") {
+        const resume = document.createElement("button");
+        resume.type = "button";
+        resume.className = "btn btn-secondary btn-sm";
+        resume.textContent = "恢复";
+        resume.addEventListener("click", () => uploadTaskAction(item.id, "resume", resume));
+        actions.append(resume);
+      }
+      if (task && !["completed", "cancelled"].includes(task.status)) {
+        const cancel = document.createElement("button");
+        cancel.type = "button";
+        cancel.className = "btn btn-ghost btn-sm";
+        cancel.textContent = "取消上传";
+        cancel.addEventListener("click", () => uploadTaskAction(item.id, "cancel", cancel));
+        actions.append(cancel);
+      }
       actions.append(
-        play,
-        enqueue,
         button("合格", "pass", item),
         button("不合格", "fail", item),
         button("撤销质检", "pending", item)
@@ -225,6 +247,22 @@
       render();
     } catch (error) {
       showError("读取上传任务失败：" + error.message);
+    }
+  }
+
+  async function uploadTaskAction(sourceId, action, button) {
+    if (!sourceId || button.disabled) return;
+    const labels = { pause: "暂停", resume: "恢复", cancel: "取消" };
+    if (action === "cancel" && !window.confirm("确定取消该上传任务？已上传的分片断点会保留。")) return;
+    button.disabled = true;
+    try {
+      const result = await request("/api/upload/" + action, { sourceId });
+      showNotice(result.message || "上传任务状态已更新。");
+      await loadUploadTasks();
+    } catch (error) {
+      showError(error.message);
+      button.disabled = false;
+      button.textContent = labels[action] || "重试";
     }
   }
 
