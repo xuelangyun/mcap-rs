@@ -673,19 +673,6 @@ impl OssTransferClient {
         }
         let file_size = before.len();
 
-        // A previous process may have completed the OSS request but crashed
-        // before deleting its local checkpoint. Confirm the final object first
-        // so recovery does not create a second multipart session and retransmit
-        // every part.
-        if self.object_matches(key, file_size, sha256).await? == Some(true) {
-            let checkpoint_file = checkpoint_path(checkpoint_dir, local_path, key)?;
-            remove_checkpoint(&checkpoint_file)?;
-            if let Some(callback) = &on_progress {
-                callback(file_size);
-            }
-            return Ok(());
-        }
-
         if file_size < crate::uploader::MULTIPART_THRESHOLD {
             let mut file = tokio::fs::File::open(local_path)
                 .await
@@ -713,13 +700,26 @@ impl OssTransferClient {
             return Ok(());
         }
 
+        // Only resumed multipart transfers need this extra HEAD request. A
+        // checkpoint can remain when CompleteMultipartUpload succeeded but the
+        // process exited before local cleanup; verify it before retransmitting.
+        let checkpoint_file = checkpoint_path(checkpoint_dir, local_path, key)?;
+        if checkpoint_file.exists()
+            && self.object_matches(key, file_size, sha256).await? == Some(true)
+        {
+            remove_checkpoint(&checkpoint_file)?;
+            if let Some(callback) = &on_progress {
+                callback(file_size);
+            }
+            return Ok(());
+        }
+
         let plan = build_upload_part_plan(file_size, parallel_limit);
         if plan.part_size == 0 || plan.part_count == 0 || plan.parallel == 0 {
             bail!("OSS Multipart 分片计划无效");
         }
         fs::create_dir_all(checkpoint_dir)
             .with_context(|| format!("创建 OSS checkpoint 目录失败: {}", checkpoint_dir.display()))?;
-        let checkpoint_file = checkpoint_path(checkpoint_dir, local_path, key)?;
         let mut checkpoint = if checkpoint_file.exists() {
             let loaded = load_checkpoint(&checkpoint_file)?;
             loaded.validate(local_path, &self.bucket, key, plan.part_size)?;
