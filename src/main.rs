@@ -77,31 +77,43 @@ struct UploadEventJournal {
     entries: VecDeque<UploadEventEntry>,
 }
 
+impl UploadEventJournal {
+    fn push(&mut self, owner_id: &str, source_id: &str, kind: UploadEventKind) -> u64 {
+        self.version = self.version.wrapping_add(1);
+        let version = self.version;
+        self.entries.push_back(UploadEventEntry {
+            version, owner_id: owner_id.to_owned(), source_id: source_id.to_owned(), kind,
+        });
+        while self.entries.len() > UPLOAD_EVENT_JOURNAL_CAPACITY {
+            self.entries.pop_front();
+        }
+        version
+    }
+
+    fn since(&self, cursor: u64) -> (u64, Option<u64>, Vec<UploadEventEntry>) {
+        (
+            self.version,
+            self.entries.front().map(|entry| entry.version),
+            self.entries.iter().filter(|entry| entry.version > cursor).cloned().collect(),
+        )
+    }
+}
+
 const UPLOAD_EVENT_JOURNAL_CAPACITY: usize = 16_384;
 
 fn notify_upload_task(state: &StateData, owner_id: &str, source_id: &str, kind: UploadEventKind) {
     if owner_id.is_empty() || source_id.is_empty() { return; }
     let mut journal = state.upload_event_journal.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    journal.version = journal.version.wrapping_add(1);
-    let version = journal.version;
-    journal.entries.push_back(UploadEventEntry {
-        version, owner_id: owner_id.to_owned(), source_id: source_id.to_owned(), kind,
-    });
-    while journal.entries.len() > UPLOAD_EVENT_JOURNAL_CAPACITY {
-        journal.entries.pop_front();
-    }
+    let version = journal.push(owner_id, source_id, kind);
+    // Keep the journal and wake-up version ordered under the same lock.
     state.upload_events.send_modify(|current| *current = version);
 }
 
 fn upload_event_journal_since(state: &StateData, cursor: u64) -> (u64, Option<u64>, Vec<UploadEventEntry>) {
     let journal = state.upload_event_journal.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    (
-        journal.version,
-        journal.entries.front().map(|entry| entry.version),
-        journal.entries.iter().filter(|entry| entry.version > cursor).cloned().collect(),
-    )
+    journal.since(cursor)
 }
 
 #[derive(Serialize)]
@@ -3322,6 +3334,45 @@ mod upload_review_validation_tests {
         let record = review("review-1", r"task\episode-1", "episode-1", "pass");
         assert!(cloud_review_matches_episode(&record, "review-1", "task/episode-1", "episode-1"));
         assert!(!cloud_review_matches_episode(&record, "review-1", "task/other", "episode-1"));
+    }
+}
+
+#[cfg(test)]
+mod upload_event_journal_tests {
+    use super::*;
+
+    #[test]
+    fn journal_replays_independently_for_each_client_cursor() {
+        let mut journal = UploadEventJournal {
+            version: 0,
+            entries: VecDeque::new(),
+        };
+        journal.push("account-a", "task-1", UploadEventKind::Patch);
+        journal.push("account-b", "task-2", UploadEventKind::Progress);
+
+        let client_one = journal.since(0);
+        let client_two = journal.since(0);
+        assert_eq!(client_one.0, 2);
+        assert_eq!(client_two.0, 2);
+        assert_eq!(client_one.2.len(), 2);
+        assert_eq!(client_two.2.len(), 2);
+        assert_eq!(journal.since(1).2[0].owner_id, "account-b");
+    }
+
+    #[test]
+    fn journal_reports_cursor_overflow_after_old_entries_are_evicted() {
+        let mut journal = UploadEventJournal {
+            version: 0,
+            entries: VecDeque::new(),
+        };
+        for index in 0..=UPLOAD_EVENT_JOURNAL_CAPACITY {
+            journal.push("account-a", &format!("task-{index}"), UploadEventKind::Patch);
+        }
+        let (latest, oldest, events) = journal.since(0);
+        assert_eq!(latest, (UPLOAD_EVENT_JOURNAL_CAPACITY + 1) as u64);
+        assert_eq!(oldest, Some(2));
+        assert_eq!(events.len(), UPLOAD_EVENT_JOURNAL_CAPACITY);
+        assert!(0_u64.saturating_add(1) < oldest.unwrap());
     }
 }
 
