@@ -705,15 +705,33 @@ async fn upload_worker_loop(state: StateData) {
             Ok(tasks) => tasks,
             Err(error) => { eprintln!("读取上传任务失败: {error}"); continue; }
         };
-        let queued = tasks.into_iter().filter(|task| task.status == "queued")
-            .take(settings.concurrency.max(1)).collect::<Vec<_>>();
+        let mut queued = Vec::new();
+        for mut task in tasks {
+            if matches!(task.status.as_str(), "preparing" | "authorizing" | "uploading" | "verifying" | "completing") {
+                // No worker survives a process restart. Resume these durable tasks
+                // through cloud authorization and OSS checkpoint reconciliation.
+                task.status = "queued".to_owned();
+                task.error_message.clear();
+                task.updated_at = chrono::Utc::now().to_rfc3339();
+                if let Err(error) = state.store.upsert_upload_task(&task) {
+                    eprintln!("恢复上传任务状态失败: {error}");
+                    continue;
+                }
+            }
+            if task.status == "queued" && queued.len() < settings.concurrency.max(1) {
+                queued.push(task);
+            }
+        }
         let mut workers = Vec::with_capacity(queued.len());
         for task in queued {
             let worker_state = state.clone();
             workers.push(tokio::spawn(async move {
                 if let Err(error) = execute_upload_task(&worker_state, task.clone()).await {
                     eprintln!("上传任务 {} 失败: {error:#}", task.source_id);
-                    let mut failed = task;
+                    let mut failed = worker_state.store.load_upload_tasks(&task.owner_id)
+                        .ok()
+                        .and_then(|tasks| tasks.into_iter().find(|item| item.source_id == task.source_id))
+                        .unwrap_or(task);
                     failed.status = "error".to_owned();
                     failed.error_message = format!("{error:#}");
                     failed.retry_count = failed.retry_count.saturating_add(1);
