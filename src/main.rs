@@ -944,13 +944,14 @@ async fn execute_upload_task(
         let mut refreshed_sts = false;
         loop {
             if control.load(Ordering::Acquire) != 0 { return Ok(()); }
-            let upload_future = oss.upload_file_with_progress(&local_path, &key, &entry.sha256, &checkpoint_dir,
-                12, Some(callback.clone()), None);
-            tokio::pin!(upload_future);
+            let result = {
+                let upload_future = oss.upload_file_with_progress(&local_path, &key, &entry.sha256, &checkpoint_dir,
+                    12, Some(callback.clone()), None);
+                tokio::pin!(upload_future);
             let mut report_interval = tokio::time::interval(Duration::from_secs(5));
             report_interval.tick().await;
-            let result = loop {
-                tokio::select! {
+                loop {
+                    tokio::select! {
                     result = &mut upload_future => break result,
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {
                         if control.load(Ordering::Acquire) != 0 { return Ok(()); }
@@ -973,6 +974,7 @@ async fn execute_upload_task(
                                 error: None,
                             },
                         ).await;
+                    }
                     }
                 }
             };
