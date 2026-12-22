@@ -778,6 +778,7 @@ async fn execute_upload_task(
     mut task: store::UploadTaskRecord,
     control: Arc<AtomicU64>,
 ) -> anyhow::Result<()> {
+    if control.load(Ordering::Acquire) != 0 { return Ok(()); }
     let settings = state.upload_settings.get();
     let cloud = cloud_snapshot_with_review_counts(state, &settings.api_url);
     let user = cloud.session.filter(|_| cloud.logged_in && !cloud.locked)
@@ -791,6 +792,7 @@ async fn execute_upload_task(
     anyhow::ensure!(row.status == "pass" && !row.uploaded && row.error.is_empty(),
         "只有目录状态正常、尚未上传的合格数据可以上传");
 
+    if control.load(Ordering::Acquire) != 0 { return Ok(()); }
     task.status = "preparing".to_owned();
     task.error_message.clear();
     task.updated_at = chrono::Utc::now().to_rfc3339();
@@ -837,6 +839,7 @@ async fn execute_upload_task(
     let cloud_manifest = manifest.iter().map(|entry| cloud_auth::CloudManifestEntry {
         path: entry.path.clone(), size: entry.size as i64, sha256: entry.sha256.clone(),
     }).collect();
+    if control.load(Ordering::Acquire) != 0 { return Ok(()); }
     task.status = "authorizing".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     state.store.upsert_upload_task(&task)?;
@@ -876,6 +879,7 @@ async fn execute_upload_task(
         && !credentials.access_key_secret.trim().is_empty()
         && !credentials.security_token.trim().is_empty(), "OSS STS 凭据不完整");
 
+    if control.load(Ordering::Acquire) != 0 { return Ok(()); }
     let resume_existing_session = !task.upload_id.is_empty() && task.upload_id == auth.upload_id;
     task.upload_id = auth.upload_id.clone();
     task.prefix = auth.prefix.clone();
@@ -892,6 +896,7 @@ async fn execute_upload_task(
     let mut completed_before = 0u64;
     let prefix = auth.prefix.trim_end_matches('/').to_owned();
     for entry in &manifest {
+        if control.load(Ordering::Acquire) != 0 { return Ok(()); }
         let local_path = crate::uploader::validate_upload_path(&directory, &entry.path)?;
         let metadata = tokio::fs::symlink_metadata(&local_path).await?;
         anyhow::ensure!(!metadata.file_type().is_symlink() && metadata.is_file()
@@ -1026,6 +1031,7 @@ async fn execute_upload_task(
         ).await;
     }
 
+    if control.load(Ordering::Acquire) != 0 { return Ok(()); }
     let after_directory = directory.clone();
     let after_manifest = tokio::task::spawn_blocking(move ||
         crate::uploader::create_manifest(&after_directory, None)
@@ -1042,6 +1048,7 @@ async fn execute_upload_task(
     anyhow::ensure!(current_cloud.logged_in && !current_cloud.locked
         && current_cloud.session.as_ref().is_some_and(|session| session.id == task.owner_id),
         "上传期间云端账号或准入策略发生变化，拒绝提交完成确认");
+    if control.load(Ordering::Acquire) != 0 { return Ok(()); }
     task.status = "completing".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     state.store.upsert_upload_task(&task)?;
