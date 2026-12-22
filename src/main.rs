@@ -846,7 +846,7 @@ async fn execute_upload_task(
     task.status = "authorizing".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "preparing")? { return Ok(()); }
-    let authorize_request = cloud_auth::UploadAuthorizeRequest {
+    let mut authorize_request = cloud_auth::UploadAuthorizeRequest {
         review_id: review.id.clone(), relative_directory: task.source_id.clone(),
         manifest: cloud_manifest, resume: true, meta, metadata_policy: "cloud-original".to_owned(),
     };
