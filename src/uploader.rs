@@ -536,6 +536,108 @@ pub fn write_upload_receipt(
     Ok(receipt)
 }
 
+pub fn manifest_equal_ignoring_meta(left: &[ManifestEntry], right: &[ManifestEntry]) -> bool {
+    let without_meta = |entries: &[ManifestEntry]| {
+        entries.iter().filter(|entry| entry.path != "meta.json").collect::<Vec<_>>()
+    };
+    without_meta(left) == without_meta(right)
+}
+
+/// Restore only meta.json from the cloud's original accepted record.
+/// The local version is backed up and verified against the pre-repair manifest first.
+pub fn restore_cloud_metadata(
+    directory: &Path,
+    cloud_meta: &serde_json::Value,
+    expected: &ManifestEntry,
+    review_id: &str,
+    fields: &[String],
+) -> Result<()> {
+    use std::io::Write;
+
+    if expected.path != "meta.json" {
+        bail!("云端元数据恢复缺少有效的 meta.json 清单");
+    }
+    let meta_path = validate_upload_path(directory, "meta.json")?;
+    let before = fs::read(&meta_path).context("读取修复前 meta.json 失败")?;
+    let before_hash = format!("{:x}", Sha256::digest(&before));
+    if before.len() as u64 != expected.size || before_hash != expected.sha256 {
+        bail!("修复前 meta.json 已发生变化，请重新扫描后重试");
+    }
+
+    let directory_name = directory.file_name().and_then(|value| value.to_str())
+        .context("无法识别采集目录名称")?;
+    if cloud_meta.get("episode-uuid").and_then(serde_json::Value::as_str)
+        != Some(directory_name) || !cloud_meta.is_object() {
+        bail!("云端原始 meta.json 与当前采集目录不匹配");
+    }
+    let mut after = serde_json::to_vec_pretty(cloud_meta).context("序列化云端原始 meta.json 失败")?;
+    after.push(b'\\n');
+    let after_hash = format!("{:x}", Sha256::digest(&after));
+
+    let recovery_dir = directory.join(".qc-cloud-recovery");
+    match fs::symlink_metadata(&recovery_dir) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => bail!("元数据备份目录无效，拒绝覆盖"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&recovery_dir).context("创建元数据备份目录失败")?;
+        }
+        Err(error) => return Err(error).context("检查元数据备份目录失败"),
+    };
+
+    let backup_path = recovery_dir.join(format!("meta-{before_hash}.json"));
+    let mut backup_options = fs::OpenOptions::new();
+    backup_options.write(true).create_new(true);
+    match backup_options.open(&backup_path) {
+        Ok(mut backup) => {
+            backup.write_all(&before).context("写入原始 meta.json 备份失败")?;
+            backup.sync_all().context("同步原始 meta.json 备份失败")?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(&backup_path)
+                .context("检查已有元数据备份失败")?;
+            if metadata.file_type().is_symlink() || !metadata.is_file()
+                || fs::read(&backup_path).context("读取已有元数据备份失败")? != before {
+                bail!("已有元数据备份与原始文件不一致，拒绝继续恢复");
+            }
+        }
+        Err(error) => return Err(error).context("创建原始 meta.json 备份失败"),
+    }
+
+    if fs::read(&meta_path).context("复查修复前 meta.json 失败")? != before {
+        bail!("备份期间 meta.json 已发生变化，请重新扫描后重试");
+    }
+    let mut replacement = tempfile::NamedTempFile::new_in(directory)
+        .context("创建恢复用临时文件失败")?;
+    replacement.write_all(&after).context("写入恢复后的 meta.json 失败")?;
+    replacement.as_file().sync_all().context("同步恢复后的 meta.json 失败")?;
+    replacement.persist(&meta_path)
+        .map_err(|error| error.error)
+        .context("原子替换 meta.json 失败")?;
+
+    let audit = serde_json::json!({
+        "at": chrono::Utc::now().to_rfc3339(),
+        "reviewId": review_id,
+        "fields": fields,
+        "source": "cloud-original-pass-review",
+        "beforeSha256": before_hash,
+        "afterSha256": after_hash,
+        "backup": backup_path.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
+    });
+    let audit_path = recovery_dir.join(format!("recovery-{before_hash}-{after_hash}.json"));
+    let mut audit_file = tempfile::NamedTempFile::new_in(&recovery_dir)
+        .context("创建元数据恢复审计临时文件失败")?;
+    serde_json::to_writer_pretty(&mut audit_file, &audit)
+        .context("序列化元数据恢复审计记录失败")?;
+    audit_file.write_all(b"\\n").context("写入元数据恢复审计换行失败")?;
+    audit_file.as_file().sync_all().context("同步元数据恢复审计记录失败")?;
+    match audit_file.persist_noclobber(&audit_path) {
+        Ok(_) => {}
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.error).context("保存元数据恢复审计记录失败"),
+    }
+    Ok(())
+}
+
 pub fn manifest_equal(left: &[ManifestEntry], right: &[ManifestEntry]) -> bool {
     left == right
 }
