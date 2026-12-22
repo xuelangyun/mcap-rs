@@ -28,6 +28,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     path::{Component, Path, PathBuf},
     process::Command,
     sync::{Arc, atomic::{AtomicU64, Ordering}},
@@ -53,6 +54,7 @@ struct StateData {
     cloud_auth: Arc<cloud_auth::CloudAuthClient>,
     upload_library: Arc<upload_library_store::UploadLibraryStore>,
     review_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    upload_controls: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicU64>>>>,
 }
 
 #[derive(Serialize)]
@@ -123,6 +125,14 @@ struct PathQuery {
 struct PathRequest {
     path: String,
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadTaskActionRequest {
+    source_id: String,
+}
+
+
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -226,6 +236,7 @@ async fn main() -> anyhow::Result<()> {
         cloud_auth,
         upload_library,
         review_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+        upload_controls: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
     };
 
     // Keep the cloud policy lease fresh while the app is running, matching Go's
@@ -273,6 +284,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/upload/state", get(get_upload_state))
         .route("/api/upload/tasks", get(get_upload_tasks))
         .route("/api/upload/enqueue", post(enqueue_upload_task))
+        .route("/api/upload/pause", post(pause_upload_task))
+        .route("/api/upload/resume", post(resume_upload_task))
+        .route("/api/upload/cancel", post(cancel_upload_task))
         .route("/api/upload/auth/refresh", post(refresh_cloud_state))
         .route("/api/upload/auth/login", post(cloud_login))
         .route("/api/upload/auth/register", post(cloud_register))
