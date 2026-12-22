@@ -1019,6 +1019,11 @@ async fn execute_upload_task(
         let mut refreshed_sts = false;
         loop {
             if control.load(Ordering::Acquire) != 0 { return Ok(()); }
+            // upload_file_with_progress reports the checkpoint's already
+            // completed bytes again on every invocation. Reset the per-call
+            // accumulator before STS retry so resumed parts are not counted
+            // twice in task progress.
+            file_progress.store(0, Ordering::Relaxed);
             let result = {
                 let upload_future = oss.upload_file_with_progress(&local_path, &key, &entry.sha256, &checkpoint_dir,
                     12, Some(callback.clone()), None);
