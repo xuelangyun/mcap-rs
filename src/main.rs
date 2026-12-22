@@ -1114,7 +1114,7 @@ async fn execute_upload_task(
         task.updated_at = chrono::Utc::now().to_rfc3339();
         task.error_message.clear();
         if !state.store.update_upload_task_if_status(&task, "authorizing")? { return Ok(()); }
-    notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
+        notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
         return Ok(());
     }
 
@@ -1519,7 +1519,7 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
                 match state.store.load_upload_tasks_by_ids(&owner_id, &requested_ids) {
                     Ok(tasks) => tasks,
                     Err(error) => {
-                        let event = Event::default().event("patch")
+                        let event = Event::default().event("tasks")
                             .data(serde_json::json!({ "error": format!("读取上传任务状态失败: {error}") }).to_string());
                         last_emit = tokio::time::Instant::now();
                         cursor = previous_cursor;
