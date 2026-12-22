@@ -747,6 +747,7 @@ async fn upload_worker_loop(state: StateData) {
         let mut workers = Vec::with_capacity(queued.len());
         for task in queued {
             let worker_state = state.clone();
+            let worker_file_limiter = file_limiter.clone();
             workers.push(tokio::spawn(async move {
                 let key = upload_control_key(&task.owner_id, &task.source_id);
                 let control = {
@@ -759,7 +760,7 @@ async fn upload_worker_loop(state: StateData) {
                     .and_then(|items| items.into_iter().find(|item| item.source_id == task.source_id))
                     .is_some_and(|item| item.status == "queued");
                 if still_queued && control.load(Ordering::Acquire) == 0 {
-                    if let Err(error) = execute_upload_task(&worker_state, task.clone(), control.clone(), file_limiter.clone()).await {
+                    if let Err(error) = execute_upload_task(&worker_state, task.clone(), control.clone(), worker_file_limiter.clone()).await {
                         eprintln!("上传任务 {} 失败: {error:#}", task.source_id);
                         let mut failed = worker_state.store.load_upload_tasks(&task.owner_id)
                             .ok()
@@ -973,6 +974,7 @@ async fn execute_upload_task(
     let sts_generation = Arc::new(AtomicU64::new(0));
     let progress_values = Arc::new(std::sync::Mutex::new(HashMap::<String, u64>::new()));
     let abort_remaining_files = Arc::new(AtomicBool::new(false));
+    let prefix = auth.prefix.trim_end_matches('/').to_owned();
     let file_context = FileUploadContext {
         state: state.clone(),
         task: task.clone(),
@@ -1377,12 +1379,13 @@ async fn upload_manifest_entry(
     let callback_progress = file_progress.clone();
     let callback_context = context.clone();
     let callback_path = entry.path.clone();
+    let file_size = entry.size;
     let callback: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |delta| {
         if callback_context.control.load(Ordering::Acquire) != 0 {
             return;
         }
         let current = callback_progress.fetch_add(delta, Ordering::Relaxed)
-            .saturating_add(delta).min(entry.size);
+            .saturating_add(delta).min(file_size);
         persist_file_progress(&callback_context, &callback_path, current);
     });
 
