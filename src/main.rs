@@ -910,7 +910,9 @@ async fn execute_upload_task(
         let total = total_bytes;
         let file_progress = Arc::new(AtomicU64::new(0));
         let callback_progress = file_progress.clone();
+        let callback_control = control.clone();
         let callback: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |file_bytes| {
+            if callback_control.load(Ordering::Acquire) != 0 { return; }
             let file_total = callback_progress.fetch_add(file_bytes, Ordering::Relaxed).saturating_add(file_bytes);
             let current = base.saturating_add(file_total).min(total.max(0) as u64);
             let mut progress_task = progress_template.clone();
@@ -936,8 +938,40 @@ async fn execute_upload_task(
         }
         let mut refreshed_sts = false;
         loop {
-            match oss.upload_file_with_progress(&local_path, &key, &entry.sha256, &checkpoint_dir,
-                12, Some(callback.clone()), None).await {
+            if control.load(Ordering::Acquire) != 0 { return Ok(()); }
+            let upload_future = oss.upload_file_with_progress(&local_path, &key, &entry.sha256, &checkpoint_dir,
+                12, Some(callback.clone()), None);
+            tokio::pin!(upload_future);
+            let mut report_interval = tokio::time::interval(Duration::from_secs(5));
+            report_interval.tick().await;
+            let result = loop {
+                tokio::select! {
+                    result = &mut upload_future => break result,
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                        if control.load(Ordering::Acquire) != 0 { return Ok(()); }
+                    }
+                    _ = report_interval.tick() => {
+                        if control.load(Ordering::Acquire) != 0 { return Ok(()); }
+                        let current = base.saturating_add(file_progress.load(Ordering::Relaxed))
+                            .min(total.max(0) as u64);
+                        let progress = if total > 0 { current as f64 / total as f64 } else { 0.0 };
+                        let _ = state.cloud_auth.report_upload_progress(
+                            &settings.api_url,
+                            &settings.client_version,
+                            cloud_auth::UploadProgressReport {
+                                source_id: task.source_id.clone(),
+                                upload_id: auth.upload_id.clone(),
+                                status: "uploading".to_owned(),
+                                progress,
+                                transferred_bytes: current as i64,
+                                total_bytes,
+                                error: None,
+                            },
+                        ).await;
+                    }
+                }
+            };
+            match result {
                 Ok(()) => break,
                 Err(error) if crate::oss_transfer::is_sts_expired_error(&error) && !refreshed_sts => {
                     let active = state.cloud_auth.snapshot(&settings.api_url);
