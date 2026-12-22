@@ -727,11 +727,11 @@ mod tests {
         assert_eq!(restored["task-id"], "cloud-task");
         let backup_dir = directory.join(".qc-cloud-recovery");
         let backup = std::fs::read_dir(&backup_dir).unwrap()
-            .filter_map(Result::ok)
+            .filter_map(|entry| entry.ok())
             .find(|entry| entry.file_name().to_string_lossy().starts_with("meta-"))
             .unwrap();
         assert_eq!(std::fs::read(backup.path()).unwrap(), original);
-        assert!(std::fs::read_dir(&backup_dir).unwrap().filter_map(Result::ok)
+        assert!(std::fs::read_dir(&backup_dir).unwrap().filter_map(|entry| entry.ok())
             .any(|entry| entry.file_name().to_string_lossy().starts_with("recovery-")));
     }
 
