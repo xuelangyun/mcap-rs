@@ -140,6 +140,19 @@
           <p class="results-empty-note">输入采集根目录并扫描。</p>
         </div>
       </section>
+      <section class="stats-section-card upload-log-card" aria-label="实时上传日志">
+        <details class="upload-log-details" open>
+          <summary class="upload-log-head">
+            <span class="upload-log-title">实时上传日志</span>
+            <span class="upload-log-count tabular">（<span id="uploadLogCount">0</span> 条）</span>
+            <span class="upload-log-actions">
+              <button type="button" id="uploadCopyLogBtn" class="btn btn-secondary btn-sm">复制</button>
+              <button type="button" id="uploadClearLogBtn" class="btn btn-ghost btn-sm">清空</button>
+            </span>
+          </summary>
+          <div id="uploadLogBox" class="upload-log-box mono" role="log" aria-live="off"></div>
+        </details>
+      </section>
     </section>
 
     <section id="statsPanel" class="stats-panel" role="tabpanel" aria-labelledby="tabStatsBtn" hidden>
