@@ -717,19 +717,61 @@ async fn enqueue_upload_task(
     }))).into_response()
 }
 
-async fn upload_worker_loop(state: StateData) {
-    loop {
+async fn wait_for_upload_worker_tick(
+    workers: &mut tokio::task::JoinSet<String>,
+    active_keys: &mut HashMap<String, ()>,
+) {
+    if workers.is_empty() {
         tokio::time::sleep(Duration::from_secs(2)).await;
+        return;
+    }
+    tokio::select! {
+        joined = workers.join_next() => {
+            match joined {
+                Some(Ok(key)) => { active_keys.remove(&key); }
+                Some(Err(error)) => eprintln!("上传工作任务异常退出: {error}"),
+                None => {}
+            }
+        }
+        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+    }
+}
+
+async fn upload_worker_loop(state: StateData) {
+    let mut workers = tokio::task::JoinSet::<String>::new();
+    let mut active_keys = HashMap::<String, ()>::new();
+
+    loop {
         let settings = state.upload_settings.get();
-        if settings.api_url.is_empty() { continue; }
+        state.file_limiter.set_limit(file_concurrency_for_packages(settings.concurrency));
+
+        if settings.api_url.is_empty() {
+            wait_for_upload_worker_tick(&mut workers, &mut active_keys).await;
+            continue;
+        }
         let cloud = state.cloud_auth.snapshot(&settings.api_url);
-        let Some(user) = cloud.session.filter(|_| cloud.logged_in && !cloud.locked) else { continue; };
+        let Some(user) = cloud.session.filter(|_| cloud.logged_in && !cloud.locked) else {
+            wait_for_upload_worker_tick(&mut workers, &mut active_keys).await;
+            continue;
+        };
         let tasks = match state.store.load_upload_tasks(&user.id) {
             Ok(tasks) => tasks,
-            Err(error) => { eprintln!("读取上传任务失败: {error}"); continue; }
+            Err(error) => {
+                eprintln!("读取上传任务失败: {error}");
+                wait_for_upload_worker_tick(&mut workers, &mut active_keys).await;
+                continue;
+            }
         };
-        let mut queued = Vec::new();
+
+        let available_slots = settings.concurrency.max(1).saturating_sub(workers.len());
+        let mut queued = Vec::with_capacity(available_slots);
         for mut task in tasks {
+            let key = upload_control_key(&task.owner_id, &task.source_id);
+            // An in-process worker owns this task. Do not mistake its transient
+            // status for an interrupted task that needs restart recovery.
+            if active_keys.contains_key(&key) {
+                continue;
+            }
             if matches!(task.status.as_str(), "preparing" | "authorizing" | "uploading" | "verifying" | "completing") {
                 // No worker survives a process restart. Resume these durable tasks
                 // through cloud authorization and OSS checkpoint reconciliation.
@@ -741,17 +783,17 @@ async fn upload_worker_loop(state: StateData) {
                     continue;
                 }
             }
-            if task.status == "queued" && queued.len() < settings.concurrency.max(1) {
+            if task.status == "queued" && queued.len() < available_slots {
                 queued.push(task);
             }
         }
-        state.file_limiter.set_limit(file_concurrency_for_packages(settings.concurrency));
-        let mut workers = Vec::with_capacity(queued.len());
+
         for task in queued {
             let worker_state = state.clone();
             let worker_file_limiter = state.file_limiter.clone();
-            workers.push(tokio::spawn(async move {
-                let key = upload_control_key(&task.owner_id, &task.source_id);
+            let key = upload_control_key(&task.owner_id, &task.source_id);
+            active_keys.insert(key.clone(), ());
+            workers.spawn(async move {
                 let control = {
                     let mut controls = worker_state.upload_controls.lock().await;
                     controls.entry(key.clone())
@@ -778,9 +820,13 @@ async fn upload_worker_loop(state: StateData) {
                     }
                 }
                 worker_state.upload_controls.lock().await.remove(&key);
-            }));
+                key
+            });
         }
-        for worker in workers { let _ = worker.await; }
+
+        // Refill a freed package slot immediately; the periodic wake also picks
+        // up newly enqueued tasks and applies live concurrency changes.
+        wait_for_upload_worker_tick(&mut workers, &mut active_keys).await;
     }
 }
 
