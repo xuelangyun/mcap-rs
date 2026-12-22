@@ -59,6 +59,8 @@ struct StateData {
     file_limiter: Arc<DynamicFileLimiter>,
     upload_events: watch::Sender<u64>,
     upload_event_journal: Arc<std::sync::Mutex<UploadEventJournal>>,
+    upload_log_events: watch::Sender<u64>,
+    upload_log_journal: Arc<std::sync::Mutex<UploadLogJournal>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,6 +102,61 @@ impl UploadEventJournal {
 }
 
 const UPLOAD_EVENT_JOURNAL_CAPACITY: usize = 16_384;
+const UPLOAD_LOG_HISTORY_CAPACITY: usize = 2_000;
+const UPLOAD_LOG_INITIAL_LIMIT: usize = 250;
+
+#[derive(Clone)]
+struct UploadLogEntry { seq: u64, owner_id: String, line: String }
+
+struct UploadLogJournal {
+    seq: u64,
+    entries: VecDeque<UploadLogEntry>,
+    cleared: HashMap<String, u64>,
+}
+
+impl UploadLogJournal {
+    fn append(&mut self, owner_id: &str, line: String) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        self.entries.push_back(UploadLogEntry { seq, owner_id: owner_id.to_owned(), line });
+        while self.entries.len() > UPLOAD_LOG_HISTORY_CAPACITY { self.entries.pop_front(); }
+        seq
+    }
+
+    fn clear_owner(&mut self, owner_id: &str) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.retain(|entry| entry.owner_id != owner_id);
+        self.cleared.insert(owner_id.to_owned(), self.seq);
+        self.seq
+    }
+
+    fn since(&self, owner_id: &str, cursor: u64, limit: usize) -> (u64, Vec<String>, bool) {
+        let owned = self.entries.iter().filter(|entry| entry.owner_id == owner_id).collect::<Vec<_>>();
+        let oldest = owned.first().map(|entry| entry.seq);
+        let was_cleared = self.cleared.get(owner_id).is_some_and(|seq| *seq > cursor);
+        let overflow = oldest.is_some_and(|seq| cursor.saturating_add(1) < seq);
+        let reset = cursor == 0 || was_cleared || overflow;
+        let lines = if reset {
+            owned.iter().rev().take(limit).collect::<Vec<_>>().into_iter().rev().map(|entry| entry.line.clone()).collect()
+        } else {
+            owned.iter().filter(|entry| entry.seq > cursor).take(limit).map(|entry| entry.line.clone()).collect()
+        };
+        (self.seq, lines, reset)
+    }
+}
+
+fn append_upload_log(state: &StateData, owner_id: &str, message: impl AsRef<str>) {
+    if owner_id.is_empty() { return; }
+    let line = format!("[{}] {}", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S"), message.as_ref());
+    let mut journal = state.upload_log_journal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seq = journal.append(owner_id, line);
+    state.upload_log_events.send_modify(|current| *current = seq);
+}
+
+fn upload_log_snapshot(state: &StateData, owner_id: &str, cursor: u64) -> (u64, Vec<String>, bool) {
+    state.upload_log_journal.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .since(owner_id, cursor, UPLOAD_LOG_INITIAL_LIMIT)
+}
 
 fn notify_upload_task(state: &StateData, owner_id: &str, source_id: &str, kind: UploadEventKind) {
     if owner_id.is_empty() || source_id.is_empty() { return; }
@@ -324,6 +381,12 @@ async fn main() -> anyhow::Result<()> {
             version: 0,
             entries: VecDeque::with_capacity(UPLOAD_EVENT_JOURNAL_CAPACITY),
         })),
+        upload_log_events: watch::channel(0_u64).0,
+        upload_log_journal: Arc::new(std::sync::Mutex::new(UploadLogJournal {
+            seq: 0,
+            entries: VecDeque::with_capacity(UPLOAD_LOG_HISTORY_CAPACITY),
+            cleared: HashMap::new(),
+        })),
     };
 
     // Keep the cloud policy lease fresh while the app is running, matching Go's
@@ -371,6 +434,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/upload/state", get(get_upload_state))
         .route("/api/upload/tasks", get(get_upload_tasks))
         .route("/api/upload/events", get(upload_events))
+        .route("/api/upload/log-events", get(upload_log_events))
+        .route("/api/upload/logs/clear", post(clear_upload_logs))
         .route("/api/upload/enqueue", post(enqueue_upload_task))
         .route("/api/upload/pause", post(pause_upload_task))
         .route("/api/upload/resume", post(resume_upload_task))
@@ -938,6 +1003,7 @@ async fn upload_worker_loop(state: StateData) {
                 if still_queued && control.load(Ordering::Acquire) == 0 {
                     if let Err(error) = execute_upload_task(&worker_state, task.clone(), control.clone(), worker_file_limiter.clone()).await {
                         eprintln!("上传任务 {} 失败: {error:#}", task.source_id);
+                        append_upload_log(&worker_state, &task.owner_id, format!("上传失败：{}：{error:#}", task.source_id));
                         let mut failed = worker_state.store.load_upload_tasks(&task.owner_id)
                             .ok()
                             .and_then(|items| items.into_iter().find(|item| item.source_id == task.source_id))
@@ -1013,6 +1079,7 @@ async fn execute_upload_task(
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "queued")? { return Ok(()); }
     notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
+    append_upload_log(state, &task.owner_id, format!("开始准备上传：{}", task.source_id));
     flush_pending_review_sync(state).await;
     match state.store.review_sync_status(&user.id, &task.source_id)? {
         Some((status, error)) => anyhow::bail!("质检记录尚未完成云端同步（{status}）：{error}"),
@@ -1173,6 +1240,7 @@ async fn execute_upload_task(
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "authorizing")? { return Ok(()); }
     notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
+    append_upload_log(&state, &task.owner_id, format!("开始传输：{}（{} 个文件，共 {} 字节）", task.source_id, manifest.len(), total_bytes));
 
     let checkpoint_root = Path::new(state.store.path()).parent().unwrap_or_else(|| Path::new("."))
         .join("mcap-time-upload").join("checkpoints");
@@ -1275,6 +1343,7 @@ async fn execute_upload_task(
     task.updated_at = chrono::Utc::now().to_rfc3339();
     let _ = state.store.update_upload_task_progress(&task)?;
     notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
+    append_upload_log(&state, &task.owner_id, format!("上传完成：{}", task.source_id));
     let _ = state.cloud_auth.report_upload_progress(
         &settings.api_url,
         &settings.client_version,
@@ -1389,6 +1458,7 @@ async fn update_upload_task_action(
         control.store(match action { "pause" => 1, "cancel" => 2, _ => 0 }, Ordering::Release);
     }
     notify_upload_task(&state, &user.id, &source_id, UploadEventKind::Patch);
+    append_upload_log(&state, &user.id, format!("{}上传任务：{}", match action { "pause" => "暂停", "resume" => "恢复", "cancel" => "取消", _ => "更新" }, source_id));
     let updated = state.store.load_upload_tasks_by_ids(&user.id, std::slice::from_ref(&source_id)).ok()
         .and_then(|mut tasks| tasks.pop());
     Json(serde_json::json!({ "task": updated, "status": next_status, "message": match action {
@@ -1587,6 +1657,53 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
         .into_response()
+}
+
+async fn clear_upload_logs(State(state): State<StateData>) -> impl IntoResponse {
+    let settings = state.upload_settings.get();
+    let cloud = state.cloud_auth.snapshot(&settings.api_url);
+    let Some(user) = cloud.session.filter(|_| cloud.logged_in) else {
+        return (StatusCode::UNAUTHORIZED, Json(ApiError { error: "请先登录云端账号".to_owned() })).into_response();
+    };
+    let mut journal = state.upload_log_journal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seq = journal.clear_owner(&user.id);
+    state.upload_log_events.send_modify(|current| *current = seq);
+    Json(serde_json::json!({ "ok": true, "seq": seq })).into_response()
+}
+
+async fn upload_log_events(State(state): State<StateData>) -> axum::response::Response {
+    let settings = state.upload_settings.get();
+    let cloud = state.cloud_auth.snapshot(&settings.api_url);
+    let Some(user) = cloud.session.filter(|_| cloud.logged_in) else { return StatusCode::NO_CONTENT.into_response(); };
+    let owner_id = user.id;
+    let mut receiver = state.upload_log_events.subscribe();
+    let stream = futures_util::stream::unfold(
+        (state, receiver, owner_id, true, 0_u64, tokio::time::interval(Duration::from_secs(5))),
+        |(state, mut receiver, owner_id, initial, mut cursor, mut auth_check)| async move {
+            if !initial {
+                loop {
+                    tokio::select! {
+                        changed = receiver.changed() => { if changed.is_err() { return None; } break; }
+                        _ = auth_check.tick() => {
+                            let settings = state.upload_settings.get();
+                            let cloud = state.cloud_auth.snapshot(&settings.api_url);
+                            if !cloud.logged_in || cloud.session.as_ref().is_none_or(|session| session.id != owner_id) { return None; }
+                        }
+                    }
+                }
+            }
+            let settings = state.upload_settings.get();
+            let cloud = state.cloud_auth.snapshot(&settings.api_url);
+            if !cloud.logged_in || cloud.session.as_ref().is_none_or(|session| session.id != owner_id) { return None; }
+            let (latest, logs, reset) = upload_log_snapshot(&state, &owner_id, cursor);
+            cursor = latest;
+            let event = Event::default().event("log").data(serde_json::json!({
+                "seq": latest, "logs": logs, "reset": reset
+            }).to_string());
+            Some((Ok::<Event, std::convert::Infallible>(event), (state, receiver, owner_id, false, cursor, auth_check)))
+        },
+    );
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")).into_response()
 }
 
 async fn get_upload_state(State(state): State<StateData>) -> impl IntoResponse {
