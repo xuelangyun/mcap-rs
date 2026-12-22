@@ -365,9 +365,29 @@
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) loadUploadTasks();
   });
-  window.setInterval(() => {
-    if (!document.hidden) loadUploadTasks();
-  }, 2500);
+  const uploadEvents = new EventSource("/api/upload/events");
+  uploadEvents.addEventListener("tasks", (event) => {
+    try {
+      const data = JSON.parse(event.data);
+      if (Array.isArray(data.tasks)) {
+        uploadTasks = new Map(data.tasks.map((task) => [
+          String(task.sourceId || "").split("\\").join("/"),
+          task
+        ]));
+        render();
+      } else if (data.error) {
+        showError(data.error);
+      }
+    } catch (error) {
+      console.warn("解析上传实时事件失败：", error);
+      loadUploadTasks();
+    }
+  });
+  uploadEvents.addEventListener("error", () => {
+    // EventSource automatically reconnects; refresh once while disconnected
+    // so the UI does not remain stale during a transient network interruption.
+    loadUploadTasks();
+  });
   el.scan.addEventListener("click", scan);
   el.root.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
