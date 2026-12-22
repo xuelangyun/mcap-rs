@@ -1930,6 +1930,18 @@ mod tests {
         store.upsert_upload_task(&task).unwrap();
         assert_eq!(store.load_upload_tasks("account-a").unwrap(), vec![task.clone()]);
         assert!(store.load_upload_tasks("account-b").unwrap().is_empty());
+        assert_eq!(
+            store.load_upload_tasks_by_ids(
+                "account-a",
+                &["task/episode-1".to_owned(), "missing".to_owned()],
+            ).unwrap(),
+            vec![task.clone()],
+        );
+        assert!(store.load_upload_tasks_by_ids(
+            "account-b",
+            &["task/episode-1".to_owned()],
+        ).unwrap().is_empty());
+        assert!(store.load_upload_tasks_by_ids("account-a", &[]).unwrap().is_empty());
         drop(store);
 
         let reopened = Store::open(&db_path).unwrap();
