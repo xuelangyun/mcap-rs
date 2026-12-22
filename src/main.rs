@@ -899,6 +899,21 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
         task.current_file = entry.path.clone();
         task.updated_at = chrono::Utc::now().to_rfc3339();
         state.store.upsert_upload_task(&task)?;
+        // Keep the cloud-side task view in sync at file boundaries. Multipart
+        // callbacks are intentionally local-only to avoid one HTTP request per part.
+        let _ = state.cloud_auth.report_upload_progress(
+            &settings.api_url,
+            &settings.client_version,
+            cloud_auth::UploadProgressReport {
+                source_id: task.source_id.clone(),
+                upload_id: auth.upload_id.clone(),
+                status: "uploading".to_owned(),
+                progress: task.progress,
+                transferred_bytes: task.transferred_bytes,
+                total_bytes,
+                error: None,
+            },
+        ).await;
     }
 
     let after_directory = directory.clone();
