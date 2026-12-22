@@ -794,7 +794,8 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
         }] },
     ).await?;
     let review = status.reviews.iter().find(|review|
-        cloud_review_matches_episode(review, &review.id, &task.source_id, &row.uuid)
+        review.user_id == user.id
+            && cloud_review_matches_episode(review, &review.id, &task.source_id, &row.uuid)
     ).context("云端未确认该数据对应的合格质检记录")?;
 
     let meta_path = crate::uploader::validate_upload_path(&directory, "meta.json")?;
@@ -870,11 +871,12 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
 
         let base = completed_before;
         let progress_store = state.store.clone();
-        let mut progress_task = task.clone();
+        let progress_template = task.clone();
         let file_name = entry.path.clone();
         let total = total_bytes;
         let callback: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |file_bytes| {
             let current = base.saturating_add(file_bytes).min(total.max(0) as u64);
+            let mut progress_task = progress_template.clone();
             progress_task.current_file = file_name.clone();
             progress_task.transferred_bytes = current as i64;
             progress_task.progress = if total > 0 { current as f64 / total as f64 } else { 0.0 };
