@@ -701,6 +701,75 @@ mod tests {
     use std::{io::Write, sync::atomic::AtomicBool};
 
     #[test]
+    fn cloud_metadata_recovery_backs_up_and_audits_original() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("episode-001");
+        std::fs::create_dir(&directory).unwrap();
+        let original = br#"{"episode-uuid":"episode-001","task-id":"wrong"}"#;
+        std::fs::write(directory.join("meta.json"), original).unwrap();
+        let expected = ManifestEntry {
+            path: "meta.json".to_owned(),
+            size: original.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(original)),
+        };
+        let cloud_meta = serde_json::json!({
+            "episode-uuid": "episode-001",
+            "task-id": "cloud-task",
+        });
+
+        restore_cloud_metadata(
+            &directory, &cloud_meta, &expected, "review-1", &["task-id".to_owned()],
+        ).unwrap();
+
+        let restored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(restored["task-id"], "cloud-task");
+        let backup_dir = directory.join(".qc-cloud-recovery");
+        let backup = std::fs::read_dir(&backup_dir).unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("meta-"))
+            .unwrap();
+        assert_eq!(std::fs::read(backup.path()).unwrap(), original);
+        assert!(std::fs::read_dir(&backup_dir).unwrap().filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("recovery-")));
+    }
+
+    #[test]
+    fn cloud_metadata_recovery_rejects_changed_local_meta() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("episode-002");
+        std::fs::create_dir(&directory).unwrap();
+        let original = br#"{"episode-uuid":"episode-002","task-id":"local"}"#;
+        std::fs::write(directory.join("meta.json"), original).unwrap();
+        let expected = ManifestEntry {
+            path: "meta.json".to_owned(),
+            size: original.len() as u64,
+            sha256: "not-the-original-hash".to_owned(),
+        };
+        let cloud_meta = serde_json::json!({
+            "episode-uuid": "episode-002",
+            "task-id": "cloud-task",
+        });
+        assert!(restore_cloud_metadata(&directory, &cloud_meta, &expected, "review-2", &[])
+            .is_err());
+        assert_eq!(std::fs::read(directory.join("meta.json")).unwrap(), original);
+        assert!(!directory.join(".qc-cloud-recovery").exists());
+    }
+
+    #[test]
+    fn manifest_comparison_can_ignore_only_meta_json() {
+        let left = vec![
+            ManifestEntry { path: "meta.json".into(), size: 10, sha256: "old".into() },
+            ManifestEntry { path: "record.FIN.mcap".into(), size: 20, sha256: "same".into() },
+        ];
+        let mut right = left.clone();
+        right[0].sha256 = "new".into();
+        assert!(manifest_equal_ignoring_meta(&left, &right));
+        right[1].sha256 = "changed".into();
+        assert!(!manifest_equal_ignoring_meta(&left, &right));
+    }
+
+    #[test]
     fn upload_part_plan_matches_go_threshold_and_parallel_steps() {
         let mib = 1024_u64 * 1024;
         assert_eq!(build_upload_part_plan(0, 12), UploadPartPlan {
