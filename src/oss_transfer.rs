@@ -3,7 +3,7 @@
 //! OSS file transfer with durable multipart checkpoints and remote reconciliation.
 
 use anyhow::{bail, Context, Result};
-use futures_util::stream::FuturesUnordered;
+use futures_util::{future::BoxFuture, stream::FuturesUnordered};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -839,7 +839,7 @@ impl OssTransferClient {
                 let checkpoint_path = checkpoint_file.clone();
                 let part_on_progress = on_progress.clone();
                 let part_on_traffic = on_traffic.clone();
-                async move {
+                Box::pin(async move {
                     let _buffer_permit = acquire_upload_buffer(part_size).await?;
                     let mut file = tokio::fs::File::open(local_path)
                         .await
@@ -863,12 +863,12 @@ impl OssTransferClient {
                         callback(part_size);
                     }
                     Ok::<(), anyhow::Error>(())
-                }
+                })
             }};
         }
 
         let mut pending_parts = pending.into_iter();
-        let mut uploads = FuturesUnordered::new();
+        let mut uploads: FuturesUnordered<BoxFuture<'_, Result<()>>> = FuturesUnordered::new();
         for _ in 0..plan.parallel {
             if let Some(part_number) = pending_parts.next() {
                 uploads.push(make_part_upload!(part_number));
