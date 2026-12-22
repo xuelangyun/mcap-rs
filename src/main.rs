@@ -750,7 +750,7 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
     let user = cloud.session.filter(|_| cloud.logged_in && !cloud.locked)
         .context("云端账号未登录或当前策略已锁定")?;
     let library = state.upload_library.clone();
-    let snapshot = tokio::task::spawn_blocking(move || library.refresh()).await??;
+    let snapshot = tokio::task::spawn_blocking(move || library.refresh()).await?;
     let row = snapshot.episodes.into_iter()
         .find(|row| row.id.replace('\\', "/") == task.source_id)
         .context("上传数据已不在当前采集目录中")?;
