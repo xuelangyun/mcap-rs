@@ -1365,10 +1365,27 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
     };
     let owner_id = user.id;
     let receiver = state.upload_events.subscribe();
-    let stream = futures_util::stream::unfold((state, receiver, owner_id, true), |(state, mut receiver, owner_id, initial)| async move {
+    let auth_check = tokio::time::interval(Duration::from_secs(5));
+    let stream = futures_util::stream::unfold((state, receiver, owner_id, true, auth_check), |(state, mut receiver, owner_id, initial, mut auth_check)| async move {
         if !initial {
-            if receiver.changed().await.is_err() {
-                return None;
+            loop {
+                tokio::select! {
+                    changed = receiver.changed() => {
+                        if changed.is_err() {
+                            return None;
+                        }
+                        break;
+                    }
+                    _ = auth_check.tick() => {
+                        let settings = state.upload_settings.get();
+                        let cloud = state.cloud_auth.snapshot(&settings.api_url);
+                        if !cloud.logged_in
+                            || cloud.session.as_ref().is_none_or(|session| session.id != owner_id)
+                        {
+                            return None;
+                        }
+                    }
+                }
             }
         }
         let settings = state.upload_settings.get();
@@ -1379,7 +1396,7 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
             Err(error) => serde_json::json!({ "error": format!("读取上传任务状态失败: {error}") }),
         };
         let event = Event::default().event("tasks").data(payload.to_string());
-        Some((Ok::<Event, std::convert::Infallible>(event), (state, receiver, owner_id, false)))
+        Some((Ok::<Event, std::convert::Infallible>(event), (state, receiver, owner_id, false, auth_check)))
     });
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")).into_response()
 }
