@@ -790,7 +790,7 @@ fn is_no_such_upload_error(error: &anyhow::Error) -> bool {
     format!("{error:#}").to_ascii_lowercase().contains("nosuchupload")
 }
 
-fn is_sts_expired_error(error: &anyhow::Error) -> bool {
+pub(crate) fn is_sts_expired_error(error: &anyhow::Error) -> bool {
     let message = format!("{error:#}").to_ascii_lowercase();
     message.contains("securitytokenexpired")
         || message.contains("invalidsecuritytoken")
