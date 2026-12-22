@@ -571,7 +571,7 @@ pub fn restore_cloud_metadata(
         bail!("云端原始 meta.json 与当前采集目录不匹配");
     }
     let mut after = serde_json::to_vec_pretty(cloud_meta).context("序列化云端原始 meta.json 失败")?;
-    after.push(b'\\n');
+    after.push(b'\n');
     let after_hash = format!("{:x}", Sha256::digest(&after));
 
     let recovery_dir = directory.join(".qc-cloud-recovery");
