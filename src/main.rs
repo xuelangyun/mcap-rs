@@ -850,9 +850,76 @@ async fn execute_upload_task(
         review_id: review.id.clone(), relative_directory: task.source_id.clone(),
         manifest: cloud_manifest, resume: true, meta, metadata_policy: "cloud-original".to_owned(),
     };
-    let mut auth = state.cloud_auth.authorize_upload(
+    let mut auth = match state.cloud_auth.authorize_upload(
         &settings.api_url, &settings.client_version, authorize_request.clone(),
-    ).await?;
+    ).await {
+        Ok(auth) => auth,
+        Err(error) => {
+            let Some(api_error) = error.downcast_ref::<cloud_auth::CloudApiError>() else {
+                return Err(error);
+            };
+            if api_error.code != "RESUME_METADATA_MISMATCH" {
+                return Err(error);
+            }
+            let recovery = api_error.details.as_ref()
+                .and_then(|details| details.get("recovery"))
+                .context("云端返回元数据不一致，但未提供可用恢复信息")?;
+            anyhow::ensure!(
+                recovery.get("kind").and_then(serde_json::Value::as_str)
+                    == Some("original-pass-metadata"),
+                "云端元数据恢复类型不受支持"
+            );
+            let recovery_meta = recovery.get("meta")
+                .filter(|meta| meta.is_object())
+                .context("云端原始合格记录缺少有效 meta.json")?.clone();
+            anyhow::ensure!(
+                recovery_meta.get("episode-uuid").and_then(serde_json::Value::as_str)
+                    == Some(row.uuid.as_str()),
+                "云端原始 meta.json 与当前采集目录不匹配"
+            );
+            if control.load(Ordering::Acquire) != 0 { return Ok(()); }
+            let expected_meta = manifest.iter().find(|entry| entry.path == "meta.json")
+                .context("上传清单缺少 meta.json")?.clone();
+            let recovery_fields = recovery.get("fields")
+                .and_then(serde_json::Value::as_array)
+                .map(|items| items.iter().filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned).collect::<Vec<_>>())
+                .unwrap_or_default();
+            crate::uploader::restore_cloud_metadata(
+                &directory, &recovery_meta, &expected_meta, &review.id, &recovery_fields,
+            )?;
+
+            let repaired_manifest = tokio::task::spawn_blocking({
+                let directory = directory.clone();
+                move || crate::uploader::create_manifest(&directory, None)
+            }).await??;
+            crate::uploader::validate_upload_manifest(&repaired_manifest)?;
+            anyhow::ensure!(
+                crate::uploader::manifest_equal_ignoring_meta(&manifest, &repaired_manifest),
+                "修复采集信息期间其他原始文件发生变化，已保留 meta.json 备份，请重新扫描后重试"
+            );
+            if control.load(Ordering::Acquire) != 0 { return Ok(()); }
+            authorize_request.manifest = repaired_manifest.iter().map(|entry| {
+                cloud_auth::CloudManifestEntry {
+                    path: entry.path.clone(), size: entry.size as i64, sha256: entry.sha256.clone(),
+                }
+            }).collect();
+            authorize_request.meta = recovery_meta;
+            let refreshed = state.cloud_auth.authorize_upload(
+                &settings.api_url, &settings.client_version, authorize_request.clone(),
+            ).await?;
+            task.recovery_note =
+                "已按云端原合格记录修正 meta.json，原文件已备份并记录审计；继续恢复上传。".to_owned();
+            task.updated_at = chrono::Utc::now().to_rfc3339();
+            let _ = state.store.update_upload_task_if_status(&task, "authorizing")?;
+            auth = refreshed;
+            task.total_bytes = repaired_manifest.iter().try_fold(0i64, |sum, entry| {
+                sum.checked_add(i64::try_from(entry.size).ok()?)
+            }).context("修复后上传目录总大小超出支持范围")?;
+            task.total_bytes = total_bytes;
+            auth
+        }
+    };
 
     if auth.status == "complete" {
         if control.load(Ordering::Acquire) != 0 { return Ok(()); }
