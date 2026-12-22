@@ -3581,6 +3581,7 @@ mod upload_log_journal_tests {
     #[test]
     fn logs_evicted_by_other_accounts_still_report_owner_overflow() {
         let mut logs = journal();
+        logs.append("account-b", "old-b".into());
         logs.append("account-a", "old-a".into());
         for i in 0..UPLOAD_LOG_HISTORY_CAPACITY {
             logs.append("account-b", format!("b-{i}"));
