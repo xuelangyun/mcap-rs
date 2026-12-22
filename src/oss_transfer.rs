@@ -19,8 +19,8 @@ use tokio::{
 
 const UPLOAD_BUFFER_UNIT_BYTES: u64 = 4 * 1024 * 1024;
 const UPLOAD_BUFFER_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
-const UPLOAD_BUFFER_PERMITS: u32 =
-    (UPLOAD_BUFFER_BUDGET_BYTES / UPLOAD_BUFFER_UNIT_BYTES) as u32;
+const UPLOAD_BUFFER_PERMITS: usize =
+    (UPLOAD_BUFFER_BUDGET_BYTES / UPLOAD_BUFFER_UNIT_BYTES) as usize;
 static UPLOAD_BUFFER_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 /// Reserve shared process-wide capacity before allocating an upload request body.
