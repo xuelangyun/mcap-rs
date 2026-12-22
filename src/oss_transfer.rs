@@ -417,8 +417,14 @@ impl OssTransferClient {
 
         match self.client.bucket(&self.bucket)?.head_object(key)?.send().await {
             Ok(output) => {
+                // The OSS SDK may expose user metadata either with the
+                // HTTP header prefix or as the normalized metadata key.
+                // Go's HeadObject map uses the normalized "sha256" form.
                 let remote_sha256 = output.metadata.iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("x-oss-meta-sha256"))
+                    .find(|(name, _)| {
+                        name.eq_ignore_ascii_case("sha256")
+                            || name.eq_ignore_ascii_case("x-oss-meta-sha256")
+                    })
                     .map(|(_, value)| value.trim());
                 Ok(Some(output.content_length == Some(size)
                     && remote_sha256.is_some_and(|value| value.eq_ignore_ascii_case(sha256))))
