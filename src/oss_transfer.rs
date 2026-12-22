@@ -363,6 +363,19 @@ pub struct RemotePart {
     pub size: u64,
 }
 
+/// Find the user SHA-256 metadata regardless of whether the SDK preserves
+/// the HTTP header prefix. The Go SDK exposes the normalized "sha256" key.
+fn find_sha256_metadata<'a>(
+    metadata: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<&'a str> {
+    metadata.into_iter()
+        .find(|(name, _)| {
+            name.eq_ignore_ascii_case("sha256")
+                || name.eq_ignore_ascii_case("x-oss-meta-sha256")
+        })
+        .map(|(_, value)| value.trim())
+}
+
 /// Authenticated OSS transfer adapter with bounded per-file part scheduling.
 pub struct OssTransferClient {
     client: aliyun_oss::client::OSSClient,
@@ -417,15 +430,9 @@ impl OssTransferClient {
 
         match self.client.bucket(&self.bucket)?.head_object(key)?.send().await {
             Ok(output) => {
-                // The OSS SDK may expose user metadata either with the
-                // HTTP header prefix or as the normalized metadata key.
-                // Go's HeadObject map uses the normalized "sha256" form.
-                let remote_sha256 = output.metadata.iter()
-                    .find(|(name, _)| {
-                        name.eq_ignore_ascii_case("sha256")
-                            || name.eq_ignore_ascii_case("x-oss-meta-sha256")
-                    })
-                    .map(|(_, value)| value.trim());
+                let remote_sha256 = find_sha256_metadata(
+                    output.metadata.iter().map(|(name, value)| (name.as_str(), value.as_str()))
+                );
                 Ok(Some(output.content_length == Some(size)
                     && remote_sha256.is_some_and(|value| value.eq_ignore_ascii_case(sha256))))
             }
@@ -940,6 +947,22 @@ mod endpoint_tests {
             normalize_oss_endpoint("https://oss-cn-shanghai.aliyuncs.com/", "")
                 .unwrap(),
             ("oss-cn-shanghai.aliyuncs.com".into(), "cn-shanghai".into())
+        );
+    }
+
+    #[test]
+    fn finds_sha256_metadata_with_normalized_or_header_name() {
+        assert_eq!(
+            find_sha256_metadata([("sha256", " abc123 ")]),
+            Some("abc123")
+        );
+        assert_eq!(
+            find_sha256_metadata([("X-OSS-META-SHA256", "DEF456")]),
+            Some("DEF456")
+        );
+        assert_eq!(
+            find_sha256_metadata([("content-type", "application/octet-stream")]),
+            None
         );
     }
 
