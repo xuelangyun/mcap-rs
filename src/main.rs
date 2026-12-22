@@ -1395,8 +1395,9 @@ async fn upload_manifest_entry(
         if context.control.load(Ordering::Acquire) != 0 {
             return Ok(());
         }
+        // Reset the per-invocation counter, but keep the last acknowledged file
+        // total visible until checkpoint progress is replayed by the retry.
         file_progress.store(0, Ordering::Relaxed);
-        persist_file_progress(&context, &entry.path, 0);
         let client = context.oss.read().await.clone();
         let result = client.upload_file_with_progress(
             &local_path,
