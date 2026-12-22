@@ -279,8 +279,8 @@ mod tests {
         assert_eq!(upload_buffer_permits(UPLOAD_BUFFER_UNIT_BYTES), 1);
         assert_eq!(upload_buffer_permits(UPLOAD_BUFFER_UNIT_BYTES + 1), 2);
         assert_eq!(upload_buffer_permits(64 * 1024 * 1024), 16);
-        assert_eq!(upload_buffer_permits(UPLOAD_BUFFER_BUDGET_BYTES), UPLOAD_BUFFER_PERMITS);
-        assert_eq!(upload_buffer_permits(UPLOAD_BUFFER_BUDGET_BYTES * 4), UPLOAD_BUFFER_PERMITS);
+        assert_eq!(upload_buffer_permits(UPLOAD_BUFFER_BUDGET_BYTES), UPLOAD_BUFFER_PERMITS as u32);
+        assert_eq!(upload_buffer_permits(UPLOAD_BUFFER_BUDGET_BYTES * 4), UPLOAD_BUFFER_PERMITS as u32);
     }
 
     #[test]
