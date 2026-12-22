@@ -672,6 +672,20 @@ impl OssTransferClient {
             bail!("OSS 上传源必须是普通文件");
         }
         let file_size = before.len();
+
+        // A previous process may have completed the OSS request but crashed
+        // before deleting its local checkpoint. Confirm the final object first
+        // so recovery does not create a second multipart session and retransmit
+        // every part.
+        if self.object_matches(key, file_size, sha256).await? == Some(true) {
+            let checkpoint_file = checkpoint_path(checkpoint_dir, local_path, key)?;
+            remove_checkpoint(&checkpoint_file)?;
+            if let Some(callback) = &on_progress {
+                callback(file_size);
+            }
+            return Ok(());
+        }
+
         if file_size < crate::uploader::MULTIPART_THRESHOLD {
             let mut file = tokio::fs::File::open(local_path)
                 .await
@@ -690,6 +704,9 @@ impl OssTransferClient {
                 bail!("上传期间文件发生变化，请重试");
             }
             self.put_bytes_with_retry(key, bytes::Bytes::from(body), sha256, &on_traffic).await?;
+            if self.object_matches(key, file_size, sha256).await? != Some(true) {
+                bail!("OSS PutObject 已返回成功，但远端对象校验未通过");
+            }
             if let Some(callback) = &on_progress {
                 callback(file_size);
             }
@@ -816,6 +833,12 @@ impl OssTransferClient {
                 remove_checkpoint(&checkpoint_file)?;
             }
             return Err(error);
+        }
+        // Keep the checkpoint until HeadObject confirms the final object.
+        // If verification fails or the process exits here, the next invocation
+        // can distinguish a completed object from an incomplete multipart upload.
+        if self.object_matches(key, file_size, sha256).await? != Some(true) {
+            bail!("OSS Multipart 已返回成功，但远端对象校验未通过");
         }
         remove_checkpoint(&checkpoint_file)?;
         Ok(())
