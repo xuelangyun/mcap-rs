@@ -11,13 +11,23 @@
     table: $("uploadReviewTable"),
     syncPending: $("reviewSyncPending"),
     syncFailed: $("reviewSyncFailed"),
-    syncFailures: $("reviewSyncFailures")
+    syncFailures: $("reviewSyncFailures"),
+    logBox: $("uploadLogBox"),
+    logCount: $("uploadLogCount"),
+    copyLog: $("uploadCopyLogBtn"),
+    clearLog: $("uploadClearLogBtn")
   };
   let snapshot = null;
   let busy = false;
   let uploadTasks = new Map();
   let loadingTasks = false;
   let uploadEvents = null;
+  let uploadLogEvents = null;
+  let uploadLogs = [];
+  let uploadLogSeq = 0;
+  let uploadLogFrame = 0;
+  let uploadLogDirtyWhileHidden = false;
+  const UPLOAD_LOG_VISIBLE_LIMIT = 300;
   const reviewStartedAt = new Map();
 
   function showNotice(message) {
@@ -235,10 +245,64 @@
     }
   }
 
+  function scheduleUploadLogRender() {
+    if (!el.logBox) return;
+    if (document.hidden) { uploadLogDirtyWhileHidden = true; return; }
+    if (uploadLogFrame) return;
+    uploadLogFrame = requestAnimationFrame(renderUploadLogs);
+  }
+
+  function renderUploadLogs() {
+    uploadLogFrame = 0;
+    if (!el.logBox) return;
+    if (document.hidden) { uploadLogDirtyWhileHidden = true; return; }
+    uploadLogDirtyWhileHidden = false;
+    const box = el.logBox;
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 28;
+    const fragment = document.createDocumentFragment();
+    for (const line of uploadLogs) {
+      const node = document.createElement("div");
+      node.className = "upload-log-line";
+      node.textContent = line;
+      fragment.append(node);
+    }
+    box.replaceChildren(fragment);
+    el.logCount.textContent = String(uploadLogs.length);
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  function applyUploadLogEvent(payload) {
+    if (!payload || !Number.isSafeInteger(payload.seq)) return;
+    if (payload.seq < uploadLogSeq) return;
+    const incoming = Array.isArray(payload.logs) ? payload.logs.filter((line) => typeof line === "string") : [];
+    if (payload.reset) {
+      uploadLogs = incoming.slice(-UPLOAD_LOG_VISIBLE_LIMIT);
+    } else if (payload.seq > uploadLogSeq && incoming.length) {
+      uploadLogs.push(...incoming);
+      if (uploadLogs.length > UPLOAD_LOG_VISIBLE_LIMIT) uploadLogs = uploadLogs.slice(-UPLOAD_LOG_VISIBLE_LIMIT);
+    }
+    uploadLogSeq = payload.seq;
+    scheduleUploadLogRender();
+  }
+
+  function connectUploadLogEvents() {
+    if (uploadLogEvents || !el.logBox) return;
+    const source = new EventSource("/api/upload/log-events");
+    uploadLogEvents = source;
+    source.addEventListener("log", (event) => {
+      try { applyUploadLogEvent(JSON.parse(event.data)); }
+      catch (error) { console.warn("解析上传日志事件失败：", error); }
+    });
+    source.addEventListener("error", () => {
+      if (source.readyState === EventSource.CLOSED && uploadLogEvents === source) uploadLogEvents = null;
+    });
+  }
+
   function connectUploadEvents() {
     if (uploadEvents) return;
     const source = new EventSource("/api/upload/events");
     uploadEvents = source;
+    connectUploadLogEvents();
     source.addEventListener("tasks", (event) => {
       try {
         const data = JSON.parse(event.data);
@@ -300,6 +364,11 @@
         uploadTasks = new Map();
         uploadEvents?.close();
         uploadEvents = null;
+        uploadLogEvents?.close();
+        uploadLogEvents = null;
+        uploadLogs = [];
+        uploadLogSeq = 0;
+        scheduleUploadLogRender();
         render();
         return;
       }
@@ -424,7 +493,31 @@
     loadUploadTasks();
   });
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) loadUploadTasks();
+    if (!document.hidden) {
+      loadUploadTasks();
+      if (uploadLogDirtyWhileHidden) scheduleUploadLogRender();
+    }
+  });
+  el.copyLog?.addEventListener("click", async (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    try {
+      await navigator.clipboard.writeText(uploadLogs.join("\\n"));
+      showNotice("已复制全部上传日志。");
+    } catch (_) { showError("当前浏览器不支持剪贴板写入。"); }
+  });
+  el.clearLog?.addEventListener("click", async (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    el.clearLog.disabled = true;
+    try {
+      const response = await fetch("/api/upload/logs/clear", { method: "POST", cache: "no-store" });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "清空上传日志失败");
+      applyUploadLogEvent({ seq: Number(data.seq), logs: [], reset: true });
+      showNotice("上传日志已清空。");
+    } catch (error) { showError(error.message); }
+    finally { el.clearLog.disabled = false; }
   });
   el.scan.addEventListener("click", scan);
   el.root.addEventListener("keydown", (event) => {
