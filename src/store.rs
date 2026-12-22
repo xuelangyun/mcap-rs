@@ -710,6 +710,39 @@ impl Store {
         Ok(())
     }
 
+    /// Change only the task status, preserving progress written by the active worker.
+    pub fn control_upload_task_status(
+        &self,
+        owner_id: &str,
+        source_id: &str,
+        action: &str,
+        updated_at: &str,
+    ) -> Result<Option<String>> {
+        if owner_id.trim().is_empty() || source_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let current: Option<String> = connection.query_row(
+            "SELECT status FROM upload_tasks WHERE owner_id=?1 AND source_id=?2",
+            params![owner_id.trim(), source_id.trim()],
+            |row| row.get(0),
+        ).optional()?;
+        let Some(current) = current else { return Ok(None); };
+        let next = match action {
+            "pause" if matches!(current.as_str(), "queued" | "preparing" | "authorizing" | "uploading" | "verifying") => "paused",
+            "resume" if current == "paused" => "queued",
+            "cancel" if !matches!(current.as_str(), "completed" | "completing" | "cancelled") => "cancelled",
+            _ => return Ok(None),
+        };
+        let changed = connection.execute(
+            "UPDATE upload_tasks SET status=?3, error_message='', updated_at=?4
+             WHERE owner_id=?1 AND source_id=?2 AND status=?5",
+            params![owner_id.trim(), source_id.trim(), next, updated_at, current],
+        )?;
+        if changed == 1 { Ok(Some(next.to_owned())) } else { Ok(None) }
+    }
+
     /// Atomically transition a task only while it still has the expected state.
     pub fn update_upload_task_if_status(
         &self,
