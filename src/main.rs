@@ -1427,17 +1427,23 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
                     (state, receiver, owner_id, initial, cursor, auth_check, last_emit, pending)));
             }
             if !initial {
-                loop {
-                    tokio::select! {
-                        changed = receiver.changed() => {
-                            if changed.is_err() { return None; }
-                            break;
-                        }
-                        _ = auth_check.tick() => {
-                            let settings = state.upload_settings.get();
-                            let cloud = state.cloud_auth.snapshot(&settings.api_url);
-                            if !cloud.logged_in || cloud.session.as_ref().is_none_or(|session| session.id != owner_id) {
-                                return None;
+                // The initial snapshot may race with a notification that was
+                // already observed by borrow_and_update(). Check the journal
+                // before sleeping so that such entries cannot be stranded.
+                let (journal_version, _, _) = upload_event_journal_since(&state, cursor);
+                if journal_version == cursor {
+                    loop {
+                        tokio::select! {
+                            changed = receiver.changed() => {
+                                if changed.is_err() { return None; }
+                                break;
+                            }
+                            _ = auth_check.tick() => {
+                                let settings = state.upload_settings.get();
+                                let cloud = state.cloud_auth.snapshot(&settings.api_url);
+                                if !cloud.logged_in || cloud.session.as_ref().is_none_or(|session| session.id != owner_id) {
+                                    return None;
+                                }
                             }
                         }
                     }
@@ -1478,7 +1484,6 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
                     Err(error) => {
                         let event = Event::default().event("tasks")
                             .data(serde_json::json!({ "error": format!("读取上传任务状态失败: {error}") }).to_string());
-                        cursor = latest;
                         last_emit = tokio::time::Instant::now();
                         return Some((Ok::<Event, std::convert::Infallible>(event),
                             (state, receiver, owner_id, false, cursor, auth_check, last_emit, pending)));
@@ -1506,8 +1511,7 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
                     UploadEventKind::Progress => {}
                 }
             }
-            cursor = latest;
-
+            let previous_cursor = cursor;
             let mut requested_ids = patch_ids.iter().chain(progress_ids.iter()).cloned().collect::<Vec<_>>();
             requested_ids.sort_unstable();
             requested_ids.dedup();
@@ -1518,11 +1522,13 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
                         let event = Event::default().event("patch")
                             .data(serde_json::json!({ "error": format!("读取上传任务状态失败: {error}") }).to_string());
                         last_emit = tokio::time::Instant::now();
+                        cursor = previous_cursor;
                         return Some((Ok::<Event, std::convert::Infallible>(event),
                             (state, receiver, owner_id, false, cursor, auth_check, last_emit, pending)));
                     }
                 }
             };
+            cursor = latest;
             let by_id = tasks.into_iter().map(|task| (task.source_id.clone(), task))
                 .collect::<HashMap<_, _>>();
             let changed_tasks = patch_ids.iter().filter_map(|id| by_id.get(id).cloned()).collect::<Vec<_>>();
