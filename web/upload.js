@@ -96,8 +96,19 @@
       const taskCell = document.createElement("td");
       const task = uploadTasks.get(item.id.split("\\").join("/"));
       const taskLabels = { queued: "排队中", preparing: "准备中", authorizing: "授权中", uploading: "上传中", verifying: "校验中", completing: "云端确认中", completed: "已完成", paused: "已暂停", error: "失败", cancelled: "已取消" };
-      taskCell.textContent = task ? (taskLabels[task.status] || task.status) : "-";
-      if (task && task.errorMessage) taskCell.title = task.errorMessage;
+      if (!task) {
+        taskCell.textContent = "-";
+      } else {
+        const status = taskLabels[task.status] || task.status;
+        const total = Math.max(0, Number(task.totalBytes) || 0);
+        const transferred = Math.max(0, Number(task.transferredBytes) || 0);
+        const percent = total > 0 ? Math.min(100, Math.max(0, transferred / total * 100)) : 0;
+        taskCell.textContent = ["uploading", "verifying", "completing"].includes(task.status) && total > 0
+          ? status + " · " + percent.toFixed(1) + "%"
+          : status;
+        if (task.currentFile) taskCell.title = task.currentFile;
+        if (task.errorMessage) taskCell.title = [taskCell.title, task.errorMessage].filter(Boolean).join("\n");
+      }
       tr.append(taskCell);
       const actions = document.createElement("td");
       actions.className = "upload-review-actions";
@@ -118,7 +129,7 @@
       const enqueue = document.createElement("button");
       enqueue.type = "button";
       enqueue.className = "btn btn-primary btn-sm";
-      enqueue.textContent = task ? "上传任务" : "加入上传队列";
+      enqueue.textContent = task && ["error", "cancelled"].includes(task.status) ? "重新入队" : task ? "上传任务" : "加入上传队列";
       enqueue.disabled = busy || item.status !== "pass" || item.uploaded || Boolean(item.error)
         || Boolean(task && ["queued", "preparing", "authorizing", "uploading", "verifying", "completing", "completed", "paused"].includes(task.status));
       enqueue.addEventListener("click", () => enqueueUpload(item, enqueue));
@@ -304,6 +315,13 @@
 
   loadReviewSync();
   loadUploadTasks();
+  window.addEventListener("focus", () => {
+    loadReviewSync();
+    loadUploadTasks();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) loadUploadTasks();
+  });
   el.scan.addEventListener("click", scan);
   el.root.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
