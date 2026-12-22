@@ -2550,3 +2550,35 @@ th[aria-sort="descending"] .sort-indicator::after {
     flex-direction: column;
   }
 }
+
+
+.upload-log-card { min-width: 0; }
+.upload-log-details { min-width: 0; }
+.upload-log-head {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  cursor: pointer;
+  list-style: none;
+  padding: 0.75rem 0.9rem;
+  font-size: 0.85rem;
+  font-weight: 650;
+}
+.upload-log-head::-webkit-details-marker { display: none; }
+.upload-log-details:not([open]) .upload-log-head { border-bottom: 0; }
+.upload-log-count { color: var(--text-muted); font-size: 0.75rem; font-weight: 500; }
+.upload-log-actions { display: inline-flex; gap: 0.35rem; margin-left: auto; }
+.upload-log-box {
+  max-height: 280px;
+  min-height: 72px;
+  overflow: auto;
+  padding: 0.65rem 0.85rem;
+  border-top: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-size: 0.72rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.upload-log-line { padding: 0.08rem 0; }
