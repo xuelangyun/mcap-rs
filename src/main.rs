@@ -159,9 +159,9 @@ fn append_upload_log(state: &StateData, owner_id: &str, message: impl AsRef<str>
     state.upload_log_events.send_modify(|current| *current = seq);
 }
 
-fn upload_log_snapshot(state: &StateData, owner_id: &str, cursor: u64) -> (u64, Vec<String>, bool) {
+fn upload_log_snapshot(state: &StateData, owner_id: &str, cursor: u64, limit: usize) -> (u64, Vec<String>, bool) {
     state.upload_log_journal.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-        .since(owner_id, cursor, UPLOAD_LOG_INITIAL_LIMIT)
+        .since(owner_id, cursor, limit)
 }
 
 fn notify_upload_task(state: &StateData, owner_id: &str, source_id: &str, kind: UploadEventKind) {
@@ -1703,7 +1703,10 @@ async fn upload_log_events(State(state): State<StateData>) -> axum::response::Re
             let settings = state.upload_settings.get();
             let cloud = state.cloud_auth.snapshot(&settings.api_url);
             if !cloud.logged_in || cloud.session.as_ref().is_none_or(|session| session.id != owner_id) { return None; }
-            let (latest, logs, reset) = upload_log_snapshot(&state, &owner_id, cursor);
+            // Initial replay stays small; later deltas can drain the full bounded journal
+            // so bursts larger than the initial batch are never skipped by advancing the cursor.
+            let limit = if initial { UPLOAD_LOG_INITIAL_LIMIT } else { UPLOAD_LOG_HISTORY_CAPACITY };
+            let (latest, logs, reset) = upload_log_snapshot(&state, &owner_id, cursor, limit);
             cursor = latest;
             let event = Event::default().event("log").data(serde_json::json!({
                 "seq": latest, "logs": logs, "reset": reset
