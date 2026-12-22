@@ -618,6 +618,18 @@ async fn cloud_register(
     }
 }
 
+fn cloud_review_matches_episode(
+    review: &cloud_auth::CloudReviewRecord,
+    review_id: &str,
+    source_id: &str,
+    episode_id: &str,
+) -> bool {
+    review.id == review_id
+        && review.source_id.replace('\\', "/") == source_id.replace('\\', "/")
+        && review.episode_id == episode_id
+        && review.status == "pass"
+}
+
 async fn authorize_cloud_upload(
     State(state): State<StateData>,
     Json(request): Json<cloud_auth::UploadAuthorizeRequest>,
@@ -747,10 +759,7 @@ async fn authorize_cloud_upload(
         ).into_response(),
     };
     let review_confirmed = review_status.reviews.iter().any(|review| {
-        review.id == request.review_id
-            && review.source_id.replace('\\', "/") == target_id
-            && review.episode_id == row.uuid
-            && review.status == "pass"
+        cloud_review_matches_episode(review, &request.review_id, &target_id, &row.uuid)
     });
     if !review_confirmed {
         return (
@@ -1948,4 +1957,37 @@ mod tests {
         assert_eq!(unix_seconds_to_ns("1.1234567890"), None);
     }
 
+}
+
+
+#[cfg(test)]
+mod upload_review_validation_tests {
+    use super::*;
+
+    fn review(id: &str, source_id: &str, episode_id: &str, status: &str) -> cloud_auth::CloudReviewRecord {
+        cloud_auth::CloudReviewRecord {
+            id: id.to_owned(),
+            source_id: source_id.to_owned(),
+            episode_id: episode_id.to_owned(),
+            status: status.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn accepts_only_exact_pass_review_for_episode() {
+        let record = review("review-1", "task/episode-1", "episode-1", "pass");
+        assert!(cloud_review_matches_episode(&record, "review-1", "task/episode-1", "episode-1"));
+        assert!(!cloud_review_matches_episode(&record, "review-2", "task/episode-1", "episode-1"));
+        assert!(!cloud_review_matches_episode(&record, "review-1", "task/episode-2", "episode-1"));
+        assert!(!cloud_review_matches_episode(&record, "review-1", "task/episode-1", "episode-2"));
+        assert!(!cloud_review_matches_episode(&review("review-1", "task/episode-1", "episode-1", "pending"), "review-1", "task/episode-1", "episode-1"));
+    }
+
+    #[test]
+    fn normalizes_windows_source_separators_without_weakening_identity_match() {
+        let record = review("review-1", r"task\episode-1", "episode-1", "pass");
+        assert!(cloud_review_matches_episode(&record, "review-1", "task/episode-1", "episode-1"));
+        assert!(!cloud_review_matches_episode(&record, "review-1", "task/other", "episode-1"));
+    }
 }
