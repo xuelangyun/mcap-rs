@@ -36,7 +36,7 @@ use std::{
     time::Duration,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, RwLock, Semaphore};
+use tokio::sync::{Notify, RwLock};
 
 const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
 const APP_JS: &[u8] = include_bytes!("../web/app.js");
@@ -56,6 +56,7 @@ struct StateData {
     upload_library: Arc<upload_library_store::UploadLibraryStore>,
     review_sync_lock: Arc<tokio::sync::Mutex<()>>,
     upload_controls: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicU64>>>>,
+    file_limiter: Arc<DynamicFileLimiter>,
 }
 
 #[derive(Serialize)]
@@ -228,6 +229,7 @@ async fn main() -> anyhow::Result<()> {
         upload_state_dir.join("roots.json"),
     )?);
     let stop = Arc::new(Notify::new());
+    let initial_file_limit = file_concurrency_for_packages(upload_settings.get().concurrency);
     let state = StateData {
         root,
         workers: workers.max(1),
@@ -238,6 +240,7 @@ async fn main() -> anyhow::Result<()> {
         upload_library,
         review_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         upload_controls: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        file_limiter: Arc::new(DynamicFileLimiter::new(initial_file_limit)),
     };
 
     // Keep the cloud policy lease fresh while the app is running, matching Go's
@@ -742,12 +745,11 @@ async fn upload_worker_loop(state: StateData) {
                 queued.push(task);
             }
         }
-        let file_concurrency = file_concurrency_for_packages(settings.concurrency);
-        let file_limiter = Arc::new(Semaphore::new(file_concurrency));
+        state.file_limiter.set_limit(file_concurrency_for_packages(settings.concurrency));
         let mut workers = Vec::with_capacity(queued.len());
         for task in queued {
             let worker_state = state.clone();
-            let worker_file_limiter = file_limiter.clone();
+            let worker_file_limiter = state.file_limiter.clone();
             workers.push(tokio::spawn(async move {
                 let key = upload_control_key(&task.owner_id, &task.source_id);
                 let control = {
@@ -786,7 +788,7 @@ async fn execute_upload_task(
     state: &StateData,
     mut task: store::UploadTaskRecord,
     control: Arc<AtomicU64>,
-    file_limiter: Arc<Semaphore>,
+    file_limiter: Arc<DynamicFileLimiter>,
 ) -> anyhow::Result<()> {
     if control.load(Ordering::Acquire) != 0 { return Ok(()); }
     let settings = state.upload_settings.get();
@@ -1283,6 +1285,57 @@ fn file_concurrency_for_packages(package_concurrency: usize) -> usize {
     package_concurrency.saturating_mul(2).clamp(4, 12)
 }
 
+struct DynamicFileLimiter {
+    state: std::sync::Mutex<DynamicFileLimiterState>,
+    changed: Notify,
+}
+struct DynamicFileLimiterState { active: usize, limit: usize }
+
+impl DynamicFileLimiter {
+    fn new(limit: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(DynamicFileLimiterState { active: 0, limit: limit.max(1) }),
+            changed: Notify::new(),
+        }
+    }
+    fn set_limit(&self, limit: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.limit = limit.max(1);
+        drop(state);
+        self.changed.notify_waiters();
+    }
+    async fn acquire(self: &Arc<Self>) -> DynamicFilePermit {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if state.active < state.limit {
+                    state.active += 1;
+                    return DynamicFilePermit { limiter: self.clone() };
+                }
+            }
+            notified.await;
+        }
+    }
+    #[cfg(test)]
+    fn snapshot(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        (state.active, state.limit)
+    }
+}
+struct DynamicFilePermit { limiter: Arc<DynamicFileLimiter> }
+impl Drop for DynamicFilePermit {
+    fn drop(&mut self) {
+        let mut state = self.limiter.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.active = state.active.saturating_sub(1);
+        drop(state);
+        self.limiter.changed.notify_waiters();
+    }
+}
+
+
 #[derive(Clone)]
 struct FileUploadContext {
     state: StateData,
@@ -1294,7 +1347,7 @@ struct FileUploadContext {
     resume_existing_session: bool,
     total_bytes: i64,
     control: Arc<AtomicU64>,
-    file_limiter: Arc<Semaphore>,
+    file_limiter: Arc<DynamicFileLimiter>,
     oss: Arc<RwLock<Arc<crate::oss_transfer::OssTransferClient>>>,
     sts_refresh_gate: Arc<tokio::sync::Mutex<()>>,
     sts_generation: Arc<AtomicU64>,
@@ -1335,8 +1388,7 @@ async fn upload_manifest_entry(
     context: FileUploadContext,
     entry: crate::uploader::ManifestEntry,
 ) -> anyhow::Result<()> {
-    let _file_slot = context.file_limiter.clone().acquire_owned().await
-        .context("等待全局文件上传并发槽失败")?;
+    let _file_slot = context.file_limiter.acquire().await;
     if context.control.load(Ordering::Acquire) != 0
         || context.abort_remaining_files.load(Ordering::Acquire)
     {
@@ -1739,7 +1791,10 @@ async fn update_upload_settings(
     Json(request): Json<upload_settings::UploadSettings>,
 ) -> impl IntoResponse {
     match state.upload_settings.update(request) {
-        Ok(settings) => (StatusCode::OK, Json(settings)).into_response(),
+        Ok(settings) => {
+            state.file_limiter.set_limit(file_concurrency_for_packages(settings.concurrency));
+            (StatusCode::OK, Json(settings)).into_response()
+        },
         Err(error) => (
             StatusCode::BAD_REQUEST,
             Json(ApiError { error: error.to_string() }),
@@ -2639,6 +2694,33 @@ fn same_origin(headers: &HeaderMap) -> bool {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+
+    #[tokio::test]
+    async fn dynamic_file_limiter_applies_limit_changes_without_restarting_uploads() {
+        let limiter = Arc::new(DynamicFileLimiter::new(2));
+        let first = limiter.acquire().await;
+        let second = limiter.acquire().await;
+        assert_eq!(limiter.snapshot(), (2, 2));
+        limiter.set_limit(1);
+        drop(first);
+        assert_eq!(limiter.snapshot(), (1, 1));
+        let waiting_limiter = limiter.clone();
+        let waiting = tokio::spawn(async move { waiting_limiter.acquire().await });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(second);
+        let third = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await.expect("reduced limiter should wake after a permit is released")
+            .expect("permit task should not panic");
+        assert_eq!(limiter.snapshot(), (1, 1));
+        limiter.set_limit(3);
+        let fourth = limiter.acquire().await;
+        let fifth = limiter.acquire().await;
+        assert_eq!(limiter.snapshot(), (3, 3));
+        drop((third, fourth, fifth));
+        assert_eq!(limiter.snapshot(), (0, 3));
+    }
 
     #[test]
     fn file_concurrency_matches_go_package_scaling() {
