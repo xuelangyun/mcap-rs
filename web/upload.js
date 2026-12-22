@@ -256,6 +256,37 @@
         loadUploadTasks();
       }
     });
+    source.addEventListener("patch", (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        for (const sourceId of Array.isArray(data.removed) ? data.removed : []) {
+          uploadTasks.delete(String(sourceId || "").split("\\\\").join("/"));
+        }
+        for (const task of Array.isArray(data.tasks) ? data.tasks : []) {
+          const key = String(task.sourceId || "").split("\\\\").join("/");
+          if (key) uploadTasks.set(key, task);
+        }
+        render();
+      } catch (error) {
+        console.warn("解析上传任务增量事件失败：", error);
+        loadUploadTasks();
+      }
+    });
+    source.addEventListener("progress", (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        for (const progress of Array.isArray(data.activeTasks) ? data.activeTasks : []) {
+          const key = String(progress.sourceId || "").split("\\\\").join("/");
+          if (!key) continue;
+          const current = uploadTasks.get(key);
+          if (current) uploadTasks.set(key, { ...current, ...progress });
+        }
+        render();
+      } catch (error) {
+        console.warn("解析上传进度事件失败：", error);
+        loadUploadTasks();
+      }
+    });
     source.addEventListener("error", () => {
       if (source.readyState === EventSource.CLOSED && uploadEvents === source) uploadEvents = null;
     });
