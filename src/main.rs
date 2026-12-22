@@ -30,8 +30,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     path::{Component, Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicU64},
+    time::Duration,
 };
+use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
@@ -252,6 +254,7 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    tokio::spawn(upload_worker_loop(state.clone()));
     let app = Router::new()
         .route("/api/config", get(config))
         .route("/api/scan", post(scan))
@@ -689,6 +692,219 @@ async fn enqueue_upload_task(
         "manifestFiles": manifest.len(),
         "message": "已加入上传队列；当前版本尚未启动后台 OSS 传输执行器。"
     }))).into_response()
+}
+
+async fn upload_worker_loop(state: StateData) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let settings = state.upload_settings.get();
+        if settings.api_url.is_empty() { continue; }
+        let cloud = state.cloud_auth.snapshot(&settings.api_url);
+        let Some(user) = cloud.session.filter(|_| cloud.logged_in && !cloud.locked) else { continue; };
+        let tasks = match state.store.load_upload_tasks(&user.id) {
+            Ok(tasks) => tasks,
+            Err(error) => { eprintln!("读取上传任务失败: {error}"); continue; }
+        };
+        let queued = tasks.into_iter().filter(|task| task.status == "queued")
+            .take(settings.concurrency.max(1)).collect::<Vec<_>>();
+        let mut workers = Vec::with_capacity(queued.len());
+        for task in queued {
+            let worker_state = state.clone();
+            workers.push(tokio::spawn(async move {
+                if let Err(error) = execute_upload_task(&worker_state, task.clone()).await {
+                    eprintln!("上传任务 {} 失败: {error:#}", task.source_id);
+                    let mut failed = task;
+                    failed.status = "error".to_owned();
+                    failed.error_message = format!("{error:#}");
+                    failed.retry_count = failed.retry_count.saturating_add(1);
+                    failed.updated_at = chrono::Utc::now().to_rfc3339();
+                    let _ = worker_state.store.upsert_upload_task(&failed);
+                }
+            }));
+        }
+        for worker in workers { let _ = worker.await; }
+    }
+}
+
+async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecord) -> anyhow::Result<()> {
+    let settings = state.upload_settings.get();
+    let cloud = cloud_snapshot_with_review_counts(state, &settings.api_url);
+    let user = cloud.session.filter(|_| cloud.logged_in && !cloud.locked)
+        .context("云端账号未登录或当前策略已锁定")?;
+    let library = state.upload_library.clone();
+    let snapshot = tokio::task::spawn_blocking(move || library.refresh()).await??;
+    let row = snapshot.episodes.into_iter()
+        .find(|row| row.id.replace('\\', "/") == task.source_id)
+        .context("上传数据已不在当前采集目录中")?;
+    anyhow::ensure!(row.uuid == task.episode_id, "采集数据 UUID 已变化，拒绝继续上传");
+    anyhow::ensure!(row.status == "pass" && !row.uploaded && row.error.is_empty(),
+        "只有目录状态正常、尚未上传的合格数据可以上传");
+
+    task.status = "preparing".to_owned();
+    task.error_message.clear();
+    task.updated_at = chrono::Utc::now().to_rfc3339();
+    state.store.upsert_upload_task(&task)?;
+    flush_pending_review_sync(state).await;
+    match state.store.review_sync_status(&user.id, &task.source_id)? {
+        Some((status, error)) => anyhow::bail!("质检记录尚未完成云端同步（{status}）：{error}"),
+        None => {}
+    }
+
+    let directory = PathBuf::from(&row.directory);
+    let manifest = tokio::task::spawn_blocking({
+        let directory = directory.clone();
+        move || crate::uploader::create_manifest(&directory, None)
+    }).await??;
+    crate::uploader::validate_upload_manifest(&manifest)?;
+    let total_bytes = manifest.iter().try_fold(0i64, |sum, entry| {
+        sum.checked_add(i64::try_from(entry.size).ok()?)
+    }).context("上传目录总大小超出支持范围")?;
+    task.total_bytes = total_bytes;
+    task.transferred_bytes = 0;
+    task.progress = 0.0;
+    state.store.upsert_upload_task(&task)?;
+
+    let identity = crate::uploader::compute_recording_identity(&directory, Path::new(&row.file))?;
+    let status = state.cloud_auth.check_uploads_status(
+        &settings.api_url, &settings.client_version,
+        cloud_auth::UploadStatusRequest { sources: vec![cloud_auth::UploadStatusSource {
+            source_id: task.source_id.clone(),
+            identity: cloud_auth::RecordingIdentity {
+                final_file: identity.final_file, size: identity.size as i64,
+                mtime_ms: identity.mtime_ms, record_sha256: identity.record_sha256,
+            },
+        }] },
+    ).await?;
+    let review = status.reviews.iter().find(|review|
+        cloud_review_matches_episode(review, &review.id, &task.source_id, &row.uuid)
+    ).context("云端未确认该数据对应的合格质检记录")?;
+
+    let meta_path = crate::uploader::validate_upload_path(&directory, "meta.json")?;
+    let meta: serde_json::Value = serde_json::from_slice(&tokio::fs::read(&meta_path).await?)
+        .context("解析 meta.json 失败")?;
+    let cloud_manifest = manifest.iter().map(|entry| cloud_auth::CloudManifestEntry {
+        path: entry.path.clone(), size: entry.size as i64, sha256: entry.sha256.clone(),
+    }).collect();
+    task.status = "authorizing".to_owned();
+    task.updated_at = chrono::Utc::now().to_rfc3339();
+    state.store.upsert_upload_task(&task)?;
+    let auth = state.cloud_auth.authorize_upload(
+        &settings.api_url, &settings.client_version,
+        cloud_auth::UploadAuthorizeRequest {
+            review_id: review.id.clone(), relative_directory: task.source_id.clone(),
+            manifest: cloud_manifest, resume: true, meta, metadata_policy: "cloud-original".to_owned(),
+        },
+    ).await?;
+
+    if auth.status == "complete" {
+        let receipt = crate::uploader::write_upload_receipt(
+            &directory, Path::new(&row.file), &auth.upload_id, &auth.prefix, &auth.completed_at,
+        )?;
+        task.status = "completed".to_owned();
+        task.upload_id = auth.upload_id;
+        task.prefix = auth.prefix;
+        task.progress = 1.0;
+        task.transferred_bytes = total_bytes;
+        task.completed_at = receipt.completed_at;
+        task.updated_at = chrono::Utc::now().to_rfc3339();
+        task.error_message.clear();
+        state.store.upsert_upload_task(&task)?;
+        return Ok(());
+    }
+
+    anyhow::ensure!(auth.bucket == "prt-embodied-data", "云端返回了不允许的 OSS Bucket");
+    anyhow::ensure!(auth.region == "cn-beijing", "云端返回了不允许的 OSS Region");
+    anyhow::ensure!(matches!(auth.endpoint.trim(),
+        "oss-cn-beijing.aliyuncs.com" | "oss-cn-beijing-internal.aliyuncs.com"
+        | "https://oss-cn-beijing.aliyuncs.com" | "https://oss-cn-beijing-internal.aliyuncs.com"),
+        "云端返回了不允许的 OSS Endpoint");
+    anyhow::ensure!(crate::uploader::valid_upload_prefix(&auth.prefix), "云端返回的 OSS 前缀无效");
+    let credentials = auth.credentials.as_ref().context("云端未返回 OSS STS 凭据")?;
+    anyhow::ensure!(!credentials.access_key_id.trim().is_empty()
+        && !credentials.access_key_secret.trim().is_empty()
+        && !credentials.security_token.trim().is_empty(), "OSS STS 凭据不完整");
+
+    task.upload_id = auth.upload_id.clone();
+    task.prefix = auth.prefix.clone();
+    task.status = "uploading".to_owned();
+    task.updated_at = chrono::Utc::now().to_rfc3339();
+    state.store.upsert_upload_task(&task)?;
+
+    let checkpoint_root = Path::new(state.store.path()).parent().unwrap_or_else(|| Path::new("."))
+        .join("mcap-time-upload").join("checkpoints");
+    let checkpoint_id = format!("{:x}", Sha256::digest(format!("{}:{}", task.source_id, auth.upload_id).as_bytes()));
+    let checkpoint_dir = checkpoint_root.join(checkpoint_id);
+    tokio::fs::create_dir_all(&checkpoint_dir).await?;
+    let oss = crate::oss_transfer::OssTransferClient::new(&auth.endpoint, &auth.region, &auth.bucket, credentials)?;
+    let mut completed_before = 0u64;
+    let prefix = auth.prefix.trim_end_matches('/');
+    for entry in &manifest {
+        let local_path = crate::uploader::validate_upload_path(&directory, &entry.path)?;
+        let metadata = tokio::fs::symlink_metadata(&local_path).await?;
+        anyhow::ensure!(!metadata.file_type().is_symlink() && metadata.is_file()
+            && metadata.len() == entry.size, "上传前文件发生变化：{}", entry.path);
+        let hash_path = local_path.clone();
+        let expected_hash = entry.sha256.clone();
+        let actual_hash = tokio::task::spawn_blocking(move ||
+            crate::uploader::compute_file_sha256(&hash_path, None)
+        ).await??;
+        anyhow::ensure!(actual_hash == expected_hash, "上传前文件 SHA-256 已变化：{}", entry.path);
+
+        let base = completed_before;
+        let progress_store = state.store.clone();
+        let mut progress_task = task.clone();
+        let file_name = entry.path.clone();
+        let total = total_bytes;
+        let callback: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |file_bytes| {
+            let current = base.saturating_add(file_bytes).min(total.max(0) as u64);
+            progress_task.current_file = file_name.clone();
+            progress_task.transferred_bytes = current as i64;
+            progress_task.progress = if total > 0 { current as f64 / total as f64 } else { 0.0 };
+            progress_task.updated_at = chrono::Utc::now().to_rfc3339();
+            let _ = progress_store.upsert_upload_task(&progress_task);
+        });
+        let key = format!("{prefix}/{}", entry.path);
+        oss.upload_file_with_progress(&local_path, &key, &entry.sha256, &checkpoint_dir,
+            12, Some(callback), None).await?;
+        completed_before = completed_before.saturating_add(entry.size);
+        task.transferred_bytes = completed_before as i64;
+        task.progress = if total_bytes > 0 { completed_before as f64 / total_bytes as f64 } else { 1.0 };
+        task.current_file = entry.path.clone();
+        task.updated_at = chrono::Utc::now().to_rfc3339();
+        state.store.upsert_upload_task(&task)?;
+    }
+
+    let after_directory = directory.clone();
+    let after_manifest = tokio::task::spawn_blocking(move ||
+        crate::uploader::create_manifest(&after_directory, None)
+    ).await??;
+    anyhow::ensure!(crate::uploader::manifest_equal(&manifest, &after_manifest),
+        "上传期间目录发生变化，云端不会确认完成，请重新质检");
+    task.status = "verifying".to_owned();
+    task.progress = 1.0;
+    task.transferred_bytes = total_bytes;
+    task.updated_at = chrono::Utc::now().to_rfc3339();
+    state.store.upsert_upload_task(&task)?;
+
+    state.cloud_auth.complete_upload(&settings.api_url, &settings.client_version,
+        &auth.upload_id, auth.resumed).await?;
+    let receipt = crate::uploader::write_upload_receipt(
+        &directory, Path::new(&row.file), &auth.upload_id, &auth.prefix, "",
+    )?;
+    task.status = "completed".to_owned();
+    task.completed_at = receipt.completed_at;
+    task.progress = 1.0;
+    task.transferred_bytes = total_bytes;
+    task.error_message.clear();
+    task.updated_at = chrono::Utc::now().to_rfc3339();
+    state.store.upsert_upload_task(&task)?;
+    let _ = state.cloud_auth.report_upload_progress(&settings.api_url, &settings.client_version,
+        cloud_auth::UploadProgressReport {
+            source_id: task.source_id.clone(), upload_id: auth.upload_id,
+            status: "completed".to_owned(), progress: 1.0,
+            transferred_bytes: total_bytes, total_bytes, error: None,
+        }).await;
+    Ok(())
 }
 
 async fn get_upload_tasks(State(state): State<StateData>) -> impl IntoResponse {
