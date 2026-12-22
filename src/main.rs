@@ -2637,6 +2637,18 @@ mod tests {
     use axum::http::HeaderValue;
 
     #[test]
+    fn file_concurrency_matches_go_package_scaling() {
+        assert_eq!(file_concurrency_for_packages(0), 4);
+        assert_eq!(file_concurrency_for_packages(1), 4);
+        assert_eq!(file_concurrency_for_packages(2), 4);
+        assert_eq!(file_concurrency_for_packages(3), 6);
+        assert_eq!(file_concurrency_for_packages(4), 8);
+        assert_eq!(file_concurrency_for_packages(5), 10);
+        assert_eq!(file_concurrency_for_packages(6), 12);
+        assert_eq!(file_concurrency_for_packages(32), 12);
+    }
+
+    #[test]
     fn matches_unique_cloud_task_using_normalized_prt_directory_code() {
         let tasks = vec![
             cloud_auth::CloudTask { id: "PRT-544".into(), name: "Pick and place".into(), ..Default::default() },
