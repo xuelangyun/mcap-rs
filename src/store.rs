@@ -1877,6 +1877,46 @@ mod tests {
     }
 
     #[test]
+    fn upload_task_control_status_preserves_transfer_counters() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("upload-task-status.sqlite")).unwrap();
+        let task = UploadTaskRecord {
+            owner_id: "account-a".into(),
+            source_id: "task/episode-2".into(),
+            status: "uploading".into(),
+            progress: 0.4,
+            transferred_bytes: 40,
+            total_bytes: 100,
+            current_file: "record.FIN.mcap".into(),
+            ..UploadTaskRecord::default()
+        };
+        store.upsert_upload_task(&task).unwrap();
+
+        assert_eq!(
+            store.control_upload_task_status("account-a", "task/episode-2", "pause", "now").unwrap(),
+            Some("paused".into())
+        );
+        let paused = store.load_upload_tasks("account-a").unwrap().remove(0);
+        assert_eq!(paused.status, "paused");
+        assert_eq!(paused.progress, 0.4);
+        assert_eq!(paused.transferred_bytes, 40);
+        assert_eq!(paused.current_file, "record.FIN.mcap");
+
+        assert_eq!(
+            store.control_upload_task_status("account-a", "task/episode-2", "resume", "later").unwrap(),
+            Some("queued".into())
+        );
+        assert_eq!(
+            store.control_upload_task_status("account-a", "task/episode-2", "cancel", "later").unwrap(),
+            Some("cancelled".into())
+        );
+        assert_eq!(
+            store.control_upload_task_status("account-a", "task/episode-2", "resume", "later").unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn upload_task_control_transitions_do_not_overwrite_pause() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open(temp.path().join("upload-controls.sqlite")).unwrap();
