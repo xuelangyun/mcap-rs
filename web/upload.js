@@ -27,6 +27,8 @@
   let uploadLogSeq = 0;
   let uploadLogFrame = 0;
   let uploadLogDirtyWhileHidden = false;
+  let uploadLogPendingReset = false;
+  let uploadLogPendingAppend = [];
   const UPLOAD_LOG_VISIBLE_LIMIT = 300;
   const reviewStartedAt = new Map();
 
@@ -258,15 +260,31 @@
     if (document.hidden) { uploadLogDirtyWhileHidden = true; return; }
     uploadLogDirtyWhileHidden = false;
     const box = el.logBox;
-    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 28;
-    const fragment = document.createDocumentFragment();
-    for (const line of uploadLogs) {
-      const node = document.createElement("div");
-      node.className = "upload-log-line";
-      node.textContent = line;
-      fragment.append(node);
+    const atBottom = uploadLogPendingReset || box.scrollHeight - box.scrollTop - box.clientHeight < 28;
+    const batch = uploadLogPendingReset ? uploadLogs : uploadLogPendingAppend;
+    if (uploadLogPendingReset) {
+      uploadLogPendingReset = false;
+      uploadLogPendingAppend = [];
+      const fragment = document.createDocumentFragment();
+      for (const line of batch) {
+        const node = document.createElement("div");
+        node.className = "upload-log-line";
+        node.textContent = line;
+        fragment.append(node);
+      }
+      box.replaceChildren(fragment);
+    } else if (batch.length) {
+      uploadLogPendingAppend = [];
+      const fragment = document.createDocumentFragment();
+      for (const line of batch) {
+        const node = document.createElement("div");
+        node.className = "upload-log-line";
+        node.textContent = line;
+        fragment.append(node);
+      }
+      box.append(fragment);
+      while (box.childElementCount > UPLOAD_LOG_VISIBLE_LIMIT) box.firstElementChild.remove();
     }
-    box.replaceChildren(fragment);
     el.logCount.textContent = String(uploadLogs.length);
     if (atBottom) box.scrollTop = box.scrollHeight;
   }
@@ -277,9 +295,19 @@
     const incoming = Array.isArray(payload.logs) ? payload.logs.filter((line) => typeof line === "string") : [];
     if (payload.reset) {
       uploadLogs = incoming.slice(-UPLOAD_LOG_VISIBLE_LIMIT);
+      uploadLogPendingReset = true;
+      uploadLogPendingAppend = [];
     } else if (payload.seq > uploadLogSeq && incoming.length) {
       uploadLogs.push(...incoming);
-      if (uploadLogs.length > UPLOAD_LOG_VISIBLE_LIMIT) uploadLogs = uploadLogs.slice(-UPLOAD_LOG_VISIBLE_LIMIT);
+      uploadLogPendingAppend.push(...incoming);
+      if (uploadLogs.length > UPLOAD_LOG_VISIBLE_LIMIT || uploadLogPendingAppend.length >= UPLOAD_LOG_VISIBLE_LIMIT) {
+        uploadLogs = uploadLogs.slice(-UPLOAD_LOG_VISIBLE_LIMIT);
+        uploadLogPendingReset = true;
+        uploadLogPendingAppend = [];
+      }
+    } else {
+      uploadLogSeq = payload.seq;
+      return;
     }
     uploadLogSeq = payload.seq;
     scheduleUploadLogRender();
