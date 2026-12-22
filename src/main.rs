@@ -269,6 +269,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/upload/cloud", get(get_cloud_state))
         .route("/api/upload/state", get(get_upload_state))
         .route("/api/upload/tasks", get(get_upload_tasks))
+        .route("/api/upload/enqueue", post(enqueue_upload_task))
         .route("/api/upload/auth/refresh", post(refresh_cloud_state))
         .route("/api/upload/auth/login", post(cloud_login))
         .route("/api/upload/auth/register", post(cloud_register))
@@ -562,6 +563,132 @@ fn cloud_snapshot_with_review_counts(
         snapshot.review_failures = failed;
     }
     snapshot
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadEnqueueRequest {
+    source_id: String,
+}
+
+async fn enqueue_upload_task(
+    State(state): State<StateData>,
+    Json(request): Json<UploadEnqueueRequest>,
+) -> impl IntoResponse {
+    let source_id = request.source_id.trim().replace('\\', "/");
+    if source_id.is_empty() || source_id.starts_with('/') || source_id.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        return (StatusCode::BAD_REQUEST, Json(ApiError { error: "上传数据 ID 无效".to_owned() })).into_response();
+    }
+
+    let settings = state.upload_settings.get();
+    let cloud = cloud_snapshot_with_review_counts(&state, &settings.api_url);
+    let Some(user) = cloud.session.filter(|_| cloud.logged_in) else {
+        return (StatusCode::UNAUTHORIZED, Json(ApiError { error: "请先登录云端账号".to_owned() })).into_response();
+    };
+    if cloud.locked {
+        return (StatusCode::FORBIDDEN, Json(ApiError { error: cloud.lock_reason })).into_response();
+    }
+
+    flush_pending_review_sync(&state).await;
+    match state.store.review_sync_status(&user.id, &source_id) {
+        Ok(Some((status, error))) => {
+            let message = if error.is_empty() {
+                format!("质检记录仍在云端同步队列中（{status}），暂不能入队")
+            } else {
+                format!("质检记录尚未同步成功：{error}")
+            };
+            return (StatusCode::CONFLICT, Json(ApiError { error: message })).into_response();
+        }
+        Ok(None) => {}
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    }
+
+    let library = state.upload_library.clone();
+    let snapshot = match tokio::task::spawn_blocking(move || library.refresh()).await {
+        Ok(value) => value,
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    };
+    let Some(row) = snapshot.episodes.into_iter().find(|row| row.id.replace('\\', "/") == source_id) else {
+        return (StatusCode::NOT_FOUND, Json(ApiError { error: "当前采集目录中不存在该数据条目".to_owned() })).into_response();
+    };
+    if row.status != "pass" || row.uploaded || !row.error.is_empty() {
+        return (StatusCode::CONFLICT, Json(ApiError { error: "只有未上传、质检合格且目录状态正常的数据可以入队".to_owned() })).into_response();
+    }
+
+    let identity = match crate::uploader::compute_recording_identity(Path::new(&row.directory), Path::new(&row.file)) {
+        Ok(value) => value,
+        Err(error) => return (StatusCode::BAD_REQUEST, Json(ApiError { error: format!("读取采集文件身份失败：{error}") })).into_response(),
+    };
+    let status = match state.cloud_auth.check_uploads_status(
+        &settings.api_url,
+        &settings.client_version,
+        cloud_auth::UploadStatusRequest {
+            sources: vec![cloud_auth::UploadStatusSource {
+                source_id: source_id.clone(),
+                identity: cloud_auth::RecordingIdentity {
+                    final_file: identity.final_file,
+                    size: identity.size as i64,
+                    mtime_ms: identity.mtime_ms,
+                    record_sha256: identity.record_sha256,
+                },
+            }],
+        },
+    ).await {
+        Ok(value) => value,
+        Err(error) => return (StatusCode::BAD_GATEWAY, Json(ApiError { error: format!("核对云端质检记录失败：{error}") })).into_response(),
+    };
+    let review = status.reviews.iter().find(|review| {
+        review.source_id.replace('\\', "/") == source_id
+            && review.episode_id == row.uuid
+            && review.status == "pass"
+    });
+    let Some(review) = review else {
+        return (StatusCode::CONFLICT, Json(ApiError { error: "云端未确认该数据对应的合格质检记录，不能入队".to_owned() })).into_response();
+    };
+
+    let tasks = match state.store.load_upload_tasks(&user.id) {
+        Ok(value) => value,
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    };
+    if let Some(existing) = tasks.iter().find(|task| task.source_id == source_id) {
+        if matches!(existing.status.as_str(), "queued" | "authorizing" | "uploading" | "completing" | "completed" | "paused") {
+            return (StatusCode::CONFLICT, Json(ApiError { error: format!("该数据已有上传任务（{}）", existing.status) })).into_response();
+        }
+    }
+
+    let directory = PathBuf::from(&row.directory);
+    let manifest = match tokio::task::spawn_blocking(move || crate::uploader::create_manifest(&directory, None)).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => return (StatusCode::BAD_REQUEST, Json(ApiError { error: format!("生成上传清单失败：{error}") })).into_response(),
+        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
+    };
+    let total_bytes = match manifest.iter().try_fold(0i64, |sum, entry| {
+        let size = i64::try_from(entry.size).ok()?;
+        sum.checked_add(size)
+    }) {
+        Some(value) => value,
+        None => return (StatusCode::BAD_REQUEST, Json(ApiError { error: "上传目录总大小超出支持范围".to_owned() })).into_response(),
+    };
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let task = store::UploadTaskRecord {
+        owner_id: user.id,
+        source_id: source_id.clone(),
+        episode_id: row.uuid,
+        status: "queued".to_owned(),
+        total_bytes,
+        error_message: String::new(),
+        updated_at: now,
+        ..Default::default()
+    };
+    if let Err(error) = state.store.upsert_upload_task(&task) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: format!("保存上传任务失败：{error}") })).into_response();
+    }
+    (StatusCode::ACCEPTED, Json(serde_json::json!({
+        "task": task,
+        "reviewId": review.id,
+        "manifestFiles": manifest.len(),
+        "message": "已加入上传队列；当前版本尚未启动后台 OSS 传输执行器。"
+    }))).into_response()
 }
 
 async fn get_upload_tasks(State(state): State<StateData>) -> impl IntoResponse {
