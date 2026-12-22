@@ -710,6 +710,32 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically transition a task only while it still has the expected state.
+    pub fn update_upload_task_if_status(
+        &self,
+        task: &UploadTaskRecord,
+        expected_status: &str,
+    ) -> Result<bool> {
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        Ok(connection.execute(
+            "UPDATE upload_tasks SET episode_id=?3, status=?4, upload_id=?5, prefix=?6,
+                    progress=?7, transferred_bytes=?8, total_bytes=?9, speed_bytes_per_sec=?10,
+                    current_file=?11, part_size=?12, part_count=?13, part_parallel=?14,
+                    error_message=?15, recovery_note=?16, retry_at_unix_ms=?17, retry_count=?18,
+                    manual_retry_only=?19, completed_at=?20, updated_at=?21
+             WHERE owner_id=?1 AND source_id=?2 AND status=?22",
+            params![
+                task.owner_id.trim(), task.source_id.trim(), task.episode_id, task.status,
+                task.upload_id, task.prefix, task.progress, task.transferred_bytes,
+                task.total_bytes, task.speed_bytes_per_sec, task.current_file, task.part_size,
+                task.part_count, task.part_parallel, task.error_message, task.recovery_note,
+                task.retry_at_unix_ms, task.retry_count, if task.manual_retry_only { 1i64 } else { 0i64 },
+                task.completed_at, task.updated_at, expected_status
+            ],
+        )? > 0)
+    }
+
     /// Update live transfer counters without overwriting a concurrent pause/cancel action.
     pub fn update_upload_task_progress(&self, task: &UploadTaskRecord) -> Result<bool> {
         let connection = self.connection.lock()
