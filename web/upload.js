@@ -260,10 +260,10 @@
       try {
         const data = JSON.parse(event.data);
         for (const sourceId of Array.isArray(data.removed) ? data.removed : []) {
-          uploadTasks.delete(String(sourceId || "").split("\\\\").join("/"));
+          uploadTasks.delete(String(sourceId || "").split("\\").join("/"));
         }
         for (const task of Array.isArray(data.tasks) ? data.tasks : []) {
-          const key = String(task.sourceId || "").split("\\\\").join("/");
+          const key = String(task.sourceId || "").split("\\").join("/");
           if (key) uploadTasks.set(key, task);
         }
         render();
@@ -276,7 +276,7 @@
       try {
         const data = JSON.parse(event.data);
         for (const progress of Array.isArray(data.activeTasks) ? data.activeTasks : []) {
-          const key = String(progress.sourceId || "").split("\\\\").join("/");
+          const key = String(progress.sourceId || "").split("\\").join("/");
           if (!key) continue;
           const current = uploadTasks.get(key);
           if (current) uploadTasks.set(key, { ...current, ...progress });
