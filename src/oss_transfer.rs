@@ -3,7 +3,8 @@
 //! OSS file transfer with durable multipart checkpoints and remote reconciliation.
 
 use anyhow::{bail, Context, Result};
-use futures_util::future::join_all;
+use futures_util::stream::FuturesUnordered;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -822,9 +823,12 @@ impl OssTransferClient {
                 .collect::<Vec<_>>()
         };
 
-        for batch in pending.chunks(plan.parallel as usize) {
-            let mut tasks = Vec::with_capacity(batch.len());
-            for &part_number in batch {
+        // Keep exactly plan.parallel part futures in flight and refill a slot
+        // as soon as any part finishes. Fixed-size batches leave bandwidth idle
+        // behind one slow part at each batch boundary.
+        macro_rules! make_part_upload {
+            ($part_number:expr) => {{
+                let part_number = $part_number;
                 let offset = (part_number as u64 - 1)
                     .checked_mul(plan.part_size)
                     .context("OSS 分片偏移量溢出")?;
@@ -835,7 +839,7 @@ impl OssTransferClient {
                 let checkpoint_path = checkpoint_file.clone();
                 let part_on_progress = on_progress.clone();
                 let part_on_traffic = on_traffic.clone();
-                tasks.push(async move {
+                async move {
                     let _buffer_permit = acquire_upload_buffer(part_size).await?;
                     let mut file = tokio::fs::File::open(local_path)
                         .await
@@ -859,14 +863,36 @@ impl OssTransferClient {
                         callback(part_size);
                     }
                     Ok::<(), anyhow::Error>(())
-                });
+                }
+            }};
+        }
+
+        let mut pending_parts = pending.into_iter();
+        let mut uploads = FuturesUnordered::new();
+        for _ in 0..plan.parallel {
+            if let Some(part_number) = pending_parts.next() {
+                uploads.push(make_part_upload!(part_number));
             }
-            // Drain every in-flight part before returning an error. try_join_all
-            // drops sibling futures on the first failure, which can leave OSS-accepted
-            // parts without durable local ETags and force needless retransmission.
-            for result in join_all(tasks).await {
-                result?;
+        }
+
+        let mut first_error = None;
+        while let Some(result) = uploads.next().await {
+            match result {
+                Ok(()) if first_error.is_none() => {
+                    if let Some(part_number) = pending_parts.next() {
+                        uploads.push(make_part_upload!(part_number));
+                    }
+                }
+                Ok(()) => {}
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
             }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
 
         let final_checkpoint = checkpoint.lock().await.clone();
