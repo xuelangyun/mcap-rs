@@ -268,6 +268,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/upload/settings", get(get_upload_settings).post(update_upload_settings))
         .route("/api/upload/cloud", get(get_cloud_state))
         .route("/api/upload/state", get(get_upload_state))
+        .route("/api/upload/tasks", get(get_upload_tasks))
         .route("/api/upload/auth/refresh", post(refresh_cloud_state))
         .route("/api/upload/auth/login", post(cloud_login))
         .route("/api/upload/auth/register", post(cloud_register))
@@ -561,6 +562,26 @@ fn cloud_snapshot_with_review_counts(
         snapshot.review_failures = failed;
     }
     snapshot
+}
+
+async fn get_upload_tasks(State(state): State<StateData>) -> impl IntoResponse {
+    let settings = state.upload_settings.get();
+    let cloud = state.cloud_auth.snapshot(&settings.api_url);
+    let Some(user) = cloud.session else {
+        return (StatusCode::UNAUTHORIZED, Json(ApiError {
+            error: "请先登录云端账号".to_owned(),
+        })).into_response();
+    };
+    match state.store.load_upload_tasks(&user.id) {
+        Ok(tasks) => Json(serde_json::json!({
+            "tasks": tasks,
+            "ownerId": user.id,
+        })).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: format!("读取上传任务状态失败: {error}") }),
+        ).into_response(),
+    }
 }
 
 async fn get_upload_state(State(state): State<StateData>) -> impl IntoResponse {
