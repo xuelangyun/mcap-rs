@@ -710,6 +710,24 @@ impl Store {
         Ok(())
     }
 
+    /// Update live transfer counters without overwriting a concurrent pause/cancel action.
+    pub fn update_upload_task_progress(&self, task: &UploadTaskRecord) -> Result<bool> {
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        Ok(connection.execute(
+            "UPDATE upload_tasks SET progress=?3, transferred_bytes=?4, total_bytes=?5,
+                    speed_bytes_per_sec=?6, current_file=?7, part_size=?8, part_count=?9,
+                    part_parallel=?10, updated_at=?11
+             WHERE owner_id=?1 AND source_id=?2 AND status='uploading'",
+            params![
+                task.owner_id.trim(), task.source_id.trim(), task.progress,
+                task.transferred_bytes, task.total_bytes, task.speed_bytes_per_sec,
+                task.current_file, task.part_size, task.part_count, task.part_parallel,
+                task.updated_at
+            ],
+        )? > 0)
+    }
+
     pub fn delete_upload_task(&self, owner_id: &str, source_id: &str) -> Result<bool> {
         if owner_id.trim().is_empty() || source_id.trim().is_empty() {
             return Ok(false);
