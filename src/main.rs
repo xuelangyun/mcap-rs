@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     path::{Component, Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicU64, Ordering}},
     time::Duration,
 };
 use sha2::{Digest, Sha256};
@@ -874,8 +874,11 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
         let progress_template = task.clone();
         let file_name = entry.path.clone();
         let total = total_bytes;
+        let file_progress = Arc::new(AtomicU64::new(0));
+        let callback_progress = file_progress.clone();
         let callback: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |file_bytes| {
-            let current = base.saturating_add(file_bytes).min(total.max(0) as u64);
+            let file_total = callback_progress.fetch_add(file_bytes, Ordering::Relaxed).saturating_add(file_bytes);
+            let current = base.saturating_add(file_total).min(total.max(0) as u64);
             let mut progress_task = progress_template.clone();
             progress_task.current_file = file_name.clone();
             progress_task.transferred_bytes = current as i64;
@@ -883,6 +886,10 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
             progress_task.updated_at = chrono::Utc::now().to_rfc3339();
             let _ = progress_store.upsert_upload_task(&progress_task);
         });
+        let current_cloud = state.cloud_auth.snapshot(&settings.api_url);
+        anyhow::ensure!(current_cloud.logged_in && !current_cloud.locked
+            && current_cloud.session.as_ref().is_some_and(|session| session.id == task.owner_id),
+            "上传期间云端账号或准入策略发生变化，已停止后续文件");
         let key = format!("{prefix}/{}", entry.path);
         oss.upload_file_with_progress(&local_path, &key, &entry.sha256, &checkpoint_dir,
             12, Some(callback), None).await?;
@@ -906,8 +913,16 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
     task.updated_at = chrono::Utc::now().to_rfc3339();
     state.store.upsert_upload_task(&task)?;
 
-    state.cloud_auth.complete_upload(&settings.api_url, &settings.client_version,
+    let current_cloud = state.cloud_auth.snapshot(&settings.api_url);
+    anyhow::ensure!(current_cloud.logged_in && !current_cloud.locked
+        && current_cloud.session.as_ref().is_some_and(|session| session.id == task.owner_id),
+        "上传期间云端账号或准入策略发生变化，拒绝提交完成确认");
+    task.status = "completing".to_owned();
+    task.updated_at = chrono::Utc::now().to_rfc3339();
+    state.store.upsert_upload_task(&task)?;
+    let completed = state.cloud_auth.complete_upload(&settings.api_url, &settings.client_version,
         &auth.upload_id, auth.resumed).await?;
+    anyhow::ensure!(completed.ok, "云端未确认上传完成");
     let receipt = crate::uploader::write_upload_receipt(
         &directory, Path::new(&row.file), &auth.upload_id, &auth.prefix, "",
     )?;
