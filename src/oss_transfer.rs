@@ -826,6 +826,7 @@ impl OssTransferClient {
         // Keep exactly plan.parallel part futures in flight and refill a slot
         // as soon as any part finishes. Fixed-size batches leave bandwidth idle
         // behind one slow part at each batch boundary.
+        let upload_id = checkpoint.lock().await.upload_id.clone();
         macro_rules! make_part_upload {
             ($part_number:expr) => {{
                 let part_number = $part_number;
@@ -834,7 +835,7 @@ impl OssTransferClient {
                     .context("OSS 分片偏移量溢出")?;
                 let part_size = (file_size - offset).min(plan.part_size);
                 let key_owned = key.to_owned();
-                let upload_id = checkpoint.lock().await.upload_id.clone();
+                let upload_id = upload_id.clone();
                 let checkpoint_state = Arc::clone(&checkpoint);
                 let checkpoint_path = checkpoint_file.clone();
                 let part_on_progress = on_progress.clone();
