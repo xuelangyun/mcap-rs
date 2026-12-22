@@ -23,7 +23,7 @@ mod video;
 use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, StatusCode, Uri},
-    response::IntoResponse,
+    response::{sse::{Event, KeepAlive, Sse}, IntoResponse},
     routing::{get, post},
     Json, Router,
 };
@@ -36,7 +36,7 @@ use std::{
     time::Duration,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{broadcast, Notify, RwLock};
 
 const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
 const APP_JS: &[u8] = include_bytes!("../web/app.js");
@@ -57,6 +57,7 @@ struct StateData {
     review_sync_lock: Arc<tokio::sync::Mutex<()>>,
     upload_controls: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicU64>>>>,
     file_limiter: Arc<DynamicFileLimiter>,
+    upload_events: broadcast::Sender<()>,
 }
 
 #[derive(Serialize)]
@@ -241,6 +242,7 @@ async fn main() -> anyhow::Result<()> {
         review_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         upload_controls: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         file_limiter: Arc::new(DynamicFileLimiter::new(initial_file_limit)),
+        upload_events: broadcast::channel(32).0,
     };
 
     // Keep the cloud policy lease fresh while the app is running, matching Go's
@@ -287,6 +289,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/upload/cloud", get(get_cloud_state))
         .route("/api/upload/state", get(get_upload_state))
         .route("/api/upload/tasks", get(get_upload_tasks))
+        .route("/api/upload/events", get(upload_events))
         .route("/api/upload/enqueue", post(enqueue_upload_task))
         .route("/api/upload/pause", post(pause_upload_task))
         .route("/api/upload/resume", post(resume_upload_task))
@@ -1340,6 +1343,35 @@ async fn get_upload_tasks(State(state): State<StateData>) -> impl IntoResponse {
     }
 }
 
+async fn upload_events(State(state): State<StateData>) -> axum::response::Response {
+    let settings = state.upload_settings.get();
+    let cloud = state.cloud_auth.snapshot(&settings.api_url);
+    let Some(user) = cloud.session.filter(|_| cloud.logged_in) else {
+        return (StatusCode::UNAUTHORIZED, Json(ApiError { error: "请先登录云端账号".to_owned() })).into_response();
+    };
+    let owner_id = user.id;
+    let receiver = state.upload_events.subscribe();
+    let stream = futures_util::stream::unfold((state, receiver, owner_id, true), |(state, mut receiver, owner_id, initial)| async move {
+        if !initial {
+            loop {
+                match receiver.recv().await {
+                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        }
+        let settings = state.upload_settings.get();
+        let cloud = state.cloud_auth.snapshot(&settings.api_url);
+        if !cloud.logged_in || cloud.session.as_ref().is_none_or(|session| session.id != owner_id) { return None; }
+        let payload = match state.store.load_upload_tasks(&owner_id) {
+            Ok(tasks) => serde_json::json!({ "tasks": tasks, "ownerId": owner_id }),
+            Err(error) => serde_json::json!({ "error": format!("读取上传任务状态失败: {error}") }),
+        };
+        let event = Event::default().event("tasks").data(payload.to_string());
+        Some((Ok::<Event, std::convert::Infallible>(event), (state, receiver, owner_id, false)))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")).into_response()
+}
 async fn get_upload_state(State(state): State<StateData>) -> impl IntoResponse {
     let settings = state.upload_settings.get();
     Json(serde_json::json!({
