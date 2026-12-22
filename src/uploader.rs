@@ -538,7 +538,8 @@ pub fn write_upload_receipt(
 
 pub fn manifest_equal_ignoring_meta(left: &[ManifestEntry], right: &[ManifestEntry]) -> bool {
     let without_meta = |entries: &[ManifestEntry]| {
-        entries.iter().filter(|entry| entry.path != "meta.json").collect::<Vec<_>>()
+        entries.iter().filter(|entry| entry.path != "meta.json")
+            .cloned().collect::<Vec<_>>()
     };
     without_meta(left) == without_meta(right)
 }
