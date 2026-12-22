@@ -843,6 +843,7 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
         && !credentials.access_key_secret.trim().is_empty()
         && !credentials.security_token.trim().is_empty(), "OSS STS 凭据不完整");
 
+    let resume_existing_session = !task.upload_id.is_empty() && task.upload_id == auth.upload_id;
     task.upload_id = auth.upload_id.clone();
     task.prefix = auth.prefix.clone();
     task.status = "uploading".to_owned();
@@ -891,6 +892,15 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
             && current_cloud.session.as_ref().is_some_and(|session| session.id == task.owner_id),
             "上传期间云端账号或准入策略发生变化，已停止后续文件");
         let key = format!("{prefix}/{}", entry.path);
+        if resume_existing_session && oss.object_matches(&key, entry.size, &entry.sha256).await? == Some(true) {
+            completed_before = completed_before.saturating_add(entry.size);
+            task.transferred_bytes = completed_before as i64;
+            task.progress = if total_bytes > 0 { completed_before as f64 / total_bytes as f64 } else { 1.0 };
+            task.current_file = entry.path.clone();
+            task.updated_at = chrono::Utc::now().to_rfc3339();
+            state.store.upsert_upload_task(&task)?;
+            continue;
+        }
         let mut refreshed_sts = false;
         loop {
             match oss.upload_file_with_progress(&local_path, &key, &entry.sha256, &checkpoint_dir,
