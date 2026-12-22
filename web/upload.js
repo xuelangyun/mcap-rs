@@ -17,6 +17,7 @@
   let busy = false;
   let uploadTasks = new Map();
   let loadingTasks = false;
+  let uploadEvents = null;
   const reviewStartedAt = new Map();
 
   function showNotice(message) {
@@ -234,6 +235,30 @@
     }
   }
 
+  function connectUploadEvents() {
+    if (uploadEvents) return;
+    const source = new EventSource("/api/upload/events");
+    uploadEvents = source;
+    source.addEventListener("tasks", (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        if (Array.isArray(data.tasks)) {
+          uploadTasks = new Map(data.tasks.map((task) => [
+            String(task.sourceId || "").replaceAll("\\\\", "/"), task
+          ]));
+          render();
+        } else if (data.error) {
+          showError(data.error);
+        }
+      } catch (error) {
+        console.warn("解析上传实时事件失败：", error);
+        loadUploadTasks();
+      }
+    });
+    source.addEventListener("error", () => {
+      if (source.readyState === EventSource.CLOSED && uploadEvents === source) uploadEvents = null;
+    });
+  }
   async function loadUploadTasks() {
     if (loadingTasks || document.hidden) return;
     loadingTasks = true;
@@ -241,6 +266,9 @@
       const response = await fetch("/api/upload/tasks", { cache: "no-store" });
       if (response.status === 401) {
         uploadTasks = new Map();
+        uploadEvents?.close();
+        uploadEvents = null;
+        render();
         return;
       }
       const data = await response.json().catch(() => ({}));
@@ -248,6 +276,7 @@
       uploadTasks = new Map((Array.isArray(data.tasks) ? data.tasks : [])
         .map((task) => [String(task.sourceId || "").split("\\").join("/"), task]));
       render();
+      connectUploadEvents();
     } catch (error) {
       showError("读取上传任务失败：" + error.message);
     } finally {
@@ -364,28 +393,6 @@
   });
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) loadUploadTasks();
-  });
-  const uploadEvents = new EventSource("/api/upload/events");
-  uploadEvents.addEventListener("tasks", (event) => {
-    try {
-      const data = JSON.parse(event.data);
-      if (Array.isArray(data.tasks)) {
-        uploadTasks = new Map(data.tasks.map((task) => [
-          String(task.sourceId || "").split("\\").join("/"),
-          task
-        ]));
-        render();
-      } else if (data.error) {
-        showError(data.error);
-      }
-    } catch (error) {
-      console.warn("解析上传实时事件失败：", error);
-      loadUploadTasks();
-    }
-  });
-  uploadEvents.addEventListener("error", () => {
-    // EventSource reconnects automatically and receives a fresh initial snapshot.
-    // Avoid turning transient disconnects into a repeated polling fallback.
   });
   el.scan.addEventListener("click", scan);
   el.root.addEventListener("keydown", (event) => {
