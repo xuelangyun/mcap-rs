@@ -1015,7 +1015,7 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
 }
 
 fn upload_control_key(owner_id: &str, source_id: &str) -> String {
-    format!("{owner_id}\\0{source_id}")
+    format!("{owner_id}:{source_id}")
 }
 
 async fn update_upload_task_action(
@@ -1030,7 +1030,7 @@ async fn update_upload_task_action(
             error: "请先登录云端账号".to_owned(),
         })).into_response();
     };
-    let source_id = request.source_id.trim().replace('\\\\', "/");
+    let source_id = request.source_id.trim().replace('\\', "/");
     if source_id.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(ApiError {
             error: "缺少数据条目 ID".to_owned(),
