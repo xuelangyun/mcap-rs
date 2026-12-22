@@ -740,25 +740,44 @@ async fn upload_worker_loop(state: StateData) {
         for task in queued {
             let worker_state = state.clone();
             workers.push(tokio::spawn(async move {
-                if let Err(error) = execute_upload_task(&worker_state, task.clone()).await {
-                    eprintln!("上传任务 {} 失败: {error:#}", task.source_id);
-                    let mut failed = worker_state.store.load_upload_tasks(&task.owner_id)
-                        .ok()
-                        .and_then(|tasks| tasks.into_iter().find(|item| item.source_id == task.source_id))
-                        .unwrap_or(task);
-                    failed.status = "error".to_owned();
-                    failed.error_message = format!("{error:#}");
-                    failed.retry_count = failed.retry_count.saturating_add(1);
-                    failed.updated_at = chrono::Utc::now().to_rfc3339();
-                    let _ = worker_state.store.upsert_upload_task(&failed);
+                let key = upload_control_key(&task.owner_id, &task.source_id);
+                let control = {
+                    let mut controls = worker_state.upload_controls.lock().await;
+                    controls.entry(key.clone())
+                        .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+                        .clone()
+                };
+                let still_queued = worker_state.store.load_upload_tasks(&task.owner_id).ok()
+                    .and_then(|items| items.into_iter().find(|item| item.source_id == task.source_id))
+                    .is_some_and(|item| item.status == "queued");
+                if still_queued && control.load(Ordering::Acquire) == 0 {
+                    if let Err(error) = execute_upload_task(&worker_state, task.clone(), control.clone()).await {
+                        eprintln!("上传任务 {} 失败: {error:#}", task.source_id);
+                        let mut failed = worker_state.store.load_upload_tasks(&task.owner_id)
+                            .ok()
+                            .and_then(|items| items.into_iter().find(|item| item.source_id == task.source_id))
+                            .unwrap_or(task.clone());
+                        if !matches!(failed.status.as_str(), "paused" | "cancelled") {
+                            failed.status = "error".to_owned();
+                            failed.error_message = format!("{error:#}");
+                            failed.retry_count = failed.retry_count.saturating_add(1);
+                            failed.updated_at = chrono::Utc::now().to_rfc3339();
+                            let _ = worker_state.store.upsert_upload_task(&failed);
+                        }
+                    }
                 }
+                worker_state.upload_controls.lock().await.remove(&key);
             }));
         }
         for worker in workers { let _ = worker.await; }
     }
 }
 
-async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecord) -> anyhow::Result<()> {
+async fn execute_upload_task(
+    state: &StateData,
+    mut task: store::UploadTaskRecord,
+    control: Arc<AtomicU64>,
+) -> anyhow::Result<()> {
     let settings = state.upload_settings.get();
     let cloud = cloud_snapshot_with_review_counts(state, &settings.api_url);
     let user = cloud.session.filter(|_| cloud.logged_in && !cloud.locked)
