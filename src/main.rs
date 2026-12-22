@@ -930,6 +930,7 @@ async fn execute_upload_task(
     task.error_message.clear();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "queued")? { return Ok(()); }
+    let _ = state.upload_events.send(());
     flush_pending_review_sync(state).await;
     match state.store.review_sync_status(&user.id, &task.source_id)? {
         Some((status, error)) => anyhow::bail!("质检记录尚未完成云端同步（{status}）：{error}"),
@@ -974,6 +975,7 @@ async fn execute_upload_task(
     task.status = "authorizing".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "preparing")? { return Ok(()); }
+    let _ = state.upload_events.send(());
     let mut authorize_request = cloud_auth::UploadAuthorizeRequest {
         review_id: review.id.clone(), relative_directory: task.source_id.clone(),
         manifest: cloud_manifest, resume: true, meta, metadata_policy: "cloud-original".to_owned(),
@@ -1063,6 +1065,7 @@ async fn execute_upload_task(
         task.updated_at = chrono::Utc::now().to_rfc3339();
         task.error_message.clear();
         if !state.store.update_upload_task_if_status(&task, "authorizing")? { return Ok(()); }
+    let _ = state.upload_events.send(());
         return Ok(());
     }
 
@@ -1085,6 +1088,7 @@ async fn execute_upload_task(
     task.status = "uploading".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "authorizing")? { return Ok(()); }
+    let _ = state.upload_events.send(());
 
     let checkpoint_root = Path::new(state.store.path()).parent().unwrap_or_else(|| Path::new("."))
         .join("mcap-time-upload").join("checkpoints");
