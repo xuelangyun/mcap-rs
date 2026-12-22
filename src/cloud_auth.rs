@@ -754,7 +754,7 @@ impl CloudAuthClient {
         let bytes = response.bytes().await.context("读取云端响应失败")?;
         if !status.is_success() {
             let payload: ApiErrorBody = serde_json::from_slice(&bytes).unwrap_or(ApiErrorBody {
-                error: None, code: None,
+                error: None, code: None, details: None,
             });
             let code = payload.code.unwrap_or_else(|| "UNKNOWN".to_owned());
             let message = payload.error.filter(|s| !s.trim().is_empty())
