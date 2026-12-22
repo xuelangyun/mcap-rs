@@ -1095,7 +1095,9 @@ async fn execute_upload_task(
             task.recovery_note =
                 "已按云端原合格记录修正 meta.json，原文件已备份并记录审计；继续恢复上传。".to_owned();
             task.updated_at = chrono::Utc::now().to_rfc3339();
-            let _ = state.store.update_upload_task_if_status(&task, "authorizing")?;
+            if state.store.update_upload_task_if_status(&task, "authorizing")? {
+                notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
+            }
             refreshed
         }
     };
@@ -1331,8 +1333,8 @@ async fn update_upload_task_action(
             error: format!("更新上传任务失败：{error}"),
         })).into_response(),
     }) else {
-        let exists = state.store.load_upload_tasks(&user.id).ok()
-            .is_some_and(|tasks| tasks.iter().any(|task| task.source_id == source_id));
+        let exists = state.store.load_upload_tasks_by_ids(&user.id, std::slice::from_ref(&source_id)).ok()
+            .is_some_and(|tasks| !tasks.is_empty());
         return if exists {
             (StatusCode::CONFLICT, Json(ApiError {
                 error: match action {
@@ -1354,8 +1356,8 @@ async fn update_upload_task_action(
         control.store(match action { "pause" => 1, "cancel" => 2, _ => 0 }, Ordering::Release);
     }
     notify_upload_task(&state, &user.id, &source_id, UploadEventKind::Patch);
-    let updated = state.store.load_upload_tasks(&user.id).ok()
-        .and_then(|tasks| tasks.into_iter().find(|task| task.source_id == source_id));
+    let updated = state.store.load_upload_tasks_by_ids(&user.id, std::slice::from_ref(&source_id)).ok()
+        .and_then(|mut tasks| tasks.pop());
     Json(serde_json::json!({ "task": updated, "status": next_status, "message": match action {
         "pause" => "任务已暂停，上传断点已保留。",
         "resume" => "任务已恢复到上传队列。",
