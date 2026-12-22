@@ -629,7 +629,7 @@ pub fn restore_cloud_metadata(
         .context("创建元数据恢复审计临时文件失败")?;
     serde_json::to_writer_pretty(&mut audit_file, &audit)
         .context("序列化元数据恢复审计记录失败")?;
-    audit_file.write_all(b"\\n").context("写入元数据恢复审计换行失败")?;
+    audit_file.write_all(b"\n").context("写入元数据恢复审计换行失败")?;
     audit_file.as_file().sync_all().context("同步元数据恢复审计记录失败")?;
     match audit_file.persist_noclobber(&audit_path) {
         Ok(_) => {}
