@@ -112,6 +112,7 @@ struct UploadLogJournal {
     seq: u64,
     entries: VecDeque<UploadLogEntry>,
     cleared: HashMap<String, u64>,
+    evicted_through: HashMap<String, u64>,
 }
 
 impl UploadLogJournal {
@@ -119,7 +120,11 @@ impl UploadLogJournal {
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
         self.entries.push_back(UploadLogEntry { seq, owner_id: owner_id.to_owned(), line });
-        while self.entries.len() > UPLOAD_LOG_HISTORY_CAPACITY { self.entries.pop_front(); }
+        while self.entries.len() > UPLOAD_LOG_HISTORY_CAPACITY {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.evicted_through.entry(evicted.owner_id).and_modify(|value| *value = (*value).max(evicted.seq)).or_insert(evicted.seq);
+            }
+        }
         seq
     }
 
@@ -134,7 +139,8 @@ impl UploadLogJournal {
         let owned = self.entries.iter().filter(|entry| entry.owner_id == owner_id).collect::<Vec<_>>();
         let oldest = owned.first().map(|entry| entry.seq);
         let was_cleared = self.cleared.get(owner_id).is_some_and(|seq| *seq > cursor);
-        let overflow = oldest.is_some_and(|seq| cursor.saturating_add(1) < seq);
+        let evicted = self.evicted_through.get(owner_id).is_some_and(|seq| *seq > cursor);
+        let overflow = evicted || oldest.is_some_and(|seq| cursor.saturating_add(1) < seq);
         let reset = cursor == 0 || was_cleared || overflow;
         let lines = if reset {
             owned.iter().rev().take(limit).collect::<Vec<_>>().into_iter().rev().map(|entry| entry.line.clone()).collect()
@@ -386,6 +392,7 @@ async fn main() -> anyhow::Result<()> {
             seq: 0,
             entries: VecDeque::with_capacity(UPLOAD_LOG_HISTORY_CAPACITY),
             cleared: HashMap::new(),
+            evicted_through: HashMap::new(),
         })),
     };
 
@@ -3535,7 +3542,7 @@ mod upload_log_journal_tests {
     use super::*;
 
     fn journal() -> UploadLogJournal {
-        UploadLogJournal { seq: 0, entries: VecDeque::new(), cleared: HashMap::new() }
+        UploadLogJournal { seq: 0, entries: VecDeque::new(), cleared: HashMap::new(), evicted_through: HashMap::new() }
     }
 
     #[test]
@@ -3566,6 +3573,18 @@ mod upload_log_journal_tests {
         assert!(reset_a);
         assert_eq!(b, vec!["private-b"]);
         assert!(!reset_b);
+    }
+
+    #[test]
+    fn logs_evicted_by_other_accounts_still_report_owner_overflow() {
+        let mut logs = journal();
+        logs.append("account-a", "old-a".into());
+        for i in 0..UPLOAD_LOG_HISTORY_CAPACITY {
+            logs.append("account-b", format!("b-{i}"));
+        }
+        let (_, lines, reset) = logs.since("account-a", 1, UPLOAD_LOG_INITIAL_LIMIT);
+        assert!(reset, "account-a must be told its history was evicted even when no owned entries remain");
+        assert!(lines.is_empty());
     }
 
     #[test]
