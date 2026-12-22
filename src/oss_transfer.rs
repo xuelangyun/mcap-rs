@@ -11,12 +11,62 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
-    time::UNIX_EPOCH,
+    time::{Duration, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
     sync::{Mutex as AsyncMutex, Semaphore},
 };
+
+static SHARED_OSS_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_oss_http_client() -> reqwest::Client {
+    SHARED_OSS_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .http1_only()
+                .connect_timeout(Duration::from_secs(10))
+                .pool_max_idle_per_host(128)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .build()
+                .expect("初始化共享 OSS HTTP 连接池失败")
+        })
+        .clone()
+}
+
+#[derive(Clone)]
+struct SharedOssHttpClient {
+    client: reqwest::Client,
+}
+
+#[async_trait::async_trait]
+impl aliyun_oss::http::client::HttpClient for SharedOssHttpClient {
+    async fn send(
+        &self,
+        request: aliyun_oss::http::client::HttpRequest,
+    ) -> aliyun_oss::error::Result<aliyun_oss::http::client::HttpResponse> {
+        use aliyun_oss::error::OssError;
+        use aliyun_oss::http::client::HttpResponse;
+
+        let mut builder = self.client.request(request.method, &request.uri);
+        for (name, value) in request.headers.iter() {
+            builder = builder.header(name, value);
+        }
+        if let Some(body) = request.body {
+            builder = builder.body(body);
+        }
+
+        let response = builder.send().await.map_err(OssError::transport)?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.bytes().await.map_err(OssError::transport)?;
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+}
 
 const UPLOAD_BUFFER_UNIT_BYTES: u64 = 4 * 1024 * 1024;
 const UPLOAD_BUFFER_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
@@ -451,6 +501,7 @@ impl OssTransferClient {
             .region(Region::custom(endpoint.clone(), region))
             .endpoint(endpoint)
             .credentials_provider(provider)
+            .http_client(SharedOssHttpClient { client: shared_oss_http_client() })
             .build()
             .context("初始化阿里云 OSS 客户端失败")?;
 
