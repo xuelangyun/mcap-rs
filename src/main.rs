@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 use anyhow::Context;
+use futures_util::StreamExt;
 
 mod uploader;
 mod uploader_library;
@@ -853,7 +854,7 @@ async fn execute_upload_task(
         review_id: review.id.clone(), relative_directory: task.source_id.clone(),
         manifest: cloud_manifest, resume: true, meta, metadata_policy: "cloud-original".to_owned(),
     };
-    let mut auth = match state.cloud_auth.authorize_upload(
+    let auth = match state.cloud_auth.authorize_upload(
         &settings.api_url, &settings.client_version, authorize_request.clone(),
     ).await {
         Ok(auth) => auth,
@@ -966,7 +967,7 @@ async fn execute_upload_task(
     let checkpoint_id = format!("{:x}", Sha256::digest(format!("{}:{}", task.source_id, auth.upload_id).as_bytes()));
     let checkpoint_dir = checkpoint_root.join(checkpoint_id);
     tokio::fs::create_dir_all(&checkpoint_dir).await?;
-    let mut oss = crate::oss_transfer::OssTransferClient::new(&auth.endpoint, &auth.region, &auth.bucket, credentials)?;
+    let oss = crate::oss_transfer::OssTransferClient::new(&auth.endpoint, &auth.region, &auth.bucket, credentials)?;
     let oss = Arc::new(RwLock::new(Arc::new(oss)));
     let sts_refresh_gate = Arc::new(tokio::sync::Mutex::new(()));
     let sts_generation = Arc::new(AtomicU64::new(0));
