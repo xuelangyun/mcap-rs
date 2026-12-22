@@ -807,12 +807,12 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
     task.status = "authorizing".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     state.store.upsert_upload_task(&task)?;
-    let auth = state.cloud_auth.authorize_upload(
-        &settings.api_url, &settings.client_version,
-        cloud_auth::UploadAuthorizeRequest {
-            review_id: review.id.clone(), relative_directory: task.source_id.clone(),
-            manifest: cloud_manifest, resume: true, meta, metadata_policy: "cloud-original".to_owned(),
-        },
+    let authorize_request = cloud_auth::UploadAuthorizeRequest {
+        review_id: review.id.clone(), relative_directory: task.source_id.clone(),
+        manifest: cloud_manifest, resume: true, meta, metadata_policy: "cloud-original".to_owned(),
+    };
+    let mut auth = state.cloud_auth.authorize_upload(
+        &settings.api_url, &settings.client_version, authorize_request.clone(),
     ).await?;
 
     if auth.status == "complete" {
@@ -854,7 +854,7 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
     let checkpoint_id = format!("{:x}", Sha256::digest(format!("{}:{}", task.source_id, auth.upload_id).as_bytes()));
     let checkpoint_dir = checkpoint_root.join(checkpoint_id);
     tokio::fs::create_dir_all(&checkpoint_dir).await?;
-    let oss = crate::oss_transfer::OssTransferClient::new(&auth.endpoint, &auth.region, &auth.bucket, credentials)?;
+    let mut oss = crate::oss_transfer::OssTransferClient::new(&auth.endpoint, &auth.region, &auth.bucket, credentials)?;
     let mut completed_before = 0u64;
     let prefix = auth.prefix.trim_end_matches('/');
     for entry in &manifest {
@@ -891,8 +891,41 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
             && current_cloud.session.as_ref().is_some_and(|session| session.id == task.owner_id),
             "上传期间云端账号或准入策略发生变化，已停止后续文件");
         let key = format!("{prefix}/{}", entry.path);
-        oss.upload_file_with_progress(&local_path, &key, &entry.sha256, &checkpoint_dir,
-            12, Some(callback), None).await?;
+        let mut refreshed_sts = false;
+        loop {
+            match oss.upload_file_with_progress(&local_path, &key, &entry.sha256, &checkpoint_dir,
+                12, Some(callback.clone()), None).await {
+                Ok(()) => break,
+                Err(error) if crate::oss_transfer::is_sts_expired_error(&error) && !refreshed_sts => {
+                    let active = state.cloud_auth.snapshot(&settings.api_url);
+                    anyhow::ensure!(active.logged_in && !active.locked
+                        && active.session.as_ref().is_some_and(|session| session.id == task.owner_id),
+                        "STS 凭据过期，且当前账号或准入策略已变化，停止自动续权");
+                    let refreshed = state.cloud_auth.authorize_upload(
+                        &settings.api_url, &settings.client_version, authorize_request.clone(),
+                    ).await.context("OSS STS 凭据过期，重新授权失败")?;
+                    anyhow::ensure!(refreshed.status != "complete"
+                        && refreshed.upload_id == auth.upload_id
+                        && refreshed.prefix == auth.prefix
+                        && refreshed.bucket == auth.bucket
+                        && refreshed.region == auth.region
+                        && refreshed.endpoint == auth.endpoint,
+                        "STS 续权返回的上传会话与当前任务不一致，拒绝继续");
+                    let refreshed_credentials = refreshed.credentials.as_ref()
+                        .context("STS 续权未返回凭据")?;
+                    anyhow::ensure!(!refreshed_credentials.access_key_id.trim().is_empty()
+                        && !refreshed_credentials.access_key_secret.trim().is_empty()
+                        && !refreshed_credentials.security_token.trim().is_empty(),
+                        "STS 续权凭据不完整");
+                    oss = crate::oss_transfer::OssTransferClient::new(
+                        &refreshed.endpoint, &refreshed.region, &refreshed.bucket, refreshed_credentials,
+                    )?;
+                    auth = refreshed;
+                    refreshed_sts = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         completed_before = completed_before.saturating_add(entry.size);
         task.transferred_bytes = completed_before as i64;
         task.progress = if total_bytes > 0 { completed_before as f64 / total_bytes as f64 } else { 1.0 };
