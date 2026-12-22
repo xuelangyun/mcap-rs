@@ -58,6 +58,50 @@ struct StateData {
     upload_controls: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicU64>>>>,
     file_limiter: Arc<DynamicFileLimiter>,
     upload_events: watch::Sender<u64>,
+    upload_event_journal: Arc<std::sync::Mutex<UploadEventJournal>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UploadEventKind { Patch, Progress }
+
+#[derive(Clone)]
+struct UploadEventEntry {
+    version: u64,
+    owner_id: String,
+    source_id: String,
+    kind: UploadEventKind,
+}
+
+struct UploadEventJournal {
+    version: u64,
+    entries: VecDeque<UploadEventEntry>,
+}
+
+const UPLOAD_EVENT_JOURNAL_CAPACITY: usize = 16_384;
+
+fn notify_upload_task(state: &StateData, owner_id: &str, source_id: &str, kind: UploadEventKind) {
+    if owner_id.is_empty() || source_id.is_empty() { return; }
+    let mut journal = state.upload_event_journal.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    journal.version = journal.version.wrapping_add(1);
+    let version = journal.version;
+    journal.entries.push_back(UploadEventEntry {
+        version, owner_id: owner_id.to_owned(), source_id: source_id.to_owned(), kind,
+    });
+    while journal.entries.len() > UPLOAD_EVENT_JOURNAL_CAPACITY {
+        journal.entries.pop_front();
+    }
+    state.upload_events.send_modify(|current| *current = version);
+}
+
+fn upload_event_journal_since(state: &StateData, cursor: u64) -> (u64, Option<u64>, Vec<UploadEventEntry>) {
+    let journal = state.upload_event_journal.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (
+        journal.version,
+        journal.entries.front().map(|entry| entry.version),
+        journal.entries.iter().filter(|entry| entry.version > cursor).cloned().collect(),
+    )
 }
 
 #[derive(Serialize)]
@@ -243,6 +287,10 @@ async fn main() -> anyhow::Result<()> {
         upload_controls: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         file_limiter: Arc::new(DynamicFileLimiter::new(initial_file_limit)),
         upload_events: watch::channel(0_u64).0,
+        upload_event_journal: Arc::new(std::sync::Mutex::new(UploadEventJournal {
+            version: 0,
+            entries: VecDeque::with_capacity(UPLOAD_EVENT_JOURNAL_CAPACITY),
+        })),
     };
 
     // Keep the cloud policy lease fresh while the app is running, matching Go's
@@ -712,7 +760,7 @@ async fn enqueue_upload_task(
     if let Err(error) = state.store.upsert_upload_task(&task) {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: format!("保存上传任务失败：{error}") })).into_response();
     }
-    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
     (StatusCode::ACCEPTED, Json(serde_json::json!({
         "task": task,
         "reviewId": review.id,
@@ -817,7 +865,7 @@ async fn upload_worker_loop(state: StateData) {
                     eprintln!("恢复上传任务状态失败: {error}");
                     continue;
                 }
-                state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+                notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
             } else if task.status == "error"
                 && !task.manual_retry_only
                 && (task.retry_at_unix_ms == 0 || task.retry_at_unix_ms <= now_ms)
@@ -832,7 +880,7 @@ async fn upload_worker_loop(state: StateData) {
                     eprintln!("恢复自动重试任务失败: {error}");
                     continue;
                 }
-                state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+                notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
             }
             if task.status == "queued" && queued.len() < available_slots {
                 queued.push(task);
@@ -890,7 +938,7 @@ async fn upload_worker_loop(state: StateData) {
                             if let Err(save_error) = worker_state.store.upsert_upload_task(&failed) {
                                 eprintln!("保存上传任务失败状态失败: {save_error}");
                             } else {
-                                worker_state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+                                notify_upload_task(&worker_state, &failed.owner_id, &failed.source_id, UploadEventKind::Patch);
                             }
                         }
                     }
@@ -931,7 +979,7 @@ async fn execute_upload_task(
     task.error_message.clear();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "queued")? { return Ok(()); }
-    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
     flush_pending_review_sync(state).await;
     match state.store.review_sync_status(&user.id, &task.source_id)? {
         Some((status, error)) => anyhow::bail!("质检记录尚未完成云端同步（{status}）：{error}"),
@@ -976,7 +1024,7 @@ async fn execute_upload_task(
     task.status = "authorizing".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "preparing")? { return Ok(()); }
-    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
     let mut authorize_request = cloud_auth::UploadAuthorizeRequest {
         review_id: review.id.clone(), relative_directory: task.source_id.clone(),
         manifest: cloud_manifest, resume: true, meta, metadata_policy: "cloud-original".to_owned(),
@@ -1066,7 +1114,7 @@ async fn execute_upload_task(
         task.updated_at = chrono::Utc::now().to_rfc3339();
         task.error_message.clear();
         if !state.store.update_upload_task_if_status(&task, "authorizing")? { return Ok(()); }
-    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
         return Ok(());
     }
 
@@ -1089,7 +1137,7 @@ async fn execute_upload_task(
     task.status = "uploading".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "authorizing")? { return Ok(()); }
-    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
 
     let checkpoint_root = Path::new(state.store.path()).parent().unwrap_or_else(|| Path::new("."))
         .join("mcap-time-upload").join("checkpoints");
@@ -1191,7 +1239,7 @@ async fn execute_upload_task(
     task.progress = 1.0;
     task.updated_at = chrono::Utc::now().to_rfc3339();
     let _ = state.store.update_upload_task_progress(&task)?;
-    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
     let _ = state.cloud_auth.report_upload_progress(
         &settings.api_url,
         &settings.client_version,
@@ -1218,7 +1266,7 @@ async fn execute_upload_task(
     task.transferred_bytes = total_bytes;
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "uploading")? { return Ok(()); }
-    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
 
     let current_cloud = state.cloud_auth.snapshot(&settings.api_url);
     anyhow::ensure!(current_cloud.logged_in && !current_cloud.locked
@@ -1228,7 +1276,7 @@ async fn execute_upload_task(
     task.status = "completing".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "verifying")? { return Ok(()); }
-    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
     let completed = state.cloud_auth.complete_upload(&settings.api_url, &settings.client_version,
         &auth.upload_id, auth.resumed).await?;
     anyhow::ensure!(completed.ok, "云端未确认上传完成");
@@ -1242,7 +1290,7 @@ async fn execute_upload_task(
     task.error_message.clear();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "completing")? { return Ok(()); }
-    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
     let _ = state.cloud_auth.report_upload_progress(&settings.api_url, &settings.client_version,
         cloud_auth::UploadProgressReport {
             source_id: task.source_id.clone(), upload_id: auth.upload_id,
@@ -1305,7 +1353,7 @@ async fn update_upload_task_action(
     if let Some(control) = state.upload_controls.lock().await.get(&key) {
         control.store(match action { "pause" => 1, "cancel" => 2, _ => 0 }, Ordering::Release);
     }
-    state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+    notify_upload_task(&state, &user.id, &source_id, UploadEventKind::Patch);
     let updated = state.store.load_upload_tasks(&user.id).ok()
         .and_then(|tasks| tasks.into_iter().find(|task| task.source_id == source_id));
     Json(serde_json::json!({ "task": updated, "status": next_status, "message": match action {
@@ -1364,52 +1412,40 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
         return StatusCode::NO_CONTENT.into_response();
     };
     let owner_id = user.id;
-    let receiver = state.upload_events.subscribe();
+    let mut receiver = state.upload_events.subscribe();
+    // Capture the cursor before loading the initial snapshot. Mutations racing
+    // with that query remain in the journal and are replayed after the snapshot.
+    let cursor = *receiver.borrow();
     let auth_check = tokio::time::interval(Duration::from_secs(5));
     let stream = futures_util::stream::unfold(
-        (
-            state,
-            receiver,
-            owner_id,
-            true,
-            auth_check,
-            tokio::time::Instant::now(),
-            HashMap::<String, store::UploadTaskRecord>::new(),
-            VecDeque::<Event>::new(),
-        ),
-        |(state, mut receiver, owner_id, initial, mut auth_check, mut last_emit, mut previous, mut pending)| async move {
+        (state, receiver, owner_id, true, cursor, auth_check,
+         tokio::time::Instant::now(), VecDeque::<Event>::new()),
+        |(state, mut receiver, owner_id, initial, mut cursor, mut auth_check,
+          mut last_emit, mut pending)| async move {
             if let Some(event) = pending.pop_front() {
-                return Some((
-                    Ok::<Event, std::convert::Infallible>(event),
-                    (state, receiver, owner_id, initial, auth_check, last_emit, previous, pending),
-                ));
+                return Some((Ok::<Event, std::convert::Infallible>(event),
+                    (state, receiver, owner_id, initial, cursor, auth_check, last_emit, pending)));
             }
             if !initial {
                 loop {
                     tokio::select! {
                         changed = receiver.changed() => {
-                            if changed.is_err() {
-                                return None;
-                            }
+                            if changed.is_err() { return None; }
                             break;
                         }
                         _ = auth_check.tick() => {
                             let settings = state.upload_settings.get();
                             let cloud = state.cloud_auth.snapshot(&settings.api_url);
-                            if !cloud.logged_in
-                                || cloud.session.as_ref().is_none_or(|session| session.id != owner_id)
-                            {
+                            if !cloud.logged_in || cloud.session.as_ref().is_none_or(|session| session.id != owner_id) {
                                 return None;
                             }
                         }
                     }
                 }
-                // Coalesce frequent part-progress updates at the same cadence as Go.
                 let remaining = Duration::from_millis(500).saturating_sub(last_emit.elapsed());
-                if !remaining.is_zero() {
-                    tokio::time::sleep(remaining).await;
-                }
+                if !remaining.is_zero() { tokio::time::sleep(remaining).await; }
             }
+
             let _ = *receiver.borrow_and_update();
             let settings = state.upload_settings.get();
             let cloud = state.cloud_auth.snapshot(&settings.api_url);
@@ -1417,111 +1453,114 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
                 return None;
             }
 
-            let tasks = match state.store.load_upload_tasks(&owner_id) {
-                Ok(tasks) => tasks,
-                Err(error) => {
-                    let event = Event::default()
-                        .event("tasks")
-                        .data(serde_json::json!({ "error": format!("读取上传任务状态失败: {error}") }).to_string());
-                    last_emit = tokio::time::Instant::now();
-                    return Some((
-                        Ok::<Event, std::convert::Infallible>(event),
-                        (state, receiver, owner_id, false, auth_check, last_emit, previous, pending),
-                    ));
+            if initial {
+                let tasks = match state.store.load_upload_tasks(&owner_id) {
+                    Ok(tasks) => tasks,
+                    Err(error) => {
+                        let event = Event::default().event("tasks")
+                            .data(serde_json::json!({ "error": format!("读取上传任务状态失败: {error}") }).to_string());
+                        last_emit = tokio::time::Instant::now();
+                        return Some((Ok::<Event, std::convert::Infallible>(event),
+                            (state, receiver, owner_id, false, cursor, auth_check, last_emit, pending)));
+                    }
+                };
+                let event = Event::default().event("tasks")
+                    .data(serde_json::json!({ "tasks": tasks, "ownerId": owner_id }).to_string());
+                last_emit = tokio::time::Instant::now();
+                return Some((Ok::<Event, std::convert::Infallible>(event),
+                    (state, receiver, owner_id, false, cursor, auth_check, last_emit, pending)));
+            }
+
+            let (latest, oldest, entries) = upload_event_journal_since(&state, cursor);
+            if oldest.is_some_and(|oldest| cursor.saturating_add(1) < oldest) {
+                let tasks = match state.store.load_upload_tasks(&owner_id) {
+                    Ok(tasks) => tasks,
+                    Err(error) => {
+                        let event = Event::default().event("tasks")
+                            .data(serde_json::json!({ "error": format!("读取上传任务状态失败: {error}") }).to_string());
+                        cursor = latest;
+                        last_emit = tokio::time::Instant::now();
+                        return Some((Ok::<Event, std::convert::Infallible>(event),
+                            (state, receiver, owner_id, false, cursor, auth_check, last_emit, pending)));
+                    }
+                };
+                cursor = latest;
+                let event = Event::default().event("tasks")
+                    .data(serde_json::json!({ "tasks": tasks, "ownerId": owner_id }).to_string());
+                last_emit = tokio::time::Instant::now();
+                return Some((Ok::<Event, std::convert::Infallible>(event),
+                    (state, receiver, owner_id, false, cursor, auth_check, last_emit, pending)));
+            }
+
+            let mut patch_ids = std::collections::HashSet::<String>::new();
+            let mut progress_ids = std::collections::HashSet::<String>::new();
+            for entry in entries.iter().filter(|entry| entry.owner_id == owner_id) {
+                match entry.kind {
+                    UploadEventKind::Patch => {
+                        patch_ids.insert(entry.source_id.clone());
+                        progress_ids.remove(&entry.source_id);
+                    }
+                    UploadEventKind::Progress if !patch_ids.contains(&entry.source_id) => {
+                        progress_ids.insert(entry.source_id.clone());
+                    }
+                    UploadEventKind::Progress => {}
+                }
+            }
+            cursor = latest;
+
+            let mut requested_ids = patch_ids.iter().chain(progress_ids.iter()).cloned().collect::<Vec<_>>();
+            requested_ids.sort_unstable();
+            requested_ids.dedup();
+            let tasks = if requested_ids.is_empty() { Vec::new() } else {
+                match state.store.load_upload_tasks_by_ids(&owner_id, &requested_ids) {
+                    Ok(tasks) => tasks,
+                    Err(error) => {
+                        let event = Event::default().event("patch")
+                            .data(serde_json::json!({ "error": format!("读取上传任务状态失败: {error}") }).to_string());
+                        last_emit = tokio::time::Instant::now();
+                        return Some((Ok::<Event, std::convert::Infallible>(event),
+                            (state, receiver, owner_id, false, cursor, auth_check, last_emit, pending)));
+                    }
                 }
             };
-            let current: HashMap<String, store::UploadTaskRecord> = tasks
-                .iter()
-                .cloned()
-                .map(|task| (task.source_id.clone(), task))
-                .collect();
+            let by_id = tasks.into_iter().map(|task| (task.source_id.clone(), task))
+                .collect::<HashMap<_, _>>();
+            let changed_tasks = patch_ids.iter().filter_map(|id| by_id.get(id).cloned()).collect::<Vec<_>>();
+            let removed = patch_ids.iter().filter(|id| !by_id.contains_key(*id)).cloned().collect::<Vec<_>>();
+            let active_progress = progress_ids.iter()
+                .filter_map(|id| by_id.get(id))
+                .filter(|task| matches!(task.status.as_str(),
+                    "preparing" | "authorizing" | "uploading" | "verifying" | "completing"))
+                .map(|task| serde_json::json!({
+                    "sourceId": task.source_id,
+                    "status": task.status,
+                    "progress": task.progress,
+                    "transferredBytes": task.transferred_bytes,
+                    "totalBytes": task.total_bytes,
+                    "speedBytesPerSec": task.speed_bytes_per_sec,
+                    "currentFile": task.current_file,
+                }))
+                .collect::<Vec<_>>();
 
-            if initial {
-                let event = Event::default()
-                    .event("tasks")
-                    .data(serde_json::json!({ "tasks": tasks, "ownerId": owner_id }).to_string());
-                previous = current;
-                last_emit = tokio::time::Instant::now();
-                return Some((
-                    Ok::<Event, std::convert::Infallible>(event),
-                    (state, receiver, owner_id, false, auth_check, last_emit, previous, pending),
-                ));
-            }
-
-            let mut changed_tasks = Vec::new();
-            let mut active_progress = Vec::new();
-            for task in &tasks {
-                let Some(old) = previous.get(&task.source_id) else {
-                    changed_tasks.push(task.clone());
-                    continue;
-                };
-                let structural_changed =
-                    old.episode_id != task.episode_id
-                    || old.status != task.status
-                    || old.upload_id != task.upload_id
-                    || old.prefix != task.prefix
-                    || old.part_size != task.part_size
-                    || old.part_count != task.part_count
-                    || old.part_parallel != task.part_parallel
-                    || old.error_message != task.error_message
-                    || old.recovery_note != task.recovery_note
-                    || old.retry_at_unix_ms != task.retry_at_unix_ms
-                    || old.retry_count != task.retry_count
-                    || old.manual_retry_only != task.manual_retry_only
-                    || old.completed_at != task.completed_at;
-                if structural_changed {
-                    changed_tasks.push(task.clone());
-                    continue;
-                }
-                let progress_changed =
-                    old.progress != task.progress
-                    || old.transferred_bytes != task.transferred_bytes
-                    || old.total_bytes != task.total_bytes
-                    || old.speed_bytes_per_sec != task.speed_bytes_per_sec
-                    || old.current_file != task.current_file;
-                if progress_changed && matches!(
-                    task.status.as_str(),
-                    "preparing" | "authorizing" | "uploading" | "verifying" | "completing"
-                ) {
-                    active_progress.push(serde_json::json!({
-                        "sourceId": task.source_id,
-                        "status": task.status,
-                        "progress": task.progress,
-                        "transferredBytes": task.transferred_bytes,
-                        "totalBytes": task.total_bytes,
-                        "speedBytesPerSec": task.speed_bytes_per_sec,
-                        "currentFile": task.current_file,
-                    }));
-                }
-            }
-            let removed: Vec<String> = previous.keys()
-                .filter(|id| !current.contains_key(*id))
-                .cloned()
-                .collect();
             if !changed_tasks.is_empty() || !removed.is_empty() {
-                pending.push_back(Event::default().event("patch").data(
-                    serde_json::json!({ "tasks": changed_tasks, "removed": removed }).to_string()
-                ));
+                pending.push_back(Event::default().event("patch")
+                    .data(serde_json::json!({ "tasks": changed_tasks, "removed": removed }).to_string()));
             }
             if !active_progress.is_empty() {
-                pending.push_back(Event::default().event("progress").data(
-                    serde_json::json!({ "activeTasks": active_progress }).to_string()
-                ));
+                pending.push_back(Event::default().event("progress")
+                    .data(serde_json::json!({ "activeTasks": active_progress }).to_string()));
             }
-            previous = current;
             last_emit = tokio::time::Instant::now();
-            let event = pending.pop_front()
-                .unwrap_or_else(|| Event::default().event("noop").data("{}"));
-            Some((
-                Ok::<Event, std::convert::Infallible>(event),
-                (state, receiver, owner_id, false, auth_check, last_emit, previous, pending),
-            ))
+            let event = pending.pop_front().unwrap_or_else(|| Event::default().event("noop").data("{}"));
+            Some((Ok::<Event, std::convert::Infallible>(event),
+                (state, receiver, owner_id, false, cursor, auth_check, last_emit, pending)))
         },
     );
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
         .into_response()
 }
+
 async fn get_upload_state(State(state): State<StateData>) -> impl IntoResponse {
     let settings = state.upload_settings.get();
     Json(serde_json::json!({
@@ -1705,7 +1744,7 @@ fn persist_file_progress(
     };
     progress_task.updated_at = chrono::Utc::now().to_rfc3339();
     if context.state.store.update_upload_task_progress(&progress_task).is_ok() {
-        context.state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
+        notify_upload_task(&context.state, &progress_task.owner_id, &progress_task.source_id, UploadEventKind::Progress);
     }
 }
 
