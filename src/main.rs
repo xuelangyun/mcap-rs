@@ -859,6 +859,7 @@ async fn enqueue_upload_task(
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: format!("保存上传任务失败：{error}") })).into_response();
     }
     notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
+    append_upload_log(&state, &task.owner_id, format!("加入上传队列：{}（{} 个文件，共 {} 字节）", task.source_id, manifest.len(), total_bytes));
     (StatusCode::ACCEPTED, Json(serde_json::json!({
         "task": task,
         "reviewId": review.id,
