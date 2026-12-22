@@ -149,7 +149,7 @@
         resume.addEventListener("click", () => uploadTaskAction(item.id, "resume", resume));
         actions.append(resume);
       }
-      if (task && !["completed", "cancelled"].includes(task.status)) {
+      if (task && !["completed", "completing", "cancelled"].includes(task.status)) {
         const cancel = document.createElement("button");
         cancel.type = "button";
         cancel.className = "btn btn-ghost btn-sm";
