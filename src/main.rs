@@ -36,7 +36,7 @@ use std::{
     time::Duration,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, Notify, RwLock};
+use tokio::sync::{watch, Notify, RwLock};
 
 const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
 const APP_JS: &[u8] = include_bytes!("../web/app.js");
@@ -57,7 +57,7 @@ struct StateData {
     review_sync_lock: Arc<tokio::sync::Mutex<()>>,
     upload_controls: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicU64>>>>,
     file_limiter: Arc<DynamicFileLimiter>,
-    upload_events: broadcast::Sender<()>,
+    upload_events: watch::Sender<u64>,
 }
 
 #[derive(Serialize)]
@@ -242,7 +242,7 @@ async fn main() -> anyhow::Result<()> {
         review_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         upload_controls: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         file_limiter: Arc::new(DynamicFileLimiter::new(initial_file_limit)),
-        upload_events: broadcast::channel(32).0,
+        upload_events: watch::channel(0_u64).0,
     };
 
     // Keep the cloud policy lease fresh while the app is running, matching Go's
@@ -816,7 +816,7 @@ async fn upload_worker_loop(state: StateData) {
                     eprintln!("恢复上传任务状态失败: {error}");
                     continue;
                 }
-                let _ = state.upload_events.send(());
+                let _ = state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
             } else if task.status == "error"
                 && !task.manual_retry_only
                 && (task.retry_at_unix_ms == 0 || task.retry_at_unix_ms <= now_ms)
@@ -889,7 +889,7 @@ async fn upload_worker_loop(state: StateData) {
                             if let Err(save_error) = worker_state.store.upsert_upload_task(&failed) {
                                 eprintln!("保存上传任务失败状态失败: {save_error}");
                             } else {
-                                let _ = worker_state.upload_events.send(());
+                                let _ = worker_state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
                             }
                         }
                     }
@@ -1367,9 +1367,9 @@ async fn upload_events(State(state): State<StateData>) -> axum::response::Respon
     let stream = futures_util::stream::unfold((state, receiver, owner_id, true), |(state, mut receiver, owner_id, initial)| async move {
         if !initial {
             loop {
-                match receiver.recv().await {
-                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => break,
-                    Err(broadcast::error::RecvError::Closed) => return None,
+                match receiver.changed().await {
+                    Ok(()) => break,
+                    Err(_) => return None,
                 }
             }
         }
@@ -1568,7 +1568,7 @@ fn persist_file_progress(
     };
     progress_task.updated_at = chrono::Utc::now().to_rfc3339();
     if context.state.store.update_upload_task_progress(&progress_task).is_ok() {
-        let _ = context.state.upload_events.send(());
+        let _ = context.state.upload_events.send_modify(|version| *version = version.wrapping_add(1));
     }
 }
 
