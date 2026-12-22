@@ -15,6 +15,7 @@
   };
   let snapshot = null;
   let busy = false;
+  let uploadTasks = new Map();
   const reviewStartedAt = new Map();
 
   function showNotice(message) {
@@ -76,7 +77,7 @@
     table.className = "upload-review-table";
     const thead = document.createElement("thead");
     const head = document.createElement("tr");
-    for (const title of ["任务 / UUID", "质检状态", "时长", "上传状态", "操作"]) {
+    for (const title of ["任务 / UUID", "质检状态", "时长", "上传状态", "上传队列", "操作"]) {
       const th = document.createElement("th");
       th.scope = "col";
       th.textContent = title;
@@ -92,6 +93,12 @@
       cell(tr, item.status === "pass" ? "合格" : item.status === "fail" ? "不合格" : "待质检");
       cell(tr, Number(item.durationSeconds || 0).toFixed(1) + " 秒", "tabular");
       cell(tr, item.uploaded ? "已上传" : "未上传");
+      const taskCell = document.createElement("td");
+      const task = uploadTasks.get(item.id.split("\\").join("/"));
+      const taskLabels = { queued: "排队中", preparing: "准备中", authorizing: "授权中", uploading: "上传中", verifying: "校验中", completing: "云端确认中", completed: "已完成", paused: "已暂停", error: "失败", cancelled: "已取消" };
+      taskCell.textContent = task ? (taskLabels[task.status] || task.status) : "-";
+      if (task && task.errorMessage) taskCell.title = task.errorMessage;
+      tr.append(taskCell);
       const actions = document.createElement("td");
       actions.className = "upload-review-actions";
       const play = document.createElement("button");
@@ -108,8 +115,16 @@
           detail: { filePath: item.file, name: item.id, topic: "/cam_arm_l/color/video" }
         }));
       });
+      const enqueue = document.createElement("button");
+      enqueue.type = "button";
+      enqueue.className = "btn btn-primary btn-sm";
+      enqueue.textContent = task ? "上传任务" : "加入上传队列";
+      enqueue.disabled = busy || item.status !== "pass" || item.uploaded || Boolean(item.error)
+        || Boolean(task && ["queued", "preparing", "authorizing", "uploading", "verifying", "completing", "completed", "paused"].includes(task.status));
+      enqueue.addEventListener("click", () => enqueueUpload(item, enqueue));
       actions.append(
         play,
+        enqueue,
         button("合格", "pass", item),
         button("不合格", "fail", item),
         button("撤销质检", "pending", item)
@@ -185,6 +200,45 @@
     }
   }
 
+  async function loadUploadTasks() {
+    try {
+      const response = await fetch("/api/upload/tasks", { cache: "no-store" });
+      if (response.status === 401) {
+        uploadTasks = new Map();
+        return;
+      }
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "读取上传任务失败");
+      uploadTasks = new Map((Array.isArray(data.tasks) ? data.tasks : [])
+        .map((task) => [String(task.sourceId || "").split("\\").join("/"), task]));
+      render();
+    } catch (error) {
+      showError("读取上传任务失败：" + error.message);
+    }
+  }
+
+  async function enqueueUpload(item, button) {
+    if (busy || !item || item.uploaded || item.status !== "pass") return;
+    button.disabled = true;
+    button.textContent = "正在入队…";
+    try {
+      const response = await fetch("/api/upload/enqueue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify({ sourceId: item.id }),
+        cache: "no-store"
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "加入上传队列失败");
+      showNotice(data.message || "已加入上传队列。");
+      await loadUploadTasks();
+    } catch (error) {
+      showError(error.message);
+      button.disabled = false;
+      button.textContent = "加入上传队列";
+    }
+  }
+
   async function scan() {
     const root = el.root.value.trim();
     if (!root) {
@@ -249,6 +303,7 @@
     .catch(() => {});
 
   loadReviewSync();
+  loadUploadTasks();
   el.scan.addEventListener("click", scan);
   el.root.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
