@@ -244,7 +244,8 @@
         const data = JSON.parse(event.data);
         if (Array.isArray(data.tasks)) {
           uploadTasks = new Map(data.tasks.map((task) => [
-.map((task) => [String(task.sourceId || "").split("\\").join("/"), task])); task
+            String(task.sourceId || "").split("\\").join("/"),
+            task
           ]));
           render();
         } else if (data.error) {
