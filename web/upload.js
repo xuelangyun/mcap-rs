@@ -530,7 +530,7 @@
     event.preventDefault();
     event.stopPropagation();
     try {
-      await navigator.clipboard.writeText(uploadLogs.join("\\n"));
+      await navigator.clipboard.writeText(uploadLogs.join("\n"));
       showNotice("已复制全部上传日志。");
     } catch (_) { showError("当前浏览器不支持剪贴板写入。"); }
   });
