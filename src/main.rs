@@ -796,7 +796,7 @@ async fn execute_upload_task(
     task.status = "preparing".to_owned();
     task.error_message.clear();
     task.updated_at = chrono::Utc::now().to_rfc3339();
-    state.store.upsert_upload_task(&task)?;
+    if !state.store.update_upload_task_if_status(&task, "queued")? { return Ok(()); }
     flush_pending_review_sync(state).await;
     match state.store.review_sync_status(&user.id, &task.source_id)? {
         Some((status, error)) => anyhow::bail!("质检记录尚未完成云端同步（{status}）：{error}"),
@@ -812,10 +812,8 @@ async fn execute_upload_task(
     let total_bytes = manifest.iter().try_fold(0i64, |sum, entry| {
         sum.checked_add(i64::try_from(entry.size).ok()?)
     }).context("上传目录总大小超出支持范围")?;
-    task.total_bytes = total_bytes;
-    task.transferred_bytes = 0;
-    task.progress = 0.0;
-    state.store.upsert_upload_task(&task)?;
+    anyhow::ensure!(task.total_bytes == total_bytes,
+        "入队后上传目录总大小发生变化，拒绝继续上传");
 
     let identity = crate::uploader::compute_recording_identity(&directory, Path::new(&row.file))?;
     let status = state.cloud_auth.check_uploads_status(
@@ -840,9 +838,10 @@ async fn execute_upload_task(
         path: entry.path.clone(), size: entry.size as i64, sha256: entry.sha256.clone(),
     }).collect();
     if control.load(Ordering::Acquire) != 0 { return Ok(()); }
+    if control.load(Ordering::Acquire) != 0 { return Ok(()); }
     task.status = "authorizing".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
-    state.store.upsert_upload_task(&task)?;
+    if !state.store.update_upload_task_if_status(&task, "preparing")? { return Ok(()); }
     let authorize_request = cloud_auth::UploadAuthorizeRequest {
         review_id: review.id.clone(), relative_directory: task.source_id.clone(),
         manifest: cloud_manifest, resume: true, meta, metadata_policy: "cloud-original".to_owned(),
@@ -852,6 +851,7 @@ async fn execute_upload_task(
     ).await?;
 
     if auth.status == "complete" {
+        if control.load(Ordering::Acquire) != 0 { return Ok(()); }
         let receipt = crate::uploader::write_upload_receipt(
             &directory, Path::new(&row.file), &auth.upload_id, &auth.prefix, &auth.completed_at,
         )?;
@@ -885,7 +885,7 @@ async fn execute_upload_task(
     task.prefix = auth.prefix.clone();
     task.status = "uploading".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
-    state.store.upsert_upload_task(&task)?;
+    if !state.store.update_upload_task_if_status(&task, "authorizing")? { return Ok(()); }
 
     let checkpoint_root = Path::new(state.store.path()).parent().unwrap_or_else(|| Path::new("."))
         .join("mcap-time-upload").join("checkpoints");
@@ -1044,7 +1044,7 @@ async fn execute_upload_task(
     task.progress = 1.0;
     task.transferred_bytes = total_bytes;
     task.updated_at = chrono::Utc::now().to_rfc3339();
-    state.store.upsert_upload_task(&task)?;
+    if !state.store.update_upload_task_if_status(&task, "uploading")? { return Ok(()); }
 
     let current_cloud = state.cloud_auth.snapshot(&settings.api_url);
     anyhow::ensure!(current_cloud.logged_in && !current_cloud.locked
@@ -1053,7 +1053,7 @@ async fn execute_upload_task(
     if control.load(Ordering::Acquire) != 0 { return Ok(()); }
     task.status = "completing".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
-    state.store.upsert_upload_task(&task)?;
+    if !state.store.update_upload_task_if_status(&task, "verifying")? { return Ok(()); }
     let completed = state.cloud_auth.complete_upload(&settings.api_url, &settings.client_version,
         &auth.upload_id, auth.resumed).await?;
     anyhow::ensure!(completed.ok, "云端未确认上传完成");
