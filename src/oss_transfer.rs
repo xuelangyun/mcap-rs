@@ -9,13 +9,38 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::UNIX_EPOCH,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, Semaphore},
 };
+
+const UPLOAD_BUFFER_UNIT_BYTES: u64 = 4 * 1024 * 1024;
+const UPLOAD_BUFFER_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+const UPLOAD_BUFFER_PERMITS: u32 =
+    (UPLOAD_BUFFER_BUDGET_BYTES / UPLOAD_BUFFER_UNIT_BYTES) as u32;
+static UPLOAD_BUFFER_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// Reserve shared process-wide capacity before allocating an upload request body.
+/// A single part larger than the target budget reserves all permits exclusively;
+/// normal-sized parts share the 512 MiB aggregate buffer budget.
+fn upload_buffer_permits(bytes: u64) -> u32 {
+    bytes
+        .div_ceil(UPLOAD_BUFFER_UNIT_BYTES)
+        .max(1)
+        .min(UPLOAD_BUFFER_PERMITS as u64) as u32
+}
+
+async fn acquire_upload_buffer(bytes: u64) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    let semaphore = UPLOAD_BUFFER_SEMAPHORE
+        .get_or_init(|| Arc::new(Semaphore::new(UPLOAD_BUFFER_PERMITS)));
+    Arc::clone(semaphore)
+        .acquire_many_owned(upload_buffer_permits(bytes))
+        .await
+        .context("等待 OSS 上传缓冲区配额失败")
+}
 
 const CHECKPOINT_VERSION: u32 = 1;
 const CHECKPOINT_SUFFIX: &str = ".oss-upload.json";
@@ -246,6 +271,17 @@ pub fn remove_checkpoint(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_buffer_reservations_are_weighted_and_capped() {
+        assert_eq!(upload_buffer_permits(0), 1);
+        assert_eq!(upload_buffer_permits(1), 1);
+        assert_eq!(upload_buffer_permits(UPLOAD_BUFFER_UNIT_BYTES), 1);
+        assert_eq!(upload_buffer_permits(UPLOAD_BUFFER_UNIT_BYTES + 1), 2);
+        assert_eq!(upload_buffer_permits(64 * 1024 * 1024), 16);
+        assert_eq!(upload_buffer_permits(UPLOAD_BUFFER_BUDGET_BYTES), UPLOAD_BUFFER_PERMITS);
+        assert_eq!(upload_buffer_permits(UPLOAD_BUFFER_BUDGET_BYTES * 4), UPLOAD_BUFFER_PERMITS);
+    }
 
     #[test]
     fn checkpoint_roundtrip_and_identity_validation() {
@@ -687,6 +723,7 @@ impl OssTransferClient {
         let file_size = before.len();
 
         if file_size < crate::uploader::MULTIPART_THRESHOLD {
+            let buffer_permit = acquire_upload_buffer(file_size).await?;
             let mut file = tokio::fs::File::open(local_path)
                 .await
                 .with_context(|| format!("打开上传文件失败: {}", local_path.display()))?;
@@ -704,6 +741,7 @@ impl OssTransferClient {
                 bail!("上传期间文件发生变化，请重试");
             }
             self.put_bytes_with_retry(key, bytes::Bytes::from(body), sha256, &on_traffic).await?;
+            drop(buffer_permit);
             if self.object_matches(key, file_size, sha256).await? != Some(true) {
                 bail!("OSS PutObject 已返回成功，但远端对象校验未通过");
             }
@@ -798,6 +836,7 @@ impl OssTransferClient {
                 let part_on_progress = on_progress.clone();
                 let part_on_traffic = on_traffic.clone();
                 tasks.push(async move {
+                    let _buffer_permit = acquire_upload_buffer(part_size).await?;
                     let mut file = tokio::fs::File::open(local_path)
                         .await
                         .with_context(|| format!("打开 OSS 分片源文件失败: {}", local_path.display()))?;
