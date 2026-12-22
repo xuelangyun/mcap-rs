@@ -843,7 +843,6 @@ async fn execute_upload_task(
         path: entry.path.clone(), size: entry.size as i64, sha256: entry.sha256.clone(),
     }).collect();
     if control.load(Ordering::Acquire) != 0 { return Ok(()); }
-    if control.load(Ordering::Acquire) != 0 { return Ok(()); }
     task.status = "authorizing".to_owned();
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "preparing")? { return Ok(()); }
@@ -868,7 +867,7 @@ async fn execute_upload_task(
         task.completed_at = receipt.completed_at;
         task.updated_at = chrono::Utc::now().to_rfc3339();
         task.error_message.clear();
-        state.store.upsert_upload_task(&task)?;
+        if !state.store.update_upload_task_if_status(&task, "authorizing")? { return Ok(()); }
         return Ok(());
     }
 
@@ -1075,7 +1074,7 @@ async fn execute_upload_task(
     task.transferred_bytes = total_bytes;
     task.error_message.clear();
     task.updated_at = chrono::Utc::now().to_rfc3339();
-    state.store.upsert_upload_task(&task)?;
+    if !state.store.update_upload_task_if_status(&task, "completing")? { return Ok(()); }
     let _ = state.cloud_auth.report_upload_progress(&settings.api_url, &settings.client_version,
         cloud_auth::UploadProgressReport {
             source_id: task.source_id.clone(), upload_id: auth.upload_id,
