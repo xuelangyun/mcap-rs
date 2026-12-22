@@ -686,12 +686,17 @@ async fn enqueue_upload_task(
         Some(value) => value,
         None => return (StatusCode::BAD_REQUEST, Json(ApiError { error: "上传目录总大小超出支持范围".to_owned() })).into_response(),
     };
+    let previous = tasks.iter()
+        .find(|item| item.source_id == source_id && matches!(item.status.as_str(), "error" | "cancelled"))
+        .cloned();
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let task = store::UploadTaskRecord {
         owner_id: user.id,
         source_id: source_id.clone(),
         episode_id: row.uuid,
         status: "queued".to_owned(),
+        upload_id: previous.as_ref().map(|item| item.upload_id.clone()).unwrap_or_default(),
+        prefix: previous.as_ref().map(|item| item.prefix.clone()).unwrap_or_default(),
         total_bytes,
         error_message: String::new(),
         updated_at: now,
@@ -704,7 +709,7 @@ async fn enqueue_upload_task(
         "task": task,
         "reviewId": review.id,
         "manifestFiles": manifest.len(),
-        "message": "已加入上传队列；当前版本尚未启动后台 OSS 传输执行器。"
+        "message": "已加入上传队列，后台将自动执行传输。"
     }))).into_response()
 }
 
