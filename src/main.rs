@@ -809,12 +809,12 @@ async fn execute_upload_task(
     }
 
     let directory = PathBuf::from(&row.directory);
-    let manifest = tokio::task::spawn_blocking({
+    let mut manifest = tokio::task::spawn_blocking({
         let directory = directory.clone();
         move || crate::uploader::create_manifest(&directory, None)
     }).await??;
     crate::uploader::validate_upload_manifest(&manifest)?;
-    let total_bytes = manifest.iter().try_fold(0i64, |sum, entry| {
+    let mut total_bytes = manifest.iter().try_fold(0i64, |sum, entry| {
         sum.checked_add(i64::try_from(entry.size).ok()?)
     }).context("上传目录总大小超出支持范围")?;
     anyhow::ensure!(task.total_bytes == total_bytes,
@@ -908,16 +908,16 @@ async fn execute_upload_task(
             let refreshed = state.cloud_auth.authorize_upload(
                 &settings.api_url, &settings.client_version, authorize_request.clone(),
             ).await?;
+            manifest = repaired_manifest;
+            total_bytes = manifest.iter().try_fold(0i64, |sum, entry| {
+                sum.checked_add(i64::try_from(entry.size).ok()?)
+            }).context("修复后上传目录总大小超出支持范围")?;
+            task.total_bytes = total_bytes;
             task.recovery_note =
                 "已按云端原合格记录修正 meta.json，原文件已备份并记录审计；继续恢复上传。".to_owned();
             task.updated_at = chrono::Utc::now().to_rfc3339();
             let _ = state.store.update_upload_task_if_status(&task, "authorizing")?;
-            auth = refreshed;
-            task.total_bytes = repaired_manifest.iter().try_fold(0i64, |sum, entry| {
-                sum.checked_add(i64::try_from(entry.size).ok()?)
-            }).context("修复后上传目录总大小超出支持范围")?;
-            task.total_bytes = total_bytes;
-            auth
+            refreshed
         }
     };
 
