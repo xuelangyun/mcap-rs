@@ -856,7 +856,7 @@ async fn execute_upload_task(state: &StateData, mut task: store::UploadTaskRecor
     tokio::fs::create_dir_all(&checkpoint_dir).await?;
     let mut oss = crate::oss_transfer::OssTransferClient::new(&auth.endpoint, &auth.region, &auth.bucket, credentials)?;
     let mut completed_before = 0u64;
-    let prefix = auth.prefix.trim_end_matches('/');
+    let prefix = auth.prefix.trim_end_matches('/').to_owned();
     for entry in &manifest {
         let local_path = crate::uploader::validate_upload_path(&directory, &entry.path)?;
         let metadata = tokio::fs::symlink_metadata(&local_path).await?;
