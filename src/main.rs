@@ -1319,6 +1319,33 @@ impl DynamicFileLimiter {
             notified.await;
         }
     }
+    async fn acquire_or_cancel(
+        self: &Arc<Self>,
+        control: &AtomicU64,
+    ) -> Option<DynamicFilePermit> {
+        loop {
+            if control.load(Ordering::Acquire) != 0 {
+                return None;
+            }
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if control.load(Ordering::Acquire) != 0 {
+                    return None;
+                }
+                if state.active < state.limit {
+                    state.active += 1;
+                    return Some(DynamicFilePermit { limiter: self.clone() });
+                }
+            }
+            tokio::select! {
+                _ = &mut notified => {},
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+            }
+        }
+    }
     #[cfg(test)]
     fn snapshot(&self) -> (usize, usize) {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1388,10 +1415,10 @@ async fn upload_manifest_entry(
     context: FileUploadContext,
     entry: crate::uploader::ManifestEntry,
 ) -> anyhow::Result<()> {
-    let _file_slot = context.file_limiter.acquire().await;
-    if context.control.load(Ordering::Acquire) != 0
-        || context.abort_remaining_files.load(Ordering::Acquire)
-    {
+    let Some(_file_slot) = context.file_limiter.acquire_or_cancel(&context.control).await else {
+        return Ok(());
+    };
+    if context.abort_remaining_files.load(Ordering::Acquire) {
         return Ok(());
     }
 
