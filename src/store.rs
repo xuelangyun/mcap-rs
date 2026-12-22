@@ -1844,6 +1844,37 @@ mod tests {
     }
 
     #[test]
+    fn upload_task_control_transitions_do_not_overwrite_pause() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("upload-controls.sqlite")).unwrap();
+        let mut task = UploadTaskRecord {
+            owner_id: "account-a".into(),
+            source_id: "task/episode-1".into(),
+            status: "queued".into(),
+            total_bytes: 100,
+            ..UploadTaskRecord::default()
+        };
+        store.upsert_upload_task(&task).unwrap();
+
+        task.status = "preparing".into();
+        assert!(store.update_upload_task_if_status(&task, "queued").unwrap());
+
+        task.status = "paused".into();
+        store.upsert_upload_task(&task).unwrap();
+
+        task.status = "authorizing".into();
+        assert!(!store.update_upload_task_if_status(&task, "preparing").unwrap());
+        task.status = "uploading".into();
+        task.transferred_bytes = 50;
+        task.progress = 0.5;
+        assert!(!store.update_upload_task_progress(&task).unwrap());
+
+        let stored = store.load_upload_tasks("account-a").unwrap().remove(0);
+        assert_eq!(stored.status, "paused");
+        assert_eq!(stored.transferred_bytes, 0);
+    }
+
+    #[test]
     fn upload_task_upsert_rejects_missing_owner_or_source() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open(temp.path().join("upload-tasks.sqlite")).unwrap();
