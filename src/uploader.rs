@@ -546,6 +546,9 @@ pub fn manifest_equal_ignoring_meta(left: &[ManifestEntry], right: &[ManifestEnt
 
 /// Restore only meta.json from the cloud's original accepted record.
 /// The local version is backed up and verified against the pre-repair manifest first.
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 pub fn restore_cloud_metadata(
     directory: &Path,
     cloud_meta: &serde_json::Value,
@@ -584,12 +587,18 @@ pub fn restore_cloud_metadata(
         }
         Err(error) => return Err(error).context("检查元数据备份目录失败"),
     };
+    #[cfg(unix)]
+    fs::set_permissions(&recovery_dir, fs::Permissions::from_mode(0o700))
+        .context("设置元数据备份目录权限失败")?;
 
     let backup_path = recovery_dir.join(format!("meta-{before_hash}.json"));
     let mut backup_options = fs::OpenOptions::new();
     backup_options.write(true).create_new(true);
     match backup_options.open(&backup_path) {
         Ok(mut backup) => {
+            #[cfg(unix)]
+            backup.set_permissions(fs::Permissions::from_mode(0o600))
+                .context("设置原始 meta.json 备份权限失败")?;
             backup.write_all(&before).context("写入原始 meta.json 备份失败")?;
             backup.sync_all().context("同步原始 meta.json 备份失败")?;
         }
