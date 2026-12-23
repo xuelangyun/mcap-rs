@@ -1179,7 +1179,9 @@ async fn execute_upload_task(
             &directory, Path::new(&row.file), &confirmed.upload_id,
             &confirmed.prefix, &confirmed.completed_at,
         )?;
-        task.status = "completed".to_owned();
+        state.store.mark_episode_uploaded(&row.uuid)?;
+        state.store.mark_episode_uploaded(&row.uuid)?;
+    task.status = "completed".to_owned();
         task.upload_id = confirmed.upload_id.clone();
         task.prefix = confirmed.prefix.clone();
         task.progress = 1.0;
@@ -1294,7 +1296,9 @@ async fn execute_upload_task(
         let receipt = crate::uploader::write_upload_receipt(
             &directory, Path::new(&row.file), &auth.upload_id, &auth.prefix, &auth.completed_at,
         )?;
-        task.status = "completed".to_owned();
+        state.store.mark_episode_uploaded(&row.uuid)?;
+        state.store.mark_episode_uploaded(&row.uuid)?;
+    task.status = "completed".to_owned();
         task.upload_id = auth.upload_id;
         task.prefix = auth.prefix;
         task.progress = 1.0;
@@ -1473,6 +1477,7 @@ async fn execute_upload_task(
     let receipt = crate::uploader::write_upload_receipt(
         &directory, Path::new(&row.file), &auth.upload_id, &auth.prefix, "",
     )?;
+    state.store.mark_episode_uploaded(&row.uuid)?;
     task.status = "completed".to_owned();
     task.completed_at = receipt.completed_at;
     task.progress = 1.0;
