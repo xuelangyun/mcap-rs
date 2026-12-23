@@ -1629,6 +1629,13 @@ async fn update_upload_task_action(
             control.store(value, Ordering::Release);
         }
     }
+    if matches!(action, "pause" | "cancel") {
+        if let Err(error) = state.store.update_latest_upload_record_status(
+            &user.id, &source_id, next_status, "", "",
+        ) {
+            eprintln!("更新上传历史状态失败: {error}");
+        }
+    }
     notify_upload_task(&state, &user.id, &source_id, UploadEventKind::Patch);
     append_upload_log(&state, &user.id, format!("{}上传任务：{}", match action { "pause" => "暂停", "resume" => "恢复", "cancel" => "取消", _ => "更新" }, source_id));
     let updated = state.store.load_upload_tasks_by_ids(&user.id, std::slice::from_ref(&source_id)).ok()
