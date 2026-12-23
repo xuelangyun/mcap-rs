@@ -1180,8 +1180,7 @@ async fn execute_upload_task(
             &confirmed.prefix, &confirmed.completed_at,
         )?;
         state.store.mark_episode_uploaded(&row.uuid)?;
-        state.store.mark_episode_uploaded(&row.uuid)?;
-    task.status = "completed".to_owned();
+        task.status = "completed".to_owned();
         task.upload_id = confirmed.upload_id.clone();
         task.prefix = confirmed.prefix.clone();
         task.progress = 1.0;
