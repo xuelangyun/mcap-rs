@@ -2683,7 +2683,13 @@ async fn upload_reconcile(
                 continue;
             }
             if row.uploaded {
-                result.verified += 1;
+                match state.store.mark_episode_uploaded(&row.uuid) {
+                    Ok(_) => result.verified += 1,
+                    Err(error) => result.errors.push(UploadReconcileError {
+                        id: row.id.clone(),
+                        error: format!("本地回执有效，但更新统计数据库失败：{error}"),
+                    }),
+                }
                 continue;
             }
             match crate::uploader::write_upload_receipt(
