@@ -847,25 +847,27 @@ impl Drop for ForegroundVideoGuard {
     }
 }
 
+fn compute_video_cache_budget(total_memory: u64, manual_mib: Option<u64>) -> VideoCacheBudget {
+    let mut max_bytes = if total_memory == 0 {
+        DEFAULT_VIDEO_CACHE_BYTES
+    } else {
+        (total_memory / 16)
+            .clamp(DEFAULT_VIDEO_CACHE_BYTES, MAX_AUTO_VIDEO_CACHE_BYTES)
+    };
+    if let Some(mib) = manual_mib.filter(|value| *value > 0) {
+        max_bytes = mib.saturating_mul(1024 * 1024)
+            .clamp(MIN_MANUAL_VIDEO_CACHE_BYTES, MAX_MANUAL_VIDEO_CACHE_BYTES);
+    }
+    max_bytes = (max_bytes / (1024 * 1024)) * (1024 * 1024);
+    VideoCacheBudget { max_bytes, max_entries: MAX_VIDEO_CACHE_ENTRIES }
+}
+
 fn video_cache_budget() -> &'static VideoCacheBudget {
     VIDEO_CACHE_BUDGET.get_or_init(|| {
-        let total_memory = detect_system_memory_bytes();
-        let mut max_bytes = if total_memory == 0 {
-            DEFAULT_VIDEO_CACHE_BYTES
-        } else {
-            (total_memory / 16)
-                .clamp(DEFAULT_VIDEO_CACHE_BYTES, MAX_AUTO_VIDEO_CACHE_BYTES)
-        };
-        if let Ok(raw) = std::env::var("MCAP_QC_CACHE_MB") {
-            if let Ok(mib) = raw.trim().parse::<u64>() {
-                if mib > 0 {
-                    max_bytes = mib.saturating_mul(1024 * 1024)
-                        .clamp(MIN_MANUAL_VIDEO_CACHE_BYTES, MAX_MANUAL_VIDEO_CACHE_BYTES);
-                }
-            }
-        }
-        max_bytes = (max_bytes / (1024 * 1024)) * (1024 * 1024);
-        VideoCacheBudget { max_bytes, max_entries: MAX_VIDEO_CACHE_ENTRIES }
+        let manual_mib = std::env::var("MCAP_QC_CACHE_MB")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok());
+        compute_video_cache_budget(detect_system_memory_bytes(), manual_mib)
     })
 }
 
@@ -1459,6 +1461,28 @@ fn parse_h265_dimensions(sps: &[u8]) -> anyhow::Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_cache_budget_matches_go_memory_policy() {
+        let mib = 1024 * 1024;
+        let gib = 1024 * mib;
+        for (memory, expected) in [
+            (0, 384 * mib),
+            (4 * gib, 384 * mib),
+            (8 * gib, 512 * mib),
+            (12 * gib, 768 * mib),
+            (16 * gib, 1024 * mib),
+            (24 * gib, 1536 * mib),
+            (32 * gib, 1536 * mib),
+        ] {
+            assert_eq!(compute_video_cache_budget(memory, None).max_bytes, expected);
+        }
+        assert_eq!(compute_video_cache_budget(16 * gib, Some(2048)).max_bytes, 2048 * mib);
+        assert_eq!(compute_video_cache_budget(16 * gib, Some(16)).max_bytes, 64 * mib);
+        assert_eq!(compute_video_cache_budget(16 * gib, Some(8192)).max_bytes, 4096 * mib);
+        assert_eq!(compute_video_cache_budget(16 * gib, Some(0)).max_bytes, 1024 * mib);
+        assert_eq!(compute_video_cache_budget(16 * gib, None).max_entries, 16);
+    }
 
     #[test]
     fn protobuf_compressed_video_keeps_h264_access_unit() {
