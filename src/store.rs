@@ -424,6 +424,15 @@ impl Store {
                task_name TEXT NOT NULL DEFAULT '',
                qc_status TEXT NOT NULL DEFAULT 'pending',
                uploaded INTEGER NOT NULL DEFAULT 0,
+               has_upload_receipt INTEGER NOT NULL DEFAULT 0,
+               upload_status TEXT NOT NULL DEFAULT '',
+               upload_id TEXT NOT NULL DEFAULT '',
+               upload_prefix TEXT NOT NULL DEFAULT '',
+               upload_completed_at TEXT NOT NULL DEFAULT '',
+               upload_final_file TEXT NOT NULL DEFAULT '',
+               upload_final_size INTEGER NOT NULL DEFAULT 0,
+               upload_record_sha256 TEXT NOT NULL DEFAULT '',
+               upload_receipt_raw TEXT NOT NULL DEFAULT '',
                inspector_username TEXT NOT NULL DEFAULT '',
                device_sn TEXT NOT NULL DEFAULT '',
                operate_time TEXT NOT NULL DEFAULT '',
@@ -569,6 +578,15 @@ impl Store {
             ("task_name", "TEXT NOT NULL DEFAULT ''"),
             ("qc_status", "TEXT NOT NULL DEFAULT 'pending'"),
             ("uploaded", "INTEGER NOT NULL DEFAULT 0"),
+            ("has_upload_receipt", "INTEGER NOT NULL DEFAULT 0"),
+            ("upload_status", "TEXT NOT NULL DEFAULT ''"),
+            ("upload_id", "TEXT NOT NULL DEFAULT ''"),
+            ("upload_prefix", "TEXT NOT NULL DEFAULT ''"),
+            ("upload_completed_at", "TEXT NOT NULL DEFAULT ''"),
+            ("upload_final_file", "TEXT NOT NULL DEFAULT ''"),
+            ("upload_final_size", "INTEGER NOT NULL DEFAULT 0"),
+            ("upload_record_sha256", "TEXT NOT NULL DEFAULT ''"),
+            ("upload_receipt_raw", "TEXT NOT NULL DEFAULT ''"),
             ("inspector_username", "TEXT NOT NULL DEFAULT ''"),
             ("device_sn", "TEXT NOT NULL DEFAULT ''"),
             ("operate_time", "TEXT NOT NULL DEFAULT ''"),
@@ -816,6 +834,35 @@ impl Store {
         Ok(connection.execute(
             "UPDATE episodes SET uploaded=1 WHERE episode_id=?1",
             params![episode_id.trim()],
+        )? > 0)
+    }
+
+    /// Persist receipt metadata for an existing statistics row after the receipt file is durable.
+    /// This is idempotent and deliberately does not create an unscanned episode.
+    pub fn save_upload_receipt(
+        &self,
+        episode_id: &str,
+        receipt: &crate::uploader::UploadReceipt,
+    ) -> Result<bool> {
+        if episode_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let receipt_json = serde_json::to_string(receipt)?;
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        Ok(connection.execute(
+            "UPDATE episodes SET
+                uploaded=1, has_upload_receipt=1, upload_status=?2, upload_id=?3,
+                upload_prefix=?4, upload_completed_at=?5, upload_final_file=?6,
+                upload_final_size=?7, upload_record_sha256=?8, upload_receipt_raw=?9
+             WHERE episode_id=?1",
+            params![
+                episode_id.trim(), receipt.status, receipt.upload_id, receipt.prefix,
+                receipt.completed_at, receipt.identity.final_file,
+                receipt.identity.size.min(i64::MAX as u64) as i64,
+                receipt.identity.record_sha256.as_deref().unwrap_or(""),
+                receipt_json
+            ],
         )? > 0)
     }
 
