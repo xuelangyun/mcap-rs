@@ -1119,6 +1119,29 @@ mod tests {
     }
 
     #[test]
+    fn manual_review_writes_explicit_task_variation_and_rejects_oversize() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("meta.json"), br#"{ "task_variation": "old" }"#).unwrap();
+        save_manual_review_metadata_with_variation(
+            None, temp.path(), "episode-variation-2", "task/episode-variation-2/record.FIN.mcap",
+            None, Some("  replace red cup with blue cup  "), "pass", None, None,
+            "", "", "user-1", "inspector", "supplier", "", "", 0.0,
+        ).unwrap();
+        let meta: serde_json::Value = serde_json::from_slice(
+            &fs::read(temp.path().join("meta.json")).unwrap()
+        ).unwrap();
+        assert_eq!(meta["task_variation"], "replace red cup with blue cup");
+
+        let too_long = "变".repeat(2049);
+        let result = save_manual_review_metadata_with_variation(
+            None, temp.path(), "episode-variation-2", "task/episode-variation-2/record.FIN.mcap",
+            None, Some(&too_long), "pass", None, None,
+            "", "", "user-1", "inspector", "supplier", "", "", 0.0,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn manual_review_uses_valid_frontend_started_at_timestamp() {
         let temp = tempfile::tempdir().unwrap();
         save_manual_review_metadata(
