@@ -1253,8 +1253,12 @@ async fn execute_upload_task(
     ).context("云端未确认该数据对应的合格质检记录")?;
 
     let meta_path = crate::uploader::validate_upload_path(&directory, "meta.json")?;
-    let meta: serde_json::Value = serde_json::from_slice(&tokio::fs::read(&meta_path).await?)
+    let meta_json = tokio::fs::read_to_string(&meta_path).await?;
+    let meta: serde_json::Value = serde_json::from_str(&meta_json)
         .context("解析 meta.json 失败")?;
+    let qc_record_path = crate::uploader::validate_upload_path(&directory, "qc_record.json")?;
+    let qc_record_json = tokio::fs::read_to_string(&qc_record_path).await.unwrap_or_default();
+    let upload_started_at = chrono::Utc::now().to_rfc3339();
     let cloud_manifest = manifest.iter().map(|entry| cloud_auth::CloudManifestEntry {
         path: entry.path.clone(), size: entry.size as i64, sha256: entry.sha256.clone(),
     }).collect();
@@ -1345,6 +1349,10 @@ async fn execute_upload_task(
             &directory, Path::new(&row.file), &auth.upload_id, &auth.prefix, &auth.completed_at,
         )?;
         state.store.save_upload_receipt(&row.uuid, &receipt)?;
+        persist_upload_history(
+            state, &task, &row, &auth, &review.id, &manifest, &meta_json,
+            &qc_record_json, "completed", Some(&receipt), "", &upload_started_at,
+        )?;
         task.status = "completed".to_owned();
         task.upload_id = auth.upload_id;
         task.prefix = auth.prefix;
@@ -1378,6 +1386,10 @@ async fn execute_upload_task(
     task.updated_at = chrono::Utc::now().to_rfc3339();
     if !state.store.update_upload_task_if_status(&task, "authorizing")? { return Ok(()); }
     notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
+    persist_upload_history(
+        state, &task, &row, &auth, &review.id, &manifest, &meta_json,
+        &qc_record_json, "uploading", None, "", &upload_started_at,
+    )?;
     append_upload_log(&state, &task.owner_id, format!("开始传输：{}（{} 个文件，共 {} 字节）", task.source_id, manifest.len(), total_bytes));
 
     let checkpoint_root = Path::new(state.store.path()).parent().unwrap_or_else(|| Path::new("."))
@@ -1525,6 +1537,10 @@ async fn execute_upload_task(
         &directory, Path::new(&row.file), &auth.upload_id, &auth.prefix, "",
     )?;
     state.store.save_upload_receipt(&row.uuid, &receipt)?;
+    persist_upload_history(
+        state, &task, &row, &auth, &review.id, &manifest, &meta_json,
+        &qc_record_json, "completed", Some(&receipt), "", &upload_started_at,
+    )?;
     task.status = "completed".to_owned();
     task.completed_at = receipt.completed_at;
     task.progress = 1.0;
