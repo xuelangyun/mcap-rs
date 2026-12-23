@@ -2865,17 +2865,20 @@ async fn set_upload_qc_session(
 ) -> impl IntoResponse {
     let previous = state.batch_qc_active.swap(request.active, Ordering::AcqRel);
     if previous != request.active {
-        append_upload_log(
-            &state,
-            "",
-            if request.active {
-                "已进入批量质检模式：上传任务单条串行执行（并发 1）".to_owned()
-            } else {
-                format!("已退出批量质检模式：恢复默认并发上传（并发 {}）", state.upload_settings.get().concurrency)
-            },
-        );
+        let settings = state.upload_settings.get();
+        let cloud = state.cloud_auth.snapshot(&settings.api_url);
+        if let Some(owner_id) = cloud.session.map(|user| user.id) {
+            append_upload_log(
+                &state,
+                &owner_id,
+                if request.active {
+                    "已进入批量质检模式：上传任务单条串行执行（并发 1）".to_owned()
+                } else {
+                    format!("已退出批量质检模式：恢复默认并发上传（并发 {}）", settings.concurrency)
+                },
+            );
+        }
     }
-    state.stop.notify_one();
     Json(serde_json::json!({
         "active": request.active,
         "packageConcurrency": if request.active { 1 } else { state.upload_settings.get().concurrency },
