@@ -372,6 +372,25 @@ mod tests {
     }
 
     #[test]
+    fn legacy_checkpoint_without_source_hash_loads_as_untrusted() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("record.mcap");
+        fs::write(&source, vec![1_u8; 10]).unwrap();
+        let checkpoint = UploadCheckpoint::new(
+            &source, "bucket", "key", "upload-legacy", &"a".repeat(64), 4,
+        ).unwrap();
+        let mut legacy = serde_json::to_value(checkpoint).unwrap();
+        legacy["version"] = serde_json::json!(1);
+        legacy.as_object_mut().unwrap().remove("sourceSha256");
+        let path = temp.path().join("legacy-checkpoint.json");
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let loaded = load_checkpoint(&path).unwrap();
+        assert_eq!(loaded.version, 1);
+        assert!(loaded.source_sha256.is_empty());
+    }
+
+    #[test]
     fn rejects_non_contiguous_and_invalid_parts() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("record.mcap");
