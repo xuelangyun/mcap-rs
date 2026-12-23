@@ -479,6 +479,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/video/probe", get(video::probe))
         .route("/api/video/play", get(video::play))
         .route("/api/video/prefetch", post(video::prefetch))
+        .route("/api/video/prefetch/cancel", post(video::cancel_prefetch))
         .fallback(serve_embedded)
         .with_state(state);
 
