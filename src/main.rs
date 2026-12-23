@@ -2681,7 +2681,27 @@ async fn upload_reconcile(
                 continue;
             }
             if row.uploaded {
-                match state.store.mark_episode_uploaded(&row.uuid) {
+                let receipt = match crate::uploader::read_upload_receipt(
+                    std::path::Path::new(&row.directory),
+                    std::path::Path::new(&row.file),
+                ) {
+                    Ok(Some(receipt)) => receipt,
+                    Ok(None) => {
+                        result.errors.push(UploadReconcileError {
+                            id: row.id.clone(),
+                            error: "扫描时回执有效，但读取时已不存在".to_owned(),
+                        });
+                        continue;
+                    }
+                    Err(error) => {
+                        result.errors.push(UploadReconcileError {
+                            id: row.id.clone(),
+                            error: error.to_string(),
+                        });
+                        continue;
+                    }
+                };
+                match state.store.save_upload_receipt(&row.uuid, &receipt) {
                     Ok(_) => result.verified += 1,
                     Err(error) => result.errors.push(UploadReconcileError {
                         id: row.id.clone(),
