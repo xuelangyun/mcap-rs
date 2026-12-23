@@ -226,7 +226,7 @@
 
   function batchEligible(item) {
     if (!item || !item.file || item.uploaded || item.error || item.status !== "pending") return false;
-    const task = uploadTasks.get(String(item.id || "").split("\\\\").join("/"));
+    const task = uploadTasks.get(String(item.id || "").split("\\").join("/"));
     return !task || !["queued", "preparing", "authorizing", "uploading", "verifying", "completing", "completed", "paused"].includes(task.status);
   }
 
