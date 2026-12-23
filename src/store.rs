@@ -21,6 +21,34 @@ pub struct Store {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UploadRecord {
+    pub source_id: String,
+    pub episode_id: String,
+    pub task_dir: String,
+    pub owner_id: String,
+    pub upload_id: String,
+    pub review_id: String,
+    pub bucket: String,
+    pub region: String,
+    pub endpoint: String,
+    pub prefix: String,
+    pub status: String,
+    pub resumed: bool,
+    pub file_count: i64,
+    pub total_bytes: i64,
+    pub duration_seconds: f64,
+    pub elapsed_ms: i64,
+    pub meta_json: String,
+    pub qc_record_json: String,
+    pub manifest_json: String,
+    pub receipt_json: String,
+    pub error_message: String,
+    pub started_at: String,
+    pub completed_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UploadTaskRecord {
     pub owner_id: String,
     pub source_id: String,
@@ -516,6 +544,39 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS idx_upload_tasks_owner_status
                ON upload_tasks(owner_id, status, updated_at);
+             CREATE TABLE IF NOT EXISTS upload_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_id TEXT NOT NULL DEFAULT '',
+                episode_id TEXT NOT NULL,
+                task_dir TEXT NOT NULL DEFAULT '',
+                user_id TEXT NOT NULL DEFAULT '',
+                upload_id TEXT NOT NULL DEFAULT '',
+                review_id TEXT NOT NULL DEFAULT '',
+                bucket TEXT NOT NULL DEFAULT '',
+                region TEXT NOT NULL DEFAULT '',
+                endpoint TEXT NOT NULL DEFAULT '',
+                prefix TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                resumed INTEGER NOT NULL DEFAULT 0,
+                file_count INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                duration_seconds REAL NOT NULL DEFAULT 0,
+                elapsed_ms INTEGER NOT NULL DEFAULT 0,
+                meta_json TEXT NOT NULL DEFAULT '',
+                qc_record_json TEXT NOT NULL DEFAULT '',
+                manifest_json TEXT NOT NULL DEFAULT '',
+                receipt_json TEXT NOT NULL DEFAULT '',
+                error_message TEXT NOT NULL DEFAULT '',
+                started_at TEXT NOT NULL DEFAULT '',
+                completed_at TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_records_source_upload
+               ON upload_records(source_id, upload_id);
+             CREATE INDEX IF NOT EXISTS idx_upload_records_episode ON upload_records(episode_id);
+             CREATE INDEX IF NOT EXISTS idx_upload_records_upload_id ON upload_records(upload_id);
+             CREATE INDEX IF NOT EXISTS idx_upload_records_user_started
+               ON upload_records(user_id, started_at DESC);
              CREATE TABLE IF NOT EXISTS upload_metadata_backups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 episode_id TEXT NOT NULL DEFAULT '',
@@ -867,6 +928,74 @@ impl Store {
     }
 
     /// Atomically transition a task only while it still has the expected state.
+    pub fn upsert_upload_record(&self, record: &UploadRecord) -> Result<()> {
+        if record.episode_id.trim().is_empty() {
+            return Ok(());
+        }
+        let source_id = {
+            let value = record.source_id.trim().replace('\\', "/");
+            if value.is_empty() { record.episode_id.trim().to_owned() } else { value }
+        };
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        connection.execute(
+            "INSERT INTO upload_records (
+                source_id,episode_id,task_dir,user_id,upload_id,review_id,bucket,region,
+                endpoint,prefix,status,resumed,file_count,total_bytes,duration_seconds,elapsed_ms,
+                meta_json,qc_record_json,manifest_json,receipt_json,error_message,started_at,
+                completed_at,updated_at
+             ) VALUES (
+                ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24
+             )
+             ON CONFLICT(source_id,upload_id) DO UPDATE SET
+                episode_id=excluded.episode_id, task_dir=excluded.task_dir, user_id=excluded.user_id,
+                review_id=COALESCE(NULLIF(excluded.review_id,''),upload_records.review_id),
+                bucket=COALESCE(NULLIF(excluded.bucket,''),upload_records.bucket),
+                region=COALESCE(NULLIF(excluded.region,''),upload_records.region),
+                endpoint=COALESCE(NULLIF(excluded.endpoint,''),upload_records.endpoint),
+                prefix=COALESCE(NULLIF(excluded.prefix,''),upload_records.prefix),
+                status=excluded.status, resumed=excluded.resumed,
+                file_count=CASE WHEN excluded.file_count>0 THEN excluded.file_count ELSE upload_records.file_count END,
+                total_bytes=CASE WHEN excluded.total_bytes>0 THEN excluded.total_bytes ELSE upload_records.total_bytes END,
+                duration_seconds=CASE WHEN excluded.duration_seconds>0 THEN excluded.duration_seconds ELSE upload_records.duration_seconds END,
+                elapsed_ms=CASE WHEN excluded.elapsed_ms>0 THEN excluded.elapsed_ms ELSE upload_records.elapsed_ms END,
+                meta_json=COALESCE(NULLIF(excluded.meta_json,''),upload_records.meta_json),
+                qc_record_json=COALESCE(NULLIF(excluded.qc_record_json,''),upload_records.qc_record_json),
+                manifest_json=COALESCE(NULLIF(excluded.manifest_json,''),upload_records.manifest_json),
+                receipt_json=COALESCE(NULLIF(excluded.receipt_json,''),upload_records.receipt_json),
+                error_message=excluded.error_message,
+                completed_at=COALESCE(NULLIF(excluded.completed_at,''),upload_records.completed_at),
+                updated_at=excluded.updated_at",
+            params![
+                source_id, record.episode_id, record.task_dir, record.owner_id, record.upload_id,
+                record.review_id, record.bucket, record.region, record.endpoint, record.prefix,
+                record.status, if record.resumed {1i64} else {0i64}, record.file_count,
+                record.total_bytes, record.duration_seconds, record.elapsed_ms, record.meta_json,
+                record.qc_record_json, record.manifest_json, record.receipt_json, record.error_message,
+                record.started_at, record.completed_at, chrono::Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_latest_upload_record_status(
+        &self, owner_id: &str, source_id: &str, status: &str, error_message: &str,
+        completed_at: &str,
+    ) -> Result<bool> {
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let changed = connection.execute(
+            "UPDATE upload_records SET status=?3,error_message=?4,
+                completed_at=COALESCE(NULLIF(?5,''),completed_at),updated_at=?6
+             WHERE id=(SELECT id FROM upload_records
+                       WHERE user_id=?1 AND source_id=?2
+                       ORDER BY updated_at DESC,id DESC LIMIT 1)",
+            params![owner_id, source_id.replace('\\', "/"), status, error_message,
+                completed_at, chrono::Utc::now().to_rfc3339()],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn update_upload_task_if_status(
         &self,
         task: &UploadTaskRecord,
