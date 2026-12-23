@@ -7,6 +7,11 @@
     scan: $("uploadScanBtn"),
     batchQc: $("uploadBatchQcBtn"),
     undo: $("uploadQcUndoBtn"),
+    batchSlots: $("uploadBatchSlots"),
+    batchOpen: $("uploadBatchOpenBtn"),
+    batchDialog: $("uploadBatchQcDialog"),
+    batchStatus: $("uploadBatchQcStatus"),
+    batchGrid: $("uploadBatchQcGrid"),
     taskVariation: $("uploadTaskVariationInput"),
     taskVariationHistory: $("uploadTaskVariationHistory"),
     notice: $("uploadReviewNotice"),
@@ -43,6 +48,11 @@
   const VARIATION_TASK_LIMIT = 200;
   let variationMemory = readVariationMemory();
   let activeVariationTaskKey = "";
+  let batchSlots = [];
+  let batchQueue = [];
+  let batchTask = "";
+  let batchSlotCount = 4;
+  let batchSessionToken = 0;
 
   function normalizeVariationKey(value) {
     const text = String(value || "").trim();
@@ -214,11 +224,254 @@
     return ordered.flatMap((group) => group.items);
   }
 
+  function batchEligible(item) {
+    return Boolean(item && item.file && !item.uploaded && !item.error && item.status === "pending");
+  }
+
+  function batchQueueForSnapshot() {
+    const rows = snapshot && Array.isArray(snapshot.episodes) ? snapshot.episodes : [];
+    const eligible = rows.filter(batchEligible);
+    const groups = new Map();
+    for (const item of eligible) {
+      const task = episodeTaskName(item);
+      if (!groups.has(task)) groups.set(task, []);
+      groups.get(task).push(item);
+    }
+    const ordered = Array.from(groups, ([task, items]) => ({
+      task,
+      items: items.sort(compareEpisodeTime)
+    }));
+    ordered.sort((a, b) => compareEpisodeTime(a.items[0], b.items[0]) || a.task.localeCompare(b.task));
+    return ordered.flatMap(group => group.items);
+  }
+
+  function updateBatchStatus() {
+    if (!el.batchStatus) return;
+    const active = batchSlots.filter(slot => slot.item).length;
+    const remaining = batchQueue.filter(item => !batchSlots.some(slot => slot.item?.id === item.id)).length;
+    el.batchStatus.textContent = batchTask
+      ? "当前任务：" + batchTask + " · 播放槽 " + active + "/" + batchSlotCount + " · 当前任务待检 " + remaining
+      : "当前批次已完成";
+  }
+
+  function stopBatchSlot(slot) {
+    slot.token++;
+    if (slot.video) {
+      slot.video.pause();
+      slot.video.removeAttribute("src");
+      slot.video.load();
+    }
+    if (slot.image) slot.image.removeAttribute("src");
+    slot.card?.remove();
+    slot.item = null;
+  }
+
+  function createBatchSlot(index) {
+    const card = document.createElement("article");
+    card.className = "upload-batch-slot";
+    const title = document.createElement("div");
+    title.className = "upload-batch-slot-title";
+    title.textContent = "槽位 " + (index + 1);
+    const media = document.createElement("div");
+    media.className = "upload-batch-media";
+    const video = document.createElement("video");
+    video.controls = true;
+    video.playsInline = true;
+    video.muted = true;
+    video.preload = "metadata";
+    video.hidden = true;
+    const image = document.createElement("img");
+    image.alt = "MCAP 左眼视频";
+    image.hidden = true;
+    const status = document.createElement("p");
+    status.className = "upload-batch-slot-status";
+    status.textContent = "等待数据";
+    const actions = document.createElement("div");
+    actions.className = "upload-batch-slot-actions";
+    const pass = document.createElement("button");
+    pass.type = "button"; pass.className = "btn btn-primary btn-sm"; pass.textContent = "合格";
+    const fail = document.createElement("button");
+    fail.type = "button"; fail.className = "btn btn-secondary btn-sm"; fail.textContent = "不合格";
+    const skip = document.createElement("button");
+    skip.type = "button"; skip.className = "btn btn-ghost btn-sm"; skip.textContent = "跳过";
+    actions.append(pass, fail, skip);
+    media.append(video, image);
+    card.append(title, media, status, actions);
+    el.batchGrid.append(card);
+    const slot = { index, card, title, video, image, status, pass, fail, skip, item: null, token: 0 };
+    pass.addEventListener("click", () => void decideBatchSlot(slot, "pass"));
+    fail.addEventListener("click", () => void decideBatchSlot(slot, "fail"));
+    skip.addEventListener("click", () => void decideBatchSlot(slot, "skip"));
+    return slot;
+  }
+
+  async function playBatchSlot(slot, item) {
+    stopBatchSlot(slot);
+    slot.item = item;
+    const token = ++slot.token;
+    slot.title.textContent = item.id;
+    slot.status.textContent = "正在探测左眼视频…";
+    for (const button of [slot.pass, slot.fail, slot.skip]) button.disabled = false;
+    const params = new URLSearchParams({ file: item.file, topic: "/cam_arm_l/color/video" });
+    try {
+      const response = await fetch("/api/video/probe?" + params.toString(), { cache: "no-store" });
+      const data = await response.json().catch(() => ({}));
+      if (token !== slot.token) return;
+      if (!response.ok) throw new Error(data.error || "视频探测失败");
+      if (data.mode === "mp4") {
+        let transcode = data.codec === "h265" && !(
+          slot.video.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
+          slot.video.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"')
+        ) && Boolean(data.ffmpegAvailable);
+        const start = () => {
+          const playParams = new URLSearchParams({ file: item.file, topic: "/cam_arm_l/color/video" });
+          if (transcode) playParams.set("transcode", "h264");
+          slot.video.src = "/api/video/play?" + playParams.toString();
+          slot.video.hidden = false;
+          slot.image.hidden = true;
+          slot.status.textContent = transcode ? "H.265 转码播放中" : "正在播放 " + String(data.codec || "MP4").toUpperCase();
+          slot.video.play().catch(() => { slot.status.textContent += " · 点击播放"; });
+        };
+        slot.video.onerror = () => {
+          if (token !== slot.token) return;
+          if (!transcode && data.codec === "h265" && data.ffmpegAvailable) {
+            transcode = true;
+            start();
+          } else slot.status.textContent = "视频播放失败：" + (data.schema || "未知格式");
+        };
+        start();
+      } else {
+        slot.image.hidden = false;
+        slot.video.hidden = true;
+        slot.image.onerror = () => { if (token === slot.token) slot.status.textContent = "图像流播放失败"; };
+        slot.image.onload = () => { if (token === slot.token) slot.status.textContent = "正在播放 MJPEG"; };
+        slot.image.src = "/api/video/play?" + params.toString();
+      }
+    } catch (error) {
+      if (token === slot.token) slot.status.textContent = error.message;
+    }
+    updateBatchStatus();
+  }
+
+  function refillBatchSlot(slot) {
+    const activeSameTask = batchSlots.some(other => other !== slot && other.item && episodeTaskName(other.item) === batchTask);
+    const nextIndex = batchQueue.findIndex(item => episodeTaskName(item) === batchTask);
+    if (nextIndex >= 0) {
+      const [next] = batchQueue.splice(nextIndex, 1);
+      void playBatchSlot(slot, next);
+      return;
+    }
+    if (!activeSameTask) {
+      const next = batchQueue.shift();
+      if (next) {
+        batchTask = episodeTaskName(next);
+        const candidates = [next, ...batchQueue.filter(item => episodeTaskName(item) === batchTask)];
+        batchQueue = batchQueue.filter(item => episodeTaskName(item) !== batchTask);
+        void playBatchSlot(slot, candidates[0]);
+        for (const empty of batchSlots) {
+          if (empty !== slot && !empty.item && candidates.length > 1) {
+            const item = candidates.splice(1, 1)[0];
+            void playBatchSlot(empty, item);
+          }
+        }
+      } else {
+        stopBatchSlot(slot);
+      }
+    } else {
+      stopBatchSlot(slot);
+    }
+    updateBatchStatus();
+  }
+
+  async function decideBatchSlot(slot, status) {
+    const item = slot.item;
+    if (!item || busy) return;
+    if (status === "skip") {
+      batchQueue.push(item);
+      stopBatchSlot(slot);
+      refillBatchSlot(slot);
+      updateBatchStatus();
+      return;
+    }
+    if (status === "pass") syncVariationTask(item);
+    const variation = status === "pass" && el.taskVariation ? el.taskVariation.value.trim() : "";
+    if (Array.from(variation).length > 2048) {
+      showError("任务变化说明不能超过 2048 个字符。");
+      return;
+    }
+    busy = true;
+    for (const current of batchSlots) for (const button of [current.pass, current.fail, current.skip]) button.disabled = true;
+    render();
+    try {
+      const data = await request("/api/upload/review", {
+        root: item.root,
+        id: item.id,
+        status,
+        startedAt: reviewStartedAt.get(item.id) || new Date().toISOString(),
+        autoUpload: status === "pass" && batchQcActive,
+        ...(status === "pass" && variation ? { taskVariation: variation } : {})
+      });
+      snapshot = data.snapshot;
+      if (status === "pass" && variation) rememberVariation(item, variation);
+      reviewStartedAt.delete(item.id);
+      reviewUndoStack.push({ id: item.id, root: item.root, status });
+      if (reviewUndoStack.length > REVIEW_UNDO_LIMIT) reviewUndoStack.shift();
+      showNotice(data.warning || "质检状态已更新。");
+      stopBatchSlot(slot);
+      render();
+      await loadReviewSync();
+      await loadUploadTasks();
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      busy = false;
+      for (const current of batchSlots) for (const button of [current.pass, current.fail, current.skip]) button.disabled = !current.item;
+      refillBatchSlot(slot);
+      updateBatchStatus();
+      render();
+    }
+  }
+
+  function openBatchQc() {
+    if (!batchQcActive || !snapshot || !el.batchDialog) return;
+    batchSessionToken++;
+    batchQueue = batchQueueForSnapshot();
+    batchSlots.forEach(stopBatchSlot);
+    batchSlots = [];
+    batchTask = "";
+    batchSlotCount = Math.max(1, Math.min(4, Number(el.batchSlots?.value) || 4));
+    el.batchGrid.replaceChildren();
+    for (let index = 0; index < batchSlotCount; index++) batchSlots.push(createBatchSlot(index));
+    const first = batchQueue.shift();
+    if (first) {
+      batchTask = episodeTaskName(first);
+      void playBatchSlot(batchSlots[0], first);
+      for (let index = 1; index < batchSlots.length; index++) {
+        const nextIndex = batchQueue.findIndex(item => episodeTaskName(item) === batchTask);
+        if (nextIndex < 0) break;
+        const [next] = batchQueue.splice(nextIndex, 1);
+        void playBatchSlot(batchSlots[index], next);
+      }
+    }
+    el.batchDialog.showModal();
+    updateBatchStatus();
+  }
+
+  function closeBatchQc() {
+    batchSessionToken++;
+    for (const slot of batchSlots) stopBatchSlot(slot);
+    batchSlots = [];
+    batchQueue = [];
+    batchTask = "";
+    updateBatchStatus();
+  }
+
   function render() {
     const rows = snapshot && Array.isArray(snapshot.episodes) ? snapshot.episodes : [];
     const displayRows = batchQcActive ? sortEpisodesByTask(rows) : rows;
     if (el.undo) {
       el.undo.disabled = busy || !batchQcActive || reviewUndoStack.length === 0;
+      if (el.batchOpen) el.batchOpen.disabled = busy || !batchQcActive || !rows.some(batchEligible);
       el.undo.textContent = reviewUndoStack.length ? "撤销上一条 (" + reviewUndoStack.length + ")" : "撤销上一条";
     }
     const warningCount = snapshot && Array.isArray(snapshot.warnings) ? snapshot.warnings.length : 0;
@@ -677,6 +930,8 @@
   }
 
   el.undo?.addEventListener("click", undoLastReview);
+  el.batchOpen?.addEventListener("click", openBatchQc);
+  el.batchDialog?.addEventListener("close", closeBatchQc);
   document.addEventListener("keydown", (event) => {
     if (!(event.key === "z" || event.key === "Z") || event.altKey || event.ctrlKey || event.metaKey) return;
     const target = event.target;
