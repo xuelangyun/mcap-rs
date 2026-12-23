@@ -492,11 +492,26 @@ fn recover_database_metadata_backup(
 
 /// 对齐 Go SaveManualReviewMetadata：保留已有字段，补齐可推断字段，并通过恢复日志提交两个 JSON 文件。
 pub fn save_manual_review_metadata(
+    store: Option<&crate::store::Store>, directory: &Path, episode_id: &str,
+    source_recording_id: &str, started_at: Option<&str>, status: &str,
+    task: Option<&crate::cloud_auth::CloudTask>, defaults: Option<&serde_json::Value>,
+    environment_id: &str, operator_id: &str, inspector_id: &str, operator_name: &str,
+    supplier: &str, start_time_unix: &str, end_time_unix: &str, duration_seconds: f64,
+) -> Result<()> {
+    save_manual_review_metadata_with_variation(
+        store, directory, episode_id, source_recording_id, started_at, None, status,
+        task, defaults, environment_id, operator_id, inspector_id, operator_name,
+        supplier, start_time_unix, end_time_unix, duration_seconds,
+    )
+}
+
+pub fn save_manual_review_metadata_with_variation(
     store: Option<&crate::store::Store>,
     directory: &Path,
     episode_id: &str,
     source_recording_id: &str,
     started_at: Option<&str>,
+    task_variation: Option<&str>,
     status: &str,
     task: Option<&crate::cloud_auth::CloudTask>,
     defaults: Option<&serde_json::Value>,
@@ -607,8 +622,13 @@ pub fn save_manual_review_metadata(
         }));
     }
     if status == "pass" {
-        // Go uploader clears an offline task variation when a row is explicitly passed.
-        meta.insert("task_variation".into(), Value::String(String::new()));
+        if let Some(variation) = task_variation {
+            let variation = variation.trim();
+            if variation.chars().count() > 2048 {
+                bail!("任务变化说明不能超过 2048 个字符");
+            }
+            meta.insert("task_variation".into(), Value::String(variation.to_owned()));
+        }
     } else {
         meta.entry("task_variation").or_insert_with(|| Value::String(String::new()));
     }
@@ -1083,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn passing_review_clears_existing_task_variation() {
+    fn passing_review_preserves_existing_task_variation_when_not_supplied() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("meta.json"), br#"{ "task_variation": "offline-variant" }"#).unwrap();
         save_manual_review_metadata(
@@ -1095,7 +1115,7 @@ mod tests {
         let meta: serde_json::Value = serde_json::from_slice(
             &fs::read(temp.path().join("meta.json")).unwrap()
         ).unwrap();
-        assert_eq!(meta["task_variation"], "");
+        assert_eq!(meta["task_variation"], "offline-variant");
     }
 
     #[test]
