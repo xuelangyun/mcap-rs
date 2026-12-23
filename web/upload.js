@@ -5,6 +5,7 @@
   const el = {
     root: $("uploadRootInput"),
     scan: $("uploadScanBtn"),
+    batchQc: $("uploadBatchQcBtn"),
     notice: $("uploadReviewNotice"),
     error: $("uploadReviewError"),
     count: $("uploadReviewCount"),
@@ -19,6 +20,7 @@
   };
   let snapshot = null;
   let busy = false;
+  let batchQcActive = false;
   let uploadTasks = new Map();
   let loadingTasks = false;
   let uploadEvents = null;
@@ -475,6 +477,34 @@
     }
   }
 
+  async function setBatchQcActive(active) {
+    if (busy || !el.batchQc) return;
+    const next = Boolean(active);
+    el.batchQc.disabled = true;
+    try {
+      await request("/api/upload/qc/session", { active: next });
+      batchQcActive = next;
+      el.batchQc.textContent = next ? "退出批量质检模式" : "进入批量质检模式";
+      el.batchQc.setAttribute("aria-pressed", String(next));
+      showNotice(next
+        ? "批量质检模式已开启：合格且云端同步成功的数据将自动单条串行上传。"
+        : "批量质检模式已关闭：恢复默认上传并发。");
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      el.batchQc.disabled = false;
+    }
+  }
+
+  if (el.batchQc) {
+    el.batchQc.addEventListener("click", () => setBatchQcActive(!batchQcActive));
+    window.addEventListener("pagehide", () => {
+      if (!batchQcActive || typeof navigator.sendBeacon !== "function") return;
+      const payload = new Blob([JSON.stringify({ active: false })], { type: "application/json" });
+      navigator.sendBeacon("/api/upload/qc/session", payload);
+    });
+  }
+
   async function review(item, status) {
     if (busy || item.uploaded) return;
     const labels = { pass: "标记为合格", fail: "标记为不合格并移入 fail_data", pending: "撤销质检并恢复待质检" };
@@ -485,12 +515,13 @@
       const data = await request(
         status === "pending" ? "/api/upload/review/undo" : "/api/upload/review",
         status === "pending"
-          ? { root: item.root, id: item.id }
+          ? { root: item.root, id: item.id, cancelUpload: true }
           : {
               root: item.root,
               id: item.id,
               status,
-              startedAt: reviewStartedAt.get(item.id) || new Date().toISOString()
+              startedAt: reviewStartedAt.get(item.id) || new Date().toISOString(),
+              autoUpload: batchQcActive
             }
       );
       snapshot = data.snapshot;
