@@ -2693,7 +2693,16 @@ async fn upload_reconcile(
                 &upload.prefix,
                 &upload.completed_at,
             ) {
-                Ok(_) => result.confirmed += 1,
+                Ok(_) => {
+                    if let Err(error) = state.store.mark_episode_uploaded(&row.uuid) {
+                        result.errors.push(UploadReconcileError {
+                            id: row.id.clone(),
+                            error: format!("回执已写入，但更新统计数据库失败：{error}"),
+                        });
+                    } else {
+                        result.confirmed += 1;
+                    }
+                }
                 Err(error) => result.errors.push(UploadReconcileError {
                     id: row.id.clone(),
                     error: error.to_string(),
