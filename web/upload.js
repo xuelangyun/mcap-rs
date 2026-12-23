@@ -253,7 +253,7 @@
     if (!el.batchDialog?.open || batchQueue.length === 0) return;
     const sameTask = batchQueue.filter(item => episodeTaskName(item) === batchTask);
     const target = sameTask.length ? sameTask : batchQueue.filter(item => episodeTaskName(item) === episodeTaskName(batchQueue[0]));
-    const files = target.slice(0, 2).map(item => item.file).filter(Boolean);
+    const files = target.slice(0, Math.max(batchSlotCount, 2)).map(item => item.file).filter(Boolean);
     if (!files.length) return;
     batchPrefetchController?.abort();
     const controller = new AbortController();
@@ -279,10 +279,11 @@
 
   function updateBatchStatus() {
     if (!el.batchStatus) return;
-    const active = batchSlots.filter(slot => slot.item).length;
-    const remaining = batchQueue.filter(item => episodeTaskName(item) === batchTask && !batchSlots.some(slot => slot.item?.id === item.id)).length;
+    const active = batchSlots.filter(slot => slot.item && !slot.decision).length;
+    const completed = batchSlots.filter(slot => slot.item && slot.decision).length;
+    const remaining = batchQueue.filter(item => episodeTaskName(item) === batchTask).length;
     el.batchStatus.textContent = batchTask
-      ? "当前任务：" + batchTask + " · 播放槽 " + active + "/" + batchSlotCount + " · 当前任务待检 " + remaining
+      ? "当前任务：" + batchTask + " · 本批已判 " + completed + "/" + batchSlots.filter(slot => slot.item).length + " · 播放中 " + active + " · 后续待检 " + remaining
       : "当前批次已完成";
   }
 
@@ -295,8 +296,24 @@
     }
     if (slot.image) slot.image.removeAttribute("src");
     slot.item = null;
+    slot.decision = null;
+    for (const button of [slot.pass, slot.fail, slot.skip]) button.disabled = false;
     slot.status.textContent = "等待数据";
     slot.title.textContent = "槽位 " + (slot.index + 1);
+  }
+
+  function releaseBatchSlotMedia(slot) {
+    slot.token++;
+    if (slot.video) {
+      slot.video.pause();
+      slot.video.removeAttribute("src");
+      slot.video.load();
+      slot.video.hidden = true;
+    }
+    if (slot.image) {
+      slot.image.removeAttribute("src");
+      slot.image.hidden = true;
+    }
   }
 
   function createBatchSlot(index) {
@@ -331,7 +348,7 @@
     media.append(video, image);
     card.append(title, media, status, actions);
     el.batchGrid.append(card);
-    const slot = { index, card, title, video, image, status, pass, fail, skip, item: null, token: 0 };
+    const slot = { index, card, title, video, image, status, pass, fail, skip, item: null, decision: null, token: 0 };
     pass.addEventListener("click", () => void decideBatchSlot(slot, "pass"));
     fail.addEventListener("click", () => void decideBatchSlot(slot, "fail"));
     skip.addEventListener("click", () => void decideBatchSlot(slot, "skip"));
@@ -387,44 +404,49 @@
     updateBatchStatus();
   }
 
-  function refillBatchSlot(slot) {
-    const activeSameTask = batchSlots.some(other => other !== slot && other.item && episodeTaskName(other.item) === batchTask);
-    const nextIndex = batchQueue.findIndex(item => episodeTaskName(item) === batchTask);
-    if (nextIndex >= 0) {
-      const [next] = batchQueue.splice(nextIndex, 1);
-      void playBatchSlot(slot, next);
+  function loadNextBatch() {
+    for (const slot of batchSlots) stopBatchSlot(slot);
+    let nextIndex = batchTask
+      ? batchQueue.findIndex(item => episodeTaskName(item) === batchTask)
+      : -1;
+    if (nextIndex < 0) nextIndex = batchQueue.length ? 0 : -1;
+    if (nextIndex < 0) {
+      batchTask = "";
+      updateBatchStatus();
+      showNotice("当前目录中没有其他待质检数据。");
       return;
     }
-    if (!activeSameTask) {
-      const next = batchQueue.shift();
-      if (next) {
-        batchTask = episodeTaskName(next);
-        const candidates = [next, ...batchQueue.filter(item => episodeTaskName(item) === batchTask)];
-        batchQueue = batchQueue.filter(item => episodeTaskName(item) !== batchTask);
-        void playBatchSlot(slot, candidates[0]);
-        for (const empty of batchSlots) {
-          if (empty !== slot && !empty.item && candidates.length > 1) {
-            const item = candidates.splice(1, 1)[0];
-            void playBatchSlot(empty, item);
-          }
-        }
-      } else {
-        stopBatchSlot(slot);
-        if (!batchSlots.some(current => current.item) && batchQueue.length === 0) batchTask = "";
-      }
-    } else {
-      stopBatchSlot(slot);
+    const [first] = batchQueue.splice(nextIndex, 1);
+    batchTask = episodeTaskName(first);
+    void playBatchSlot(batchSlots[0], first);
+    for (let index = 1; index < batchSlots.length; index++) {
+      const next = batchQueue.findIndex(item => episodeTaskName(item) === batchTask);
+      if (next < 0) break;
+      const [item] = batchQueue.splice(next, 1);
+      void playBatchSlot(batchSlots[index], item);
     }
     updateBatchStatus();
+    scheduleBatchPrefetch();
+  }
+
+  function advanceBatchIfComplete() {
+    const occupied = batchSlots.filter(slot => slot.item);
+    if (!occupied.length || occupied.some(slot => !slot.decision)) return false;
+    loadNextBatch();
+    return true;
   }
 
   async function decideBatchSlot(slot, status) {
     const item = slot.item;
     if (!item || busy) return;
     if (status === "skip") {
-      stopBatchSlot(slot);
-      refillBatchSlot(slot);
+      slot.decision = "skip";
+      releaseBatchSlotMedia(slot);
+      slot.status.textContent = "已跳过";
+      for (const button of [slot.pass, slot.fail, slot.skip]) button.disabled = true;
+      advanceBatchIfComplete();
       updateBatchStatus();
+      scheduleBatchPrefetch();
       return;
     }
     if (status === "pass") syncVariationTask(item);
@@ -451,7 +473,10 @@
       reviewUndoStack.push({ id: item.id, root: item.root, status });
       if (reviewUndoStack.length > REVIEW_UNDO_LIMIT) reviewUndoStack.shift();
       showNotice(data.warning || "质检状态已更新。");
-      stopBatchSlot(slot);
+      slot.decision = status;
+      releaseBatchSlotMedia(slot);
+      slot.status.textContent = status === "pass" ? "已判定：合格" : "已判定：不合格";
+      for (const button of [slot.pass, slot.fail, slot.skip]) button.disabled = true;
       render();
       await loadReviewSync();
       await loadUploadTasks();
@@ -459,8 +484,12 @@
       showError(error.message);
     } finally {
       busy = false;
-      for (const current of batchSlots) for (const button of [current.pass, current.fail, current.skip]) button.disabled = !current.item;
-      if (!slot.item) refillBatchSlot(slot);
+      for (const current of batchSlots) {
+        for (const button of [current.pass, current.fail, current.skip]) {
+          button.disabled = !current.item || Boolean(current.decision) || busy;
+        }
+      }
+      advanceBatchIfComplete();
       updateBatchStatus();
       scheduleBatchPrefetch();
       render();
