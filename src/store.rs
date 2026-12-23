@@ -978,20 +978,21 @@ impl Store {
         Ok(())
     }
 
-    pub fn update_latest_upload_record_status(
-        &self, owner_id: &str, source_id: &str, status: &str, error_message: &str,
-        completed_at: &str,
+    pub fn update_upload_record_status(
+        &self, owner_id: &str, source_id: &str, upload_id: &str, status: &str,
+        error_message: &str, completed_at: &str,
     ) -> Result<bool> {
+        if upload_id.trim().is_empty() {
+            return Ok(false);
+        }
         let connection = self.connection.lock()
             .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
         let changed = connection.execute(
-            "UPDATE upload_records SET status=?3,error_message=?4,
-                completed_at=COALESCE(NULLIF(?5,''),completed_at),updated_at=?6
-             WHERE id=(SELECT id FROM upload_records
-                       WHERE user_id=?1 AND source_id=?2
-                       ORDER BY updated_at DESC,id DESC LIMIT 1)",
-            params![owner_id, source_id.replace('\\', "/"), status, error_message,
-                completed_at, chrono::Utc::now().to_rfc3339()],
+            "UPDATE upload_records SET status=?4,error_message=?5,
+                completed_at=COALESCE(NULLIF(?6,''),completed_at),updated_at=?7
+             WHERE user_id=?1 AND source_id=?2 AND upload_id=?3",
+            params![owner_id, source_id.replace('\\', "/"), upload_id,
+                status, error_message, completed_at, chrono::Utc::now().to_rfc3339()],
         )?;
         Ok(changed > 0)
     }
