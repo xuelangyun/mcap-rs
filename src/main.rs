@@ -3369,6 +3369,36 @@ mod tests {
 
 
     #[tokio::test]
+    async fn upload_control_drops_in_flight_transfer_future() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let control = Arc::new(AtomicU64::new(0));
+        let transfer_dropped = Arc::new(AtomicBool::new(false));
+        let drop_flag = DropFlag(transfer_dropped.clone());
+        let transfer = async move {
+            let _drop_flag = drop_flag;
+            std::future::pending::<()>().await;
+        };
+        let signal_control = control.clone();
+        let signal = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            signal_control.store(2, Ordering::Release);
+        });
+
+        tokio::select! {
+            value = wait_for_upload_control(control) => assert_eq!(value, 2),
+            _ = transfer => panic!("pending transfer must be dropped when cancellation wins"),
+        }
+        signal.await.expect("control signal task should not panic");
+        assert!(transfer_dropped.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
     async fn dynamic_file_limiter_wait_can_be_cancelled() {
         let limiter = Arc::new(DynamicFileLimiter::new(1));
         let held = limiter.acquire().await;
