@@ -122,6 +122,10 @@
           <button type="button" id="uploadScanBtn" class="btn btn-primary btn-sm">扫描目录</button>
           <button type="button" id="uploadBatchQcBtn" class="btn btn-secondary btn-sm" aria-pressed="false">进入批量质检模式</button>
         </div>
+        <div class="upload-variation-control">
+          <label for="uploadTaskVariationInput">任务变化说明（可选）</label>
+          <input id="uploadTaskVariationInput" type="text" maxlength="2048" placeholder="合格时写入 meta.json；留空则保留已有内容" autocomplete="off">
+        </div>
         <p id="uploadReviewNotice" class="status-notice" aria-live="polite" hidden></p>
         <p id="uploadReviewError" class="error-banner" role="alert" hidden></p>
         <div class="review-sync-summary" aria-live="polite">
