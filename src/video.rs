@@ -991,6 +991,7 @@ fn get_cached_video_mp4_inner(
         } else {
             temp
         };
+        check_prefetch_cancel(generation)?;
         let size = temp.as_file().metadata()?.len();
         Ok((Arc::new(temp), size))
     })();
