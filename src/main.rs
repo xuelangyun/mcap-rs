@@ -1927,6 +1927,16 @@ fn persist_file_progress(
     }
 }
 
+async fn wait_for_upload_control(control: Arc<AtomicU64>) -> u64 {
+    loop {
+        let value = control.load(Ordering::Acquire);
+        if value != 0 {
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn upload_manifest_entry(
     context: FileUploadContext,
     entry: crate::uploader::ManifestEntry,
@@ -1996,15 +2006,30 @@ async fn upload_manifest_entry(
         // total visible until checkpoint progress is replayed by the retry.
         file_progress.store(0, Ordering::Relaxed);
         let client = context.oss.read().await.clone();
-        let result = client.upload_file_with_progress(
-            &local_path,
-            &key,
-            &entry.sha256,
-            &context.checkpoint_dir,
-            12,
-            Some(callback.clone()),
-            None,
-        ).await;
+        // Drop the in-flight OSS transfer future as soon as pause/cancel is
+        // requested. This cancels active HTTP part requests and prevents the
+        // transfer scheduler from launching more parts; durable checkpoints
+        // remain available for a later resume.
+        let transfer_control = context.control.clone();
+        let result = tokio::select! {
+            biased;
+            value = wait_for_upload_control(transfer_control) => {
+                Err(anyhow::anyhow!(if value == 2 {
+                    "上传任务已取消"
+                } else {
+                    "上传任务已暂停"
+                }))
+            }
+            result = client.upload_file_with_progress(
+                &local_path,
+                &key,
+                &entry.sha256,
+                &context.checkpoint_dir,
+                12,
+                Some(callback.clone()),
+                None,
+            ) => result,
+        };
         match result {
             Ok(()) => break,
             Err(error) if crate::oss_transfer::is_sts_expired_error(&error) && !retried_after_refresh => {
