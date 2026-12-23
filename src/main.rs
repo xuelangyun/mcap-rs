@@ -1631,7 +1631,7 @@ async fn update_upload_task_action(
     }
     if matches!(action, "pause" | "cancel") {
         if let Err(error) = state.store.update_latest_upload_record_status(
-            &user.id, &source_id, next_status, "", "",
+            &user.id, &source_id, &next_status, "", "",
         ) {
             eprintln!("更新上传历史状态失败: {error}");
         }
