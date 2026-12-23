@@ -940,11 +940,16 @@ fn get_cached_video_mp4_prefetch(
     get_cached_video_mp4_inner(path, topic, transcode, Some(generation))
 }
 
+fn prefetch_cancelled_for(control: Option<&PrefetchControl>, current_generation: u64, promoted: bool) -> bool {
+    control.is_some_and(|control| current_generation != control.generation && !promoted)
+}
+
 fn prefetch_cancelled(control: Option<&PrefetchControl>) -> bool {
-    let Some(control) = control else { return false; };
-    if PREFETCH_GENERATION.load(Ordering::Acquire) == control.generation { return false; }
-    !PREFETCH_PROMOTED_KEYS.get_or_init(|| Mutex::new(HashSet::new()))
-        .lock().map(|keys| keys.contains(&control.key)).unwrap_or(false)
+    let promoted = control.is_some_and(|control| {
+        PREFETCH_PROMOTED_KEYS.get_or_init(|| Mutex::new(HashSet::new()))
+            .lock().map(|keys| keys.contains(&control.key)).unwrap_or(false)
+    });
+    prefetch_cancelled_for(control, PREFETCH_GENERATION.load(Ordering::Acquire), promoted)
 }
 
 fn check_prefetch_cancel(control: Option<&PrefetchControl>) -> anyhow::Result<()> {
@@ -1561,6 +1566,15 @@ fn parse_h265_dimensions(sps: &[u8]) -> anyhow::Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_only_promotes_matching_prefetch_build() {
+        let control = PrefetchControl { generation: 7, key: "episode-a".into() };
+        assert!(prefetch_cancelled_for(Some(&control), 8, false));
+        assert!(!prefetch_cancelled_for(Some(&control), 8, true));
+        assert!(!prefetch_cancelled_for(Some(&control), 7, false));
+        assert!(!prefetch_cancelled_for(None, 8, false));
+    }
 
     #[test]
     fn video_cache_budget_matches_go_memory_policy() {
