@@ -55,6 +55,7 @@ struct StateData {
     cloud_auth: Arc<cloud_auth::CloudAuthClient>,
     upload_library: Arc<upload_library_store::UploadLibraryStore>,
     review_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    batch_qc_active: Arc<AtomicBool>,
     upload_controls: Arc<tokio::sync::Mutex<HashMap<String, Arc<AtomicU64>>>>,
     file_limiter: Arc<DynamicFileLimiter>,
     upload_events: watch::Sender<u64>,
@@ -380,6 +381,7 @@ async fn main() -> anyhow::Result<()> {
         cloud_auth,
         upload_library,
         review_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+        batch_qc_active: Arc::new(AtomicBool::new(false)),
         upload_controls: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         file_limiter: Arc::new(DynamicFileLimiter::new(initial_file_limit)),
         upload_events: watch::channel(0_u64).0,
@@ -429,6 +431,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/upload/library/scan", post(upload_library_scan))
         .route("/api/upload/review", post(upload_review))
         .route("/api/upload/review/undo", post(upload_review_undo))
+        .route("/api/upload/qc/session", post(set_upload_qc_session))
         .route("/api/upload/review-sync", get(get_review_sync_state))
         .route("/api/upload/review-sync/retry", post(retry_review_sync_record))
         .route("/api/upload/root", post(upload_root))
@@ -748,6 +751,11 @@ struct UploadEnqueueRequest {
     source_id: String,
 }
 
+#[derive(Deserialize)]
+struct UploadQcSessionRequest {
+    active: bool,
+}
+
 async fn enqueue_upload_task(
     State(state): State<StateData>,
     Json(request): Json<UploadEnqueueRequest>,
@@ -951,7 +959,14 @@ async fn upload_worker_loop(state: StateData) {
             }
         };
 
-        let available_slots = settings.concurrency.max(1).saturating_sub(workers.len());
+        // Go parity: batch QC serializes package uploads, but does not alter
+        // multipart shard concurrency within the active package.
+        let package_concurrency = if state.batch_qc_active.load(Ordering::Acquire) {
+            1
+        } else {
+            settings.concurrency.max(1)
+        };
+        let available_slots = package_concurrency.saturating_sub(workers.len());
         let mut queued = Vec::with_capacity(available_slots);
         let now_ms = chrono::Utc::now().timestamp_millis();
         for mut task in tasks {
@@ -2842,6 +2857,30 @@ async fn retry_review_sync_record(
         Ok(false) => (StatusCode::NOT_FOUND, Json(ApiError { error: "未找到该账号下的失败质检记录".to_owned() })).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
     }
+}
+
+async fn set_upload_qc_session(
+    State(state): State<StateData>,
+    Json(request): Json<UploadQcSessionRequest>,
+) -> impl IntoResponse {
+    let previous = state.batch_qc_active.swap(request.active, Ordering::AcqRel);
+    if previous != request.active {
+        append_upload_log(
+            &state,
+            "",
+            if request.active {
+                "已进入批量质检模式：上传任务单条串行执行（并发 1）".to_owned()
+            } else {
+                format!("已退出批量质检模式：恢复默认并发上传（并发 {}）", state.upload_settings.get().concurrency)
+            },
+        );
+    }
+    state.stop.notify_one();
+    Json(serde_json::json!({
+        "active": request.active,
+        "packageConcurrency": if request.active { 1 } else { state.upload_settings.get().concurrency },
+        "message": if request.active { "已启用单条串行上传" } else { "已恢复默认上传并发" }
+    }))
 }
 
 async fn upload_review(
