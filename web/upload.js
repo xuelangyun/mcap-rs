@@ -85,9 +85,10 @@
 
   function syncVariationTask(item) {
     const key = variationTaskKey(item);
-    if (!key || key === activeVariationTaskKey) return;
+    if (!key) return;
+    const changedTask = key !== activeVariationTaskKey;
     activeVariationTaskKey = key;
-    if (el.taskVariation) el.taskVariation.value = variationMemory.lastByTask[key] || "";
+    if (changedTask && el.taskVariation) el.taskVariation.value = variationMemory.lastByTask[key] || "";
     if (el.taskVariationHistory) {
       const seen = new Set();
       const options = [];
