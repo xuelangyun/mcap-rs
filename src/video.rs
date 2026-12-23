@@ -163,6 +163,44 @@ pub async fn probe(Query(query): Query<VideoQuery>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+pub struct PrefetchRequest {
+    files: Vec<String>,
+    transcode: Option<String>,
+}
+
+pub async fn prefetch(Json(request): Json<PrefetchRequest>) -> Response {
+    let mut files = request.files.into_iter()
+        .map(|path| path.trim().to_owned())
+        .filter(|path| !path.is_empty())
+        .take(4)
+        .collect::<Vec<_>>();
+    files.dedup();
+    if files.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(ApiError { error: "缺少预加载文件".into() })).into_response();
+    }
+    let transcode = request.transcode.unwrap_or_default();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut completed = 0usize;
+        for path in files {
+            get_cached_video_mp4(&path, "/cam_arm_l/color/video", &transcode)?;
+            completed += 1;
+        }
+        Ok::<usize, anyhow::Error>(completed)
+    }).await;
+    match result {
+        Ok(Ok(count)) => Json(serde_json::json!({ "accepted": true, "completed": count })).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(ApiError { error: error.to_string() }),
+        ).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: error.to_string() }),
+        ).into_response(),
+    }
+}
+
 pub async fn play(Query(query): Query<VideoQuery>, headers: HeaderMap) -> Response {
     let file_path = query.file.clone();
     let topic = query.topic.clone();
