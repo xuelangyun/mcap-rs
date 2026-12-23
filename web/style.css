@@ -2623,3 +2623,7 @@ th[aria-sort="descending"] .sort-indicator::after {
 .upload-batch-slot-status { min-height: 1.4em; margin: 7px 0; color: var(--text-muted); font-size: 0.82rem; }
 .upload-batch-slot-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 @media (max-width: 760px) { .upload-batch-grid { grid-template-columns: 1fr; } .upload-batch-dialog { width: calc(100vw - 12px); max-height: calc(100dvh - 12px); } .upload-batch-shell { padding: 10px; } }
+
+.upload-batch-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.upload-batch-slots-label { color: var(--text-muted); font-size: 0.85rem; }
+.upload-batch-slots { min-width: 74px; }
