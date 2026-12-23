@@ -1106,7 +1106,7 @@ fn scan_video_metadata(path: &str, topic: &str, control: Option<&PrefetchControl
     let mut deltas = Vec::with_capacity(FRAME_DELTA_SAMPLE_LIMIT);
 
     for item in mcap::MessageStream::new(&mmap[..])? {
-        check_prefetch_cancel(control.as_ref())?;
+        check_prefetch_cancel(control)?;
         let message = item?;
         if message.channel.topic != topic {
             continue;
@@ -1196,7 +1196,7 @@ fn scan_video_metadata(path: &str, topic: &str, control: Option<&PrefetchControl
 fn build_video_mp4(path: &str, topic: &str, control: Option<&PrefetchControl>) -> anyhow::Result<(tempfile::NamedTempFile, &'static str)> {
     // Pass 1: retain only codec configuration and a bounded frame-interval sample.
     let metadata = scan_video_metadata(path, topic, control)?;
-    check_prefetch_cancel(control.as_ref())?;
+    check_prefetch_cancel(control)?;
     let fps = (1_000_000_000f64 / metadata.fallback_delta as f64).clamp(1.0, 240.0);
     let video_codec = if metadata.codec == "h264" { VideoCodec::H264 } else { VideoCodec::H265 };
     let temp = tempfile::Builder::new().suffix(".mp4").tempfile()?;
@@ -1222,7 +1222,7 @@ fn build_video_mp4(path: &str, topic: &str, control: Option<&PrefetchControl>) -
     let mut adjusted_timestamp = 0u64;
     let mut written = 0usize;
     for item in mcap::MessageStream::new(&mmap[..])? {
-        check_prefetch_cancel(control.as_ref())?;
+        check_prefetch_cancel(control)?;
         let message = item?;
         if message.channel.topic != topic {
             continue;
