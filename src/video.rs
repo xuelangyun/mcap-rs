@@ -1032,12 +1032,15 @@ fn get_cached_video_mp4_inner(
 }
 
 fn video_cache_key(path: &str, topic: &str, transcode: &str) -> anyhow::Result<String> {
-    let metadata = std::fs::metadata(path)?;
+    // Normalize relative paths, "." segments, and symlink aliases so the same
+    // MCAP file cannot occupy multiple cache entries under different spellings.
+    let canonical_path = Path::new(path).canonicalize()?;
+    let metadata = std::fs::metadata(&canonical_path)?;
     let modified = metadata.modified().unwrap_or(UNIX_EPOCH)
         .duration_since(UNIX_EPOCH).unwrap_or_default();
     Ok(format!(
         "{}|{}|{}|{}|{}|{}|{}",
-        path,
+        canonical_path.display(),
         metadata.len(),
         modified.as_secs(),
         modified.subsec_nanos(),
