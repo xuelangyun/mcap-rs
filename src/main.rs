@@ -844,7 +844,7 @@ async fn enqueue_upload_task(
         Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: error.to_string() })).into_response(),
     };
     if let Some(existing) = tasks.iter().find(|task| task.source_id == source_id) {
-        if matches!(existing.status.as_str(), "queued" | "authorizing" | "uploading" | "completing" | "completed" | "paused") {
+        if !matches!(existing.status.as_str(), "error" | "cancelled") {
             return (StatusCode::CONFLICT, Json(ApiError { error: format!("该数据已有上传任务（{}）", existing.status) })).into_response();
         }
     }
@@ -878,8 +878,16 @@ async fn enqueue_upload_task(
         updated_at: now,
         ..Default::default()
     };
-    if let Err(error) = state.store.upsert_upload_task(&task) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: format!("保存上传任务失败：{error}") })).into_response();
+    match state.store.enqueue_upload_task(&task) {
+        Ok(true) => {}
+        Ok(false) => return (
+            StatusCode::CONFLICT,
+            Json(ApiError { error: "该数据已有上传任务，不能重复入队".to_owned() }),
+        ).into_response(),
+        Err(error) => return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: format!("保存上传任务失败：{error}") }),
+        ).into_response(),
     }
     notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
     append_upload_log(&state, &task.owner_id, format!("加入上传队列：{}（{} 个文件，共 {} 字节）", task.source_id, manifest.len(), total_bytes));
