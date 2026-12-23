@@ -235,6 +235,8 @@ struct UploadReviewRequest {
     status: String,
     #[serde(default)]
     started_at: Option<String>,
+    #[serde(default)]
+    task_variation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2631,6 +2633,7 @@ async fn sync_manual_review(
     id: &str,
     status: &str,
     started_at: Option<&str>,
+    task_variation: Option<&str>,
 ) -> String {
     let settings = state.upload_settings.get();
     let cloud = cloud_snapshot_with_review_counts(&state, &settings.api_url);
@@ -2687,12 +2690,13 @@ async fn sync_manual_review(
         return "本机质检已更新；任务未能唯一匹配，或场景、采集员、采集时间不完整，暂未提交合格复核。".to_owned();
     }
     if can_write_metadata {
-        if let Err(error) = uploader_library::save_manual_review_metadata(
+        if let Err(error) = uploader_library::save_manual_review_metadata_with_variation(
             Some(state.store.as_ref()),
             Path::new(&row.directory),
             &row.uuid,
             &row.relative_file,
             started_at,
+            task_variation,
             status,
             matched_task.as_ref(),
             defaults.as_ref(),
@@ -2894,13 +2898,14 @@ async fn upload_review(
     let id = request.id;
     let status = request.status;
     let started_at = request.started_at;
+    let task_variation = request.task_variation;
     let worker_id = id.clone();
     let worker_status = status.clone();
     match tokio::task::spawn_blocking(move || {
         uploader_library::review_upload_episode(&root, &worker_id, &worker_status)
     }).await {
         Ok(Ok(snapshot)) => {
-            let warning = sync_manual_review(&state, &snapshot, &id, &status, started_at.as_deref()).await;
+            let warning = sync_manual_review(&state, &snapshot, &id, &status, started_at.as_deref(), task_variation.as_deref()).await;
             (StatusCode::OK, Json(serde_json::json!({ "snapshot": snapshot, "warning": warning }))).into_response()
         }
         Ok(Err(error)) => (
@@ -2925,7 +2930,7 @@ async fn upload_review_undo(
         uploader_library::review_upload_episode(&root, &worker_id, "pending")
     }).await {
         Ok(Ok(snapshot)) => {
-            let warning = sync_manual_review(&state, &snapshot, &id, "pending", None).await;
+            let warning = sync_manual_review(&state, &snapshot, &id, "pending", None, None).await;
             (StatusCode::OK, Json(serde_json::json!({ "snapshot": snapshot, "warning": warning }))).into_response()
         }
         Ok(Err(error)) => (
