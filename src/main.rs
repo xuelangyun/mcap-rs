@@ -1187,6 +1187,8 @@ async fn execute_upload_task(
         task.completed_at = receipt.completed_at;
         task.error_message.clear();
         task.retry_at_unix_ms = 0;
+        task.retry_count = 0;
+        task.manual_retry_only = false;
         task.updated_at = chrono::Utc::now().to_rfc3339();
         if state.store.update_upload_task_if_status(&task, "preparing")? {
             notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
