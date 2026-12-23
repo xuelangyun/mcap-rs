@@ -1086,8 +1086,8 @@ async fn upload_worker_loop(state: StateData) {
                             failed.updated_at = chrono::Utc::now().to_rfc3339();
                             match worker_state.store.update_upload_task_if_status(&failed, &expected_status) {
                                 Ok(true) => {
-                                    if let Err(history_error) = worker_state.store.update_latest_upload_record_status(
-                                        &failed.owner_id, &failed.source_id, "error", &message, "",
+                                    if let Err(history_error) = worker_state.store.update_upload_record_status(
+                                        &failed.owner_id, &failed.source_id, &failed.upload_id, "error", &message, "",
                                     ) {
                                         eprintln!("保存上传历史失败状态失败: {history_error}");
                                     }
@@ -1656,8 +1656,8 @@ async fn update_upload_task_action(
         }
     }
     if matches!(action, "pause" | "cancel") {
-        if let Err(error) = state.store.update_latest_upload_record_status(
-            &user.id, &source_id, &next_status, "", "",
+        if let Err(error) = state.store.update_upload_record_status(
+            &user.id, &source_id, &task.upload_id, &next_status, "", "",
         ) {
             eprintln!("更新上传历史状态失败: {error}");
         }
