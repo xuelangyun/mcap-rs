@@ -1112,6 +1112,55 @@ async fn upload_worker_loop(state: StateData) {
     }
 }
 
+fn persist_upload_history(
+    state: &StateData,
+    task: &store::UploadTaskRecord,
+    row: &uploader_library::EpisodeRow,
+    auth: &cloud_auth::UploadAuthorizeResponse,
+    review_id: &str,
+    manifest: &[uploader::ManifestEntry],
+    meta_json: &str,
+    qc_record_json: &str,
+    status: &str,
+    receipt: Option<&uploader::UploadReceipt>,
+    error_message: &str,
+    started_at: &str,
+) -> anyhow::Result<()> {
+    let manifest_json = serde_json::to_string(manifest)?;
+    let receipt_json = receipt.map(serde_json::to_string).transpose()?.unwrap_or_default();
+    let elapsed_ms = if status == "completed" {
+        chrono::DateTime::parse_from_rfc3339(started_at).ok()
+            .map(|start| (chrono::Utc::now() - start.with_timezone(&chrono::Utc)).num_milliseconds().max(0))
+            .unwrap_or(0)
+    } else { 0 };
+    state.store.upsert_upload_record(&store::UploadRecord {
+        source_id: task.source_id.clone(),
+        episode_id: row.uuid.clone(),
+        task_dir: row.task.clone(),
+        owner_id: task.owner_id.clone(),
+        upload_id: auth.upload_id.clone(),
+        review_id: review_id.to_owned(),
+        bucket: auth.bucket.clone(),
+        region: auth.region.clone(),
+        endpoint: auth.endpoint.clone(),
+        prefix: auth.prefix.clone(),
+        status: status.to_owned(),
+        resumed: auth.resumed,
+        file_count: manifest.len() as i64,
+        total_bytes: manifest.iter().map(|entry| entry.size.min(i64::MAX as u64) as i64).sum(),
+        duration_seconds: row.duration_seconds,
+        elapsed_ms,
+        meta_json: meta_json.to_owned(),
+        qc_record_json: qc_record_json.to_owned(),
+        manifest_json,
+        receipt_json,
+        error_message: error_message.to_owned(),
+        started_at: started_at.to_owned(),
+        completed_at: receipt.map(|value| value.completed_at.clone()).unwrap_or_default(),
+    })?;
+    Ok(())
+}
+
 async fn execute_upload_task(
     state: &StateData,
     mut task: store::UploadTaskRecord,
