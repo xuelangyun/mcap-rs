@@ -2912,7 +2912,12 @@ async fn upload_review(
         Ok(Ok(snapshot)) => {
             let mut warning = sync_manual_review(&state, &snapshot, &id, &status, started_at.as_deref(), task_variation.as_deref()).await;
             let mut auto_queued = false;
-            if status == "pass" && (auto_upload || state.batch_qc_active.load(Ordering::Acquire)) {
+            // Do not start OSS upload while the cloud QC record is still pending/retrying.
+            let cloud_review_synced = warning == "本机质检与云端质检记录均已同步。";
+            if status == "pass"
+                && cloud_review_synced
+                && (auto_upload || state.batch_qc_active.load(Ordering::Acquire))
+            {
                 let enqueue_response = enqueue_upload_task(
                     State(state.clone()),
                     Json(UploadEnqueueRequest { source_id: id.clone() }),
