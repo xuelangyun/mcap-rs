@@ -2095,6 +2095,48 @@ mod tests {
     }
 
     #[test]
+    fn persists_upload_receipt_metadata_without_creating_missing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("stats.sqlite")).unwrap();
+        let receipt = crate::uploader::UploadReceipt {
+            status: "complete".into(),
+            upload_id: "upload-123".into(),
+            prefix: "supplier/task/episode".into(),
+            completed_at: "2026-12-23T10:00:00Z".into(),
+            identity: crate::uploader::RecordingIdentity {
+                final_file: "record.FIN.mcap".into(),
+                size: 4096,
+                mtime_ms: 1234.5,
+                record_sha256: Some("sha256-value".into()),
+            },
+        };
+        assert!(!store.save_upload_receipt("missing-episode", &receipt).unwrap());
+        {
+            let connection = store.connection.lock().unwrap();
+            connection.execute(
+                "INSERT INTO episodes(
+                    episode_id,path,scan_status,first_seen_at,last_seen_at
+                 ) VALUES('episode-receipt','/data/episode','ok',1,1)",
+                [],
+            ).unwrap();
+        }
+        assert!(store.save_upload_receipt("episode-receipt", &receipt).unwrap());
+        let connection = store.connection.lock().unwrap();
+        let values: (i64,i64,String,String,String,String,i64,String,String) = connection.query_row(
+            "SELECT uploaded,has_upload_receipt,upload_status,upload_id,upload_prefix,
+                    upload_completed_at,upload_final_size,upload_final_file,upload_record_sha256
+             FROM episodes WHERE episode_id='episode-receipt'",
+            [],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,
+                     row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?)),
+        ).unwrap();
+        assert_eq!(values, (
+            1,1,"complete".into(),"upload-123".into(),"supplier/task/episode".into(),
+            "2026-12-23T10:00:00Z".into(),4096,"record.FIN.mcap".into(),"sha256-value".into()
+        ));
+    }
+
+    #[test]
     fn marks_existing_episode_uploaded_without_creating_missing_rows() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("stats.sqlite")).unwrap();
