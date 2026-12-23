@@ -11,7 +11,7 @@ use memmap2::MmapOptions;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    io::{Read, SeekFrom},
+    io::{Read, SeekFrom, Write},
     process::Stdio,
     path::Path,
     process::Command,
@@ -987,7 +987,7 @@ fn get_cached_video_mp4_inner(
         let (temp, codec) = build_video_mp4(path, topic, generation)?;
         check_prefetch_cancel(generation)?;
         let temp = if codec == "h265" && transcode.eq_ignore_ascii_case("h264") {
-            transcode_h265_to_h264(temp)?
+            transcode_h265_to_h264(temp, generation)?
         } else {
             temp
         };
@@ -1276,7 +1276,10 @@ fn build_video_mp4(path: &str, topic: &str, generation: Option<u64>) -> anyhow::
     Ok((output, metadata.codec))
 }
 
-fn transcode_h265_to_h264(input: tempfile::NamedTempFile) -> anyhow::Result<tempfile::NamedTempFile> {
+fn transcode_h265_to_h264(
+    input: tempfile::NamedTempFile,
+    generation: Option<u64>,
+) -> anyhow::Result<tempfile::NamedTempFile> {
     if !detect_ffmpeg() {
         anyhow::bail!("当前系统未安装 FFmpeg，无法将 H.265 转码为 H.264");
     }
@@ -1297,10 +1300,49 @@ fn transcode_h265_to_h264(input: tempfile::NamedTempFile) -> anyhow::Result<temp
         let _ = stderr.read_to_end(&mut bytes);
         bytes
     });
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+    let stdout_reader = std::thread::spawn(move || {
+        loop {
+            let mut chunk = vec![0u8; 1024 * 1024];
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    chunk.truncate(count);
+                    if sender.send(chunk).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
     let mut output = tempfile::Builder::new().suffix(".mp4").tempfile()?;
-    let copied = std::io::copy(&mut stdout, output.as_file_mut())?;
-    drop(stdout);
+    let mut copied = 0u64;
+    loop {
+        if prefetch_cancelled(generation) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            anyhow::bail!("视频预加载已取消");
+        }
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(chunk) => {
+                copied = copied.saturating_add(chunk.len() as u64);
+                if copied > MAX_VIDEO_OUTPUT_BYTES {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    anyhow::bail!("FFmpeg 转码输出超过 16 GiB 安全上限");
+                }
+                output.as_file_mut().write_all(&chunk)?;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
     let status = child.wait()?;
+    let _ = stdout_reader.join();
     let stderr = stderr_reader.join().unwrap_or_default();
     if !status.success() {
         let detail = String::from_utf8_lossy(&stderr);
