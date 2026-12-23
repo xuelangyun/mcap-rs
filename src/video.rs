@@ -831,6 +831,9 @@ struct VideoCacheBudget {
 
 static VIDEO_CACHE: OnceLock<(Mutex<VideoCacheState>, Condvar)> = OnceLock::new();
 static VIDEO_CACHE_BUDGET: OnceLock<VideoCacheBudget> = OnceLock::new();
+static PREFETCH_PROMOTED_KEYS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+struct PrefetchControl { generation: u64, key: String }
 
 struct ForegroundVideoGuard;
 
@@ -937,17 +940,15 @@ fn get_cached_video_mp4_prefetch(
     get_cached_video_mp4_inner(path, topic, transcode, Some(generation))
 }
 
-fn prefetch_cancelled(generation: Option<u64>) -> bool {
-    generation.is_some_and(|expected| {
-        PREFETCH_GENERATION.load(Ordering::Acquire) != expected
-            && PREFETCH_FOREGROUND.load(Ordering::Acquire) == 0
-    })
+fn prefetch_cancelled(control: Option<&PrefetchControl>) -> bool {
+    let Some(control) = control else { return false; };
+    if PREFETCH_GENERATION.load(Ordering::Acquire) == control.generation { return false; }
+    !PREFETCH_PROMOTED_KEYS.get_or_init(|| Mutex::new(HashSet::new()))
+        .lock().map(|keys| keys.contains(&control.key)).unwrap_or(false)
 }
 
-fn check_prefetch_cancel(generation: Option<u64>) -> anyhow::Result<()> {
-    if prefetch_cancelled(generation) {
-        anyhow::bail!("视频预加载已取消");
-    }
+fn check_prefetch_cancel(control: Option<&PrefetchControl>) -> anyhow::Result<()> {
+    if prefetch_cancelled(control) { anyhow::bail!("视频预加载已取消"); }
     Ok(())
 }
 
@@ -957,15 +958,16 @@ fn get_cached_video_mp4_inner(
     transcode: &str,
     generation: Option<u64>,
 ) -> anyhow::Result<Arc<tempfile::NamedTempFile>> {
-    check_prefetch_cancel(generation)?;
+    if generation.is_some_and(|expected| PREFETCH_GENERATION.load(Ordering::Acquire) != expected) { anyhow::bail!("视频预加载已取消"); }
     let key = video_cache_key(path, topic, transcode)?;
+    let control = generation.map(|generation| PrefetchControl { generation, key: key.clone() });
     let budget = video_cache_budget();
     let (lock, ready) = VIDEO_CACHE.get_or_init(|| {
         (Mutex::new(VideoCacheState::default()), Condvar::new())
     });
 
     loop {
-        check_prefetch_cancel(generation)?;
+        check_prefetch_cancel(control.as_ref())?;
         let mut state = lock.lock().map_err(|_| anyhow::anyhow!("视频缓存锁已损坏"))?;
         if let Some(index) = state.entries.iter().position(|entry| entry.key == key) {
             let item = state.entries.remove(index).expect("cache index was checked");
@@ -973,7 +975,12 @@ fn get_cached_video_mp4_inner(
             state.entries.push_back(item);
             return Ok(file);
         }
-        if state.building.insert(key.clone()) {
+        if state.building.contains(&key) {
+            if generation.is_none() {
+                if let Ok(mut promoted) = PREFETCH_PROMOTED_KEYS.get_or_init(|| Mutex::new(HashSet::new())).lock() { promoted.insert(key.clone()); }
+            }
+        } else {
+            state.building.insert(key.clone());
             break;
         }
         let (guard, _) = ready.wait_timeout(state, Duration::from_millis(50))
@@ -984,20 +991,21 @@ fn get_cached_video_mp4_inner(
     // Build outside the global cache lock: different MCAP files can be muxed concurrently.
     // Requests for the same key wait above and reuse the single completed result.
     let built = (|| -> anyhow::Result<(Arc<tempfile::NamedTempFile>, u64)> {
-        let (temp, codec) = build_video_mp4(path, topic, generation)?;
-        check_prefetch_cancel(generation)?;
+        let (temp, codec) = build_video_mp4(path, topic, control.as_ref())?;
+        check_prefetch_cancel(control.as_ref())?;
         let temp = if codec == "h265" && transcode.eq_ignore_ascii_case("h264") {
-            transcode_h265_to_h264(temp, generation)?
+            transcode_h265_to_h264(temp, control.as_ref())?
         } else {
             temp
         };
-        check_prefetch_cancel(generation)?;
+        check_prefetch_cancel(control.as_ref())?;
         let size = temp.as_file().metadata()?.len();
         Ok((Arc::new(temp), size))
     })();
 
     let mut state = lock.lock().map_err(|_| anyhow::anyhow!("视频缓存锁已损坏"))?;
     state.building.remove(&key);
+    if let Ok(mut promoted) = PREFETCH_PROMOTED_KEYS.get_or_init(|| Mutex::new(HashSet::new())).lock() { promoted.remove(&key); }
     if let Ok((file, size)) = &built {
         if *size <= budget.max_bytes {
             while state.entries.len() >= budget.max_entries
@@ -1085,7 +1093,7 @@ fn is_keyframe_payload(codec: &str, data: &[u8]) -> bool {
     })
 }
 
-fn scan_video_metadata(path: &str, topic: &str, generation: Option<u64>) -> anyhow::Result<VideoMetadata> {
+fn scan_video_metadata(path: &str, topic: &str, control: Option<&PrefetchControl>) -> anyhow::Result<VideoMetadata> {
     let (_file, mmap) = open_messages(path)?;
     let mut codec: Option<&'static str> = None;
     let mut vps: Option<Vec<u8>> = None;
@@ -1098,7 +1106,7 @@ fn scan_video_metadata(path: &str, topic: &str, generation: Option<u64>) -> anyh
     let mut deltas = Vec::with_capacity(FRAME_DELTA_SAMPLE_LIMIT);
 
     for item in mcap::MessageStream::new(&mmap[..])? {
-        check_prefetch_cancel(generation)?;
+        check_prefetch_cancel(control.as_ref())?;
         let message = item?;
         if message.channel.topic != topic {
             continue;
@@ -1185,10 +1193,10 @@ fn scan_video_metadata(path: &str, topic: &str, generation: Option<u64>) -> anyh
     })
 }
 
-fn build_video_mp4(path: &str, topic: &str, generation: Option<u64>) -> anyhow::Result<(tempfile::NamedTempFile, &'static str)> {
+fn build_video_mp4(path: &str, topic: &str, control: Option<&PrefetchControl>) -> anyhow::Result<(tempfile::NamedTempFile, &'static str)> {
     // Pass 1: retain only codec configuration and a bounded frame-interval sample.
-    let metadata = scan_video_metadata(path, topic, generation)?;
-    check_prefetch_cancel(generation)?;
+    let metadata = scan_video_metadata(path, topic, control)?;
+    check_prefetch_cancel(control.as_ref())?;
     let fps = (1_000_000_000f64 / metadata.fallback_delta as f64).clamp(1.0, 240.0);
     let video_codec = if metadata.codec == "h264" { VideoCodec::H264 } else { VideoCodec::H265 };
     let temp = tempfile::Builder::new().suffix(".mp4").tempfile()?;
@@ -1214,7 +1222,7 @@ fn build_video_mp4(path: &str, topic: &str, generation: Option<u64>) -> anyhow::
     let mut adjusted_timestamp = 0u64;
     let mut written = 0usize;
     for item in mcap::MessageStream::new(&mmap[..])? {
-        check_prefetch_cancel(generation)?;
+        check_prefetch_cancel(control.as_ref())?;
         let message = item?;
         if message.channel.topic != topic {
             continue;
@@ -1278,7 +1286,7 @@ fn build_video_mp4(path: &str, topic: &str, generation: Option<u64>) -> anyhow::
 
 fn transcode_h265_to_h264(
     input: tempfile::NamedTempFile,
-    generation: Option<u64>,
+    control: Option<&PrefetchControl>,
 ) -> anyhow::Result<tempfile::NamedTempFile> {
     if !detect_ffmpeg() {
         anyhow::bail!("当前系统未安装 FFmpeg，无法将 H.265 转码为 H.264");
@@ -1318,7 +1326,7 @@ fn transcode_h265_to_h264(
     let mut output = tempfile::Builder::new().suffix(".mp4").tempfile()?;
     let mut copied = 0u64;
     loop {
-        if prefetch_cancelled(generation) {
+        if prefetch_cancelled(control) {
             let _ = child.kill();
             let _ = child.wait();
             drop(receiver);
