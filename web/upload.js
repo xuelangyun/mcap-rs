@@ -186,7 +186,7 @@
   function episodeTimeKey(item) {
     const source = String(item?.relativeDirectory || item?.id || "");
     const leaf = source.split(/[\\/]/).filter(Boolean).pop() || "";
-    const match = /^(\\d{4})(\\d{2})(\\d{2})_(\\d{2})(\\d{2})(\\d{2})(?:_(\\d{3}))?/.exec(leaf);
+    const match = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_(\d{3}))?/.exec(leaf);
     return match ? match.slice(1, 7).join("") + (match[7] || "000") : "";
   }
 
