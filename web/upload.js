@@ -263,12 +263,18 @@
       probe.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
       probe.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"')
     );
-    fetch("/api/video/prefetch", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Accept": "application/json" },
-      body: JSON.stringify({ files, transcode: canPlayH265 ? "" : "h264" }),
-      signal: controller.signal
-    }).catch(() => {});
+    void fetch("/api/video/prefetch/cancel", { method: "POST" })
+      .catch(() => {})
+      .then(() => {
+        if (controller.signal.aborted) return;
+        return fetch("/api/video/prefetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Accept": "application/json" },
+          body: JSON.stringify({ files, transcode: canPlayH265 ? "" : "h264" }),
+          signal: controller.signal
+        });
+      })
+      .catch(() => {});
   }
 
   function updateBatchStatus() {
@@ -492,6 +498,7 @@
     batchSessionToken++;
     batchPrefetchController?.abort();
     batchPrefetchController = null;
+    void fetch("/api/video/prefetch/cancel", { method: "POST" }).catch(() => {});
     for (const slot of batchSlots) {
       stopBatchSlot(slot);
       slot.card?.remove();
