@@ -994,6 +994,25 @@
       snapshot = data.snapshot;
       reviewUndoStack.pop();
       reviewStartedAt.delete(last.id);
+      const restored = Array.isArray(snapshot?.episodes)
+        ? snapshot.episodes.find(item => item.id === last.id)
+        : null;
+      if (restored && el.batchDialog?.open) {
+        const task = episodeTaskName(restored);
+        const decidedSlot = batchSlots.find(slot => slot.item?.id === last.id && slot.decision);
+        const emptySlot = batchSlots.find(slot => !slot.item && (!batchTask || task === batchTask));
+        if (decidedSlot) {
+          void playBatchSlot(decidedSlot, restored);
+        } else if (emptySlot) {
+          if (!batchTask) batchTask = task;
+          void playBatchSlot(emptySlot, restored);
+        } else if (!batchQueue.some(item => item.id === last.id)) {
+          batchQueue.unshift(restored);
+          if (!batchSlots.some(slot => slot.item && !slot.decision)) loadNextBatch();
+        }
+        updateBatchStatus();
+        scheduleBatchPrefetch();
+      }
       showNotice(data.warning || ("已撤销最近一次质检：" + last.id));
       render();
       await loadReviewSync();
