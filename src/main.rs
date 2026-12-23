@@ -237,6 +237,8 @@ struct UploadReviewRequest {
     started_at: Option<String>,
     #[serde(default)]
     task_variation: Option<String>,
+    #[serde(default)]
+    auto_upload: bool,
 }
 
 #[derive(Deserialize)]
@@ -2899,14 +2901,31 @@ async fn upload_review(
     let status = request.status;
     let started_at = request.started_at;
     let task_variation = request.task_variation;
+    let auto_upload = request.auto_upload;
     let worker_id = id.clone();
     let worker_status = status.clone();
     match tokio::task::spawn_blocking(move || {
         uploader_library::review_upload_episode(&root, &worker_id, &worker_status)
     }).await {
         Ok(Ok(snapshot)) => {
-            let warning = sync_manual_review(&state, &snapshot, &id, &status, started_at.as_deref(), task_variation.as_deref()).await;
-            (StatusCode::OK, Json(serde_json::json!({ "snapshot": snapshot, "warning": warning }))).into_response()
+            let mut warning = sync_manual_review(&state, &snapshot, &id, &status, started_at.as_deref(), task_variation.as_deref()).await;
+            let mut auto_queued = false;
+            if status == "pass" && (auto_upload || state.batch_qc_active.load(Ordering::Acquire)) {
+                let enqueue_response = enqueue_upload_task(
+                    State(state.clone()),
+                    Json(UploadEnqueueRequest { source_id: id.clone() }),
+                ).await.into_response();
+                auto_queued = enqueue_response.status().is_success();
+                if !auto_queued && enqueue_response.status() != StatusCode::NO_CONTENT {
+                    let detail = format!("自动入队未完成（HTTP {}），可手动重试入队", enqueue_response.status());
+                    warning = if warning.is_empty() { detail } else { format!("{warning}；{detail}") };
+                }
+            }
+            (StatusCode::OK, Json(serde_json::json!({
+                "snapshot": snapshot,
+                "warning": warning,
+                "autoQueued": auto_queued
+            }))).into_response()
         }
         Ok(Err(error)) => (
             StatusCode::BAD_REQUEST,
