@@ -246,6 +246,8 @@ struct UploadReviewRequest {
 struct UploadReviewUndoRequest {
     root: String,
     id: String,
+    #[serde(default)]
+    cancel_upload: bool,
 }
 
 #[derive(Deserialize)]
@@ -2938,12 +2940,62 @@ async fn upload_review(
     }
 }
 
+async fn cancel_upload_for_review_undo(
+    state: &StateData,
+    source_id: &str,
+    allow_cancel: bool,
+) -> Result<(), String> {
+    let settings = state.upload_settings.get();
+    let cloud = state.cloud_auth.snapshot(&settings.api_url);
+    let Some(user) = cloud.session.filter(|_| cloud.logged_in) else {
+        return Ok(());
+    };
+    let tasks = state.store.load_upload_tasks_by_ids(&user.id, &[source_id.to_owned()])
+        .map_err(|error| format!("读取上传任务状态失败：{error}"))?;
+    let Some(task) = tasks.into_iter().find(|task| task.source_id == source_id) else {
+        return Ok(());
+    };
+    if task.status == "completed" {
+        return Err("该条数据已完成上传，不能撤销质检".to_owned());
+    }
+    if matches!(task.status.as_str(), "queued" | "preparing" | "authorizing" | "uploading" | "verifying" | "completing" | "paused") {
+        if !allow_cancel {
+            return Err("该条数据已在上传队列中，请先撤销上传后再重置质检".to_owned());
+        }
+        let response = update_upload_task_action(
+            state.clone(),
+            UploadTaskActionRequest { source_id: source_id.to_owned() },
+            "cancel",
+        ).await;
+        if !response.status().is_success() {
+            return Err(format!("取消上传任务失败（HTTP {}）", response.status()));
+        }
+        let key = upload_control_key(&user.id, source_id);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let active = state.upload_controls.lock().await.contains_key(&key);
+            if !active { break; }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("等待上传任务安全退出超时，质检状态未重置".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    state.store.delete_upload_task(&user.id, source_id)
+        .map_err(|error| format!("清理上传任务记录失败：{error}"))?;
+    notify_upload_task(state, &user.id, source_id, UploadEventKind::Patch);
+    Ok(())
+}
+
 async fn upload_review_undo(
     State(state): State<StateData>,
     Json(request): Json<UploadReviewUndoRequest>,
 ) -> impl IntoResponse {
     let root = PathBuf::from(request.root);
     let id = request.id;
+    if let Err(error) = cancel_upload_for_review_undo(&state, &id, request.cancel_upload).await {
+        return (StatusCode::CONFLICT, Json(ApiError { error })).into_response();
+    }
     let worker_id = id.clone();
     match tokio::task::spawn_blocking(move || {
         uploader_library::review_upload_episode(&root, &worker_id, "pending")
