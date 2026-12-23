@@ -1179,7 +1179,7 @@ async fn execute_upload_task(
             &directory, Path::new(&row.file), &confirmed.upload_id,
             &confirmed.prefix, &confirmed.completed_at,
         )?;
-        state.store.mark_episode_uploaded(&row.uuid)?;
+        state.store.save_upload_receipt(&row.uuid, &receipt)?;
         task.status = "completed".to_owned();
         task.upload_id = confirmed.upload_id.clone();
         task.prefix = confirmed.prefix.clone();
@@ -1295,7 +1295,7 @@ async fn execute_upload_task(
         let receipt = crate::uploader::write_upload_receipt(
             &directory, Path::new(&row.file), &auth.upload_id, &auth.prefix, &auth.completed_at,
         )?;
-        state.store.mark_episode_uploaded(&row.uuid)?;
+        state.store.save_upload_receipt(&row.uuid, &receipt)?;
         task.status = "completed".to_owned();
         task.upload_id = auth.upload_id;
         task.prefix = auth.prefix;
@@ -1475,7 +1475,7 @@ async fn execute_upload_task(
     let receipt = crate::uploader::write_upload_receipt(
         &directory, Path::new(&row.file), &auth.upload_id, &auth.prefix, "",
     )?;
-    state.store.mark_episode_uploaded(&row.uuid)?;
+    state.store.save_upload_receipt(&row.uuid, &receipt)?;
     task.status = "completed".to_owned();
     task.completed_at = receipt.completed_at;
     task.progress = 1.0;
@@ -2697,8 +2697,8 @@ async fn upload_reconcile(
                 &upload.prefix,
                 &upload.completed_at,
             ) {
-                Ok(_) => {
-                    if let Err(error) = state.store.mark_episode_uploaded(&row.uuid) {
+                Ok(receipt) => {
+                    if let Err(error) = state.store.save_upload_receipt(&row.uuid, &receipt) {
                         result.errors.push(UploadReconcileError {
                             id: row.id.clone(),
                             error: format!("回执已写入，但更新统计数据库失败：{error}"),
