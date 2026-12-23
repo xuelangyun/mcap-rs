@@ -404,6 +404,7 @@
         }
       } else {
         stopBatchSlot(slot);
+        if (!batchSlots.some(current => current.item) && batchQueue.length === 0) batchTask = "";
       }
     } else {
       stopBatchSlot(slot);
@@ -916,12 +917,17 @@
     try {
       await request("/api/upload/qc/session", { active: next });
       batchQcActive = next;
-      if (!next) reviewUndoStack.length = 0;
+      if (!next) {
+        reviewUndoStack.length = 0;
+        if (el.batchDialog?.open) el.batchDialog.close();
+        else closeBatchQc();
+      }
       el.batchQc.textContent = next ? "退出批量质检模式" : "进入批量质检模式";
       el.batchQc.setAttribute("aria-pressed", String(next));
       showNotice(next
         ? "批量质检模式已开启：合格且云端同步成功的数据将自动单条串行上传。"
         : "批量质检模式已关闭：恢复默认上传并发。");
+      render();
     } catch (error) {
       showError(error.message);
     } finally {
