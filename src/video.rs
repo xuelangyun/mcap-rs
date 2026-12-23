@@ -17,7 +17,7 @@ use std::{
     process::Command,
     collections::{HashSet, VecDeque},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Condvar, Mutex, OnceLock,
     },
     time::{Duration, UNIX_EPOCH},
@@ -26,9 +26,13 @@ use muxide::api::{MuxerBuilder, VideoCodec};
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PROTO_DEPTH: usize = 4;
-const MAX_VIDEO_CACHE_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_VIDEO_CACHE_ENTRY: u64 = 256 * 1024 * 1024;
+const DEFAULT_VIDEO_CACHE_BYTES: u64 = 384 * 1024 * 1024;
+const MAX_AUTO_VIDEO_CACHE_BYTES: u64 = 1536 * 1024 * 1024;
+const MIN_MANUAL_VIDEO_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MANUAL_VIDEO_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_VIDEO_CACHE_ENTRIES: usize = 16;
 static PREFETCH_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PREFETCH_FOREGROUND: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Deserialize)]
 pub struct VideoQuery {
@@ -201,6 +205,10 @@ pub async fn prefetch(Json(request): Json<PrefetchRequest>) -> Response {
                     if PREFETCH_GENERATION.load(Ordering::Acquire) != generation {
                         break;
                     }
+                    if PREFETCH_FOREGROUND.load(Ordering::Acquire) > 0 {
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
                     let next = queue.lock().ok().and_then(|mut items| items.pop_front());
                     let Some(path) = next else { break; };
                     let _ = get_cached_video_mp4(&path, "/cam_arm_l/color/video", &transcode);
@@ -254,7 +262,10 @@ pub async fn play(Query(query): Query<VideoQuery>, headers: HeaderMap) -> Respon
 
     let transcode = query.transcode.unwrap_or_default();
     let range = headers.get(header::RANGE).and_then(|value| value.to_str().ok()).map(str::to_owned);
-    let result = tokio::task::spawn_blocking(move || get_cached_video_mp4(&query.file, &query.topic, &transcode)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _foreground = ForegroundVideoGuard::new();
+        get_cached_video_mp4(&query.file, &query.topic, &transcode)
+    }).await;
     match result {
         Ok(Ok(temp)) => serve_mp4_range(temp, range).await,
         Ok(Err(error)) => (StatusCode::UNPROCESSABLE_ENTITY, Json(ApiError { error: error.to_string() })).into_response(),
@@ -810,9 +821,102 @@ struct VideoCacheItem {
 struct VideoCacheState {
     entries: VecDeque<VideoCacheItem>,
     building: HashSet<String>,
+    total_bytes: u64,
+}
+
+struct VideoCacheBudget {
+    max_bytes: u64,
+    max_entries: usize,
 }
 
 static VIDEO_CACHE: OnceLock<(Mutex<VideoCacheState>, Condvar)> = OnceLock::new();
+static VIDEO_CACHE_BUDGET: OnceLock<VideoCacheBudget> = OnceLock::new();
+
+struct ForegroundVideoGuard;
+
+impl ForegroundVideoGuard {
+    fn new() -> Self {
+        PREFETCH_FOREGROUND.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ForegroundVideoGuard {
+    fn drop(&mut self) {
+        PREFETCH_FOREGROUND.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn video_cache_budget() -> &'static VideoCacheBudget {
+    VIDEO_CACHE_BUDGET.get_or_init(|| {
+        let total_memory = detect_system_memory_bytes();
+        let mut max_bytes = if total_memory == 0 {
+            DEFAULT_VIDEO_CACHE_BYTES
+        } else {
+            (total_memory / 16)
+                .clamp(DEFAULT_VIDEO_CACHE_BYTES, MAX_AUTO_VIDEO_CACHE_BYTES)
+        };
+        if let Ok(raw) = std::env::var("MCAP_QC_CACHE_MB") {
+            if let Ok(mib) = raw.trim().parse::<u64>() {
+                if mib > 0 {
+                    max_bytes = mib.saturating_mul(1024 * 1024)
+                        .clamp(MIN_MANUAL_VIDEO_CACHE_BYTES, MAX_MANUAL_VIDEO_CACHE_BYTES);
+                }
+            }
+        }
+        max_bytes = (max_bytes / (1024 * 1024)) * (1024 * 1024);
+        VideoCacheBudget { max_bytes, max_entries: MAX_VIDEO_CACHE_ENTRIES }
+    })
+}
+
+fn detect_system_memory_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            if let Some(value) = meminfo.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                (fields.next()? == "MemTotal:").then(|| fields.next()?.parse::<u64>().ok()).flatten()
+            }) {
+                return value.saturating_mul(1024);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            length: u32,
+            memory_load: u32,
+            total_phys: u64,
+            avail_phys: u64,
+            total_page_file: u64,
+            avail_page_file: u64,
+            total_virtual: u64,
+            avail_virtual: u64,
+            avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            memory_load: 0,
+            total_phys: 0,
+            avail_phys: 0,
+            total_page_file: 0,
+            avail_page_file: 0,
+            total_virtual: 0,
+            avail_virtual: 0,
+            avail_extended_virtual: 0,
+        };
+        // SAFETY: the Windows API fills the repr(C) structure whose size is supplied in length.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            return status.total_phys;
+        }
+    }
+    0
+}
 
 fn get_cached_video_mp4(
     path: &str,
@@ -820,6 +924,7 @@ fn get_cached_video_mp4(
     transcode: &str,
 ) -> anyhow::Result<Arc<tempfile::NamedTempFile>> {
     let key = video_cache_key(path, topic, transcode)?;
+    let budget = video_cache_budget();
     let (lock, ready) = VIDEO_CACHE.get_or_init(|| {
         (Mutex::new(VideoCacheState::default()), Condvar::new())
     });
@@ -854,18 +959,19 @@ fn get_cached_video_mp4(
     let mut state = lock.lock().map_err(|_| anyhow::anyhow!("视频缓存锁已损坏"))?;
     state.building.remove(&key);
     if let Ok((file, size)) = &built {
-        if *size <= MAX_VIDEO_CACHE_ENTRY {
-            while state.entries.len() >= 4
-                || state.entries.iter().map(|entry| entry.size).sum::<u64>()
-                    .saturating_add(*size) > MAX_VIDEO_CACHE_BYTES
+        if *size <= budget.max_bytes {
+            while state.entries.len() >= budget.max_entries
+                || state.total_bytes.saturating_add(*size) > budget.max_bytes
             {
-                if state.entries.pop_front().is_none() { break; }
+                let Some(oldest) = state.entries.pop_front() else { break; };
+                state.total_bytes = state.total_bytes.saturating_sub(oldest.size);
             }
             state.entries.push_back(VideoCacheItem {
                 key,
                 file: file.clone(),
                 size: *size,
             });
+            state.total_bytes = state.total_bytes.saturating_add(*size);
         }
     }
     ready.notify_all();
