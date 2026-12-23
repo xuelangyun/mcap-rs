@@ -114,6 +114,7 @@ pub struct UploadCheckpoint {
     pub bucket: String,
     pub object_key: String,
     pub upload_id: String,
+    #[serde(default)]
     pub source_sha256: String,
     pub part_size: u64,
     #[serde(default)]
@@ -837,8 +838,29 @@ impl OssTransferClient {
             .with_context(|| format!("创建 OSS checkpoint 目录失败: {}", checkpoint_dir.display()))?;
         let mut checkpoint = if checkpoint_file.exists() {
             let loaded = load_checkpoint(&checkpoint_file)?;
-            loaded.validate(local_path, &self.bucket, key, sha256, plan.part_size)?;
-            loaded
+            if loaded.version == 1 || loaded.source_sha256.is_empty()
+                || loaded.source_sha256 != sha256.trim().to_ascii_lowercase()
+            {
+                // Legacy checkpoints did not bind parts to the source content.
+                // They cannot be resumed safely, even when path/size/mtime match.
+                // Best-effort abort prevents leaving the old multipart session open.
+                let _ = self.abort_multipart(key, &loaded.upload_id).await;
+                remove_checkpoint(&checkpoint_file)?;
+                let upload_id = self.initiate_multipart(key, sha256).await?;
+                let created = UploadCheckpoint::new(
+                    local_path,
+                    &self.bucket,
+                    key,
+                    &upload_id,
+                    sha256,
+                    plan.part_size,
+                )?;
+                save_checkpoint(&checkpoint_file, &created)?;
+                created
+            } else {
+                loaded.validate(local_path, &self.bucket, key, sha256, plan.part_size)?;
+                loaded
+            }
         } else {
             let upload_id = self.initiate_multipart(key, sha256).await?;
             let created = UploadCheckpoint::new(
