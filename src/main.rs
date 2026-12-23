@@ -1963,7 +1963,7 @@ async fn create_upload_manifest_cancellable(
             anyhow::ensure!(control.load(Ordering::Acquire) == 0, "上传任务已暂停或取消");
             Ok(manifest)
         }
-        value = wait_for_upload_control(control) => {
+        value = wait_for_upload_control(control.clone()) => {
             cancelled.store(true, Ordering::Release);
             let _ = worker.await;
             anyhow::bail!(if value == 2 { "上传任务已取消" } else { "上传任务已暂停" });
@@ -1987,7 +1987,7 @@ async fn compute_upload_file_sha256_cancellable(
             anyhow::ensure!(control.load(Ordering::Acquire) == 0, "上传任务已暂停或取消");
             Ok(hash)
         }
-        value = wait_for_upload_control(control) => {
+        value = wait_for_upload_control(control.clone()) => {
             cancelled.store(true, Ordering::Release);
             let _ = worker.await;
             anyhow::bail!(if value == 2 { "上传任务已取消" } else { "上传任务已暂停" });
@@ -3456,7 +3456,7 @@ mod tests {
         });
 
         tokio::select! {
-            value = wait_for_upload_control(control) => assert_eq!(value, 2),
+            value = wait_for_upload_control(control.clone()) => assert_eq!(value, 2),
             _ = transfer => panic!("pending transfer must be dropped when cancellation wins"),
         }
         signal.await.expect("control signal task should not panic");
