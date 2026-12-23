@@ -805,6 +805,20 @@ impl Store {
         if changed == 1 { Ok(Some(next.to_owned())) } else { Ok(None) }
     }
 
+    /// Mark an already-ingested episode as uploaded after its receipt is durably written.
+    /// Missing scan rows are intentionally ignored; a later scan reads the receipt itself.
+    pub fn mark_episode_uploaded(&self, episode_id: &str) -> Result<bool> {
+        if episode_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        Ok(connection.execute(
+            "UPDATE episodes SET uploaded=1 WHERE episode_id=?1",
+            params![episode_id.trim()],
+        )? > 0)
+    }
+
     /// Atomically transition a task only while it still has the expected state.
     pub fn update_upload_task_if_status(
         &self,
@@ -2031,6 +2045,30 @@ mod tests {
         task.owner_id = "account-a".into();
         task.source_id.clear();
         assert!(store.upsert_upload_task(&task).is_err());
+    }
+
+    #[test]
+    fn marks_existing_episode_uploaded_without_creating_missing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("stats.sqlite")).unwrap();
+        assert!(!store.mark_episode_uploaded("missing-episode").unwrap());
+        {
+            let connection = store.connection.lock().unwrap();
+            connection.execute(
+                "INSERT INTO episodes(
+                    episode_id,path,scan_status,first_seen_at,last_seen_at
+                 ) VALUES('episode-uploaded','/data/episode','ok',1,1)",
+                [],
+            ).unwrap();
+        }
+        assert!(store.mark_episode_uploaded("episode-uploaded").unwrap());
+        let connection = store.connection.lock().unwrap();
+        let uploaded: i64 = connection.query_row(
+            "SELECT uploaded FROM episodes WHERE episode_id='episode-uploaded'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(uploaded, 1);
     }
 
     #[test]
