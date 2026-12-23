@@ -508,6 +508,11 @@
 
   async function review(item, status) {
     if (busy || item.uploaded) return;
+    const variation = status === "pass" && el.taskVariation ? el.taskVariation.value.trim() : "";
+    if (Array.from(variation).length > 2048) {
+      showError("任务变化说明不能超过 2048 个字符。");
+      return;
+    }
     const labels = { pass: "标记为合格", fail: "标记为不合格并移入 fail_data", pending: "撤销质检并恢复待质检" };
     if (!window.confirm("确定将 " + item.id + " " + labels[status] + "？")) return;
     busy = true;
