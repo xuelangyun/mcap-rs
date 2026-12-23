@@ -1033,13 +1033,19 @@ async fn upload_worker_loop(state: StateData) {
                     .is_some_and(|item| item.status == "queued");
                 if still_queued && control.load(Ordering::Acquire) == 0 {
                     if let Err(error) = execute_upload_task(&worker_state, task.clone(), control.clone(), worker_file_limiter.clone()).await {
-                        eprintln!("上传任务 {} 失败: {error:#}", task.source_id);
-                        append_upload_log(&worker_state, &task.owner_id, format!("上传失败：{}：{error:#}", task.source_id));
                         let mut failed = worker_state.store.load_upload_tasks(&task.owner_id)
                             .ok()
                             .and_then(|items| items.into_iter().find(|item| item.source_id == task.source_id))
                             .unwrap_or(task.clone());
-                        if !matches!(failed.status.as_str(), "paused" | "cancelled" | "completed") {
+                        let expected_status = failed.status.clone();
+                        // A pause can be followed by resume before this worker
+                        // unwinds. Never let the old worker turn the new queued
+                        // task into an error, and use a status-guarded update so
+                        // a concurrent pause/cancel cannot be overwritten.
+                        if control.load(Ordering::Acquire) == 0
+                            && matches!(expected_status.as_str(),
+                                "preparing" | "authorizing" | "uploading" | "verifying" | "completing")
+                        {
                             let message = format!("{error:#}");
                             failed.status = "error".to_owned();
                             failed.error_message = message.clone();
@@ -1065,10 +1071,19 @@ async fn upload_worker_loop(state: StateData) {
                                 );
                             }
                             failed.updated_at = chrono::Utc::now().to_rfc3339();
-                            if let Err(save_error) = worker_state.store.upsert_upload_task(&failed) {
-                                eprintln!("保存上传任务失败状态失败: {save_error}");
-                            } else {
-                                notify_upload_task(&worker_state, &failed.owner_id, &failed.source_id, UploadEventKind::Patch);
+                            match worker_state.store.update_upload_task_if_status(&failed, &expected_status) {
+                                Ok(true) => {
+                                    eprintln!("上传任务 {} 失败: {error:#}", task.source_id);
+                                    append_upload_log(&worker_state, &task.owner_id,
+                                        format!("上传失败：{}：{error:#}", task.source_id));
+                                    notify_upload_task(&worker_state, &failed.owner_id, &failed.source_id, UploadEventKind::Patch);
+                                }
+                                Ok(false) => {
+                                    eprintln!("上传任务 {} 状态已被其他操作更新，忽略旧 worker 错误", task.source_id);
+                                }
+                                Err(save_error) => {
+                                    eprintln!("保存上传任务失败状态失败: {save_error}");
+                                }
                             }
                         }
                     }
