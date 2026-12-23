@@ -2097,6 +2097,26 @@ mod tests {
         assert_eq!(meta, "{\"device\":\"robot\"}");
         assert_eq!(manifest, "[{\"path\":\"record.FIN.mcap\"}]");
         assert_eq!(receipt, "{\"status\":\"complete\"}");
+
+        let mut next_session = record.clone();
+        next_session.upload_id = "upload-2".into();
+        next_session.status = "uploading".into();
+        next_session.receipt_json.clear();
+        next_session.completed_at.clear();
+        store.upsert_upload_record(&next_session).unwrap();
+        assert!(store.update_upload_record_status(
+            "user-1", "task/episode", "upload-1", "error", "old session failed", "",
+        ).unwrap());
+        let connection = store.connection.lock().unwrap();
+        let mut statement = connection.prepare(
+            "SELECT upload_id,status FROM upload_records ORDER BY upload_id",
+        ).unwrap();
+        let rows = statement.query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(rows, vec![
+            ("upload-1".to_owned(), "error".to_owned()),
+            ("upload-2".to_owned(), "uploading".to_owned()),
+        ]);
     }
 
     #[test]
