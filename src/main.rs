@@ -1118,10 +1118,7 @@ async fn execute_upload_task(
     }
 
     let directory = PathBuf::from(&row.directory);
-    let mut manifest = tokio::task::spawn_blocking({
-        let directory = directory.clone();
-        move || crate::uploader::create_manifest(&directory, None)
-    }).await??;
+    let mut manifest = create_upload_manifest_cancellable(directory.clone(), control.clone()).await?;
     crate::uploader::validate_upload_manifest(&manifest)?;
     let mut total_bytes = manifest.iter().try_fold(0i64, |sum, entry| {
         sum.checked_add(i64::try_from(entry.size).ok()?)
@@ -1485,8 +1482,10 @@ async fn update_upload_task_action(
     };
 
     let key = upload_control_key(&user.id, &source_id);
-    if let Some(control) = state.upload_controls.lock().await.get(&key) {
-        control.store(match action { "pause" => 1, "cancel" => 2, _ => 0 }, Ordering::Release);
+    if action != "resume" {
+        if let Some(control) = state.upload_controls.lock().await.get(&key) {
+            control.store(if action == "pause" { 1 } else { 2 }, Ordering::Release);
+        }
     }
     notify_upload_task(&state, &user.id, &source_id, UploadEventKind::Patch);
     append_upload_log(&state, &user.id, format!("{}上传任务：{}", match action { "pause" => "暂停", "resume" => "恢复", "cancel" => "取消", _ => "更新" }, source_id));
@@ -1937,6 +1936,54 @@ async fn wait_for_upload_control(control: Arc<AtomicU64>) -> u64 {
     }
 }
 
+async fn create_upload_manifest_cancellable(
+    directory: PathBuf,
+    control: Arc<AtomicU64>,
+) -> anyhow::Result<Vec<crate::uploader::ManifestEntry>> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
+    let mut worker = tokio::task::spawn_blocking(move ||
+        crate::uploader::create_manifest(&directory, Some(worker_cancelled.as_ref()))
+    );
+    tokio::select! {
+        biased;
+        result = &mut worker => {
+            let manifest = result??;
+            anyhow::ensure!(control.load(Ordering::Acquire) == 0, "上传任务已暂停或取消");
+            Ok(manifest)
+        }
+        value = wait_for_upload_control(control) => {
+            cancelled.store(true, Ordering::Release);
+            let _ = worker.await;
+            anyhow::bail!(if value == 2 { "上传任务已取消" } else { "上传任务已暂停" });
+        }
+    }
+}
+
+async fn compute_upload_file_sha256_cancellable(
+    path: PathBuf,
+    control: Arc<AtomicU64>,
+) -> anyhow::Result<String> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
+    let mut worker = tokio::task::spawn_blocking(move ||
+        crate::uploader::compute_file_sha256(&path, Some(worker_cancelled.as_ref()))
+    );
+    tokio::select! {
+        biased;
+        result = &mut worker => {
+            let hash = result??;
+            anyhow::ensure!(control.load(Ordering::Acquire) == 0, "上传任务已暂停或取消");
+            Ok(hash)
+        }
+        value = wait_for_upload_control(control) => {
+            cancelled.store(true, Ordering::Release);
+            let _ = worker.await;
+            anyhow::bail!(if value == 2 { "上传任务已取消" } else { "上传任务已暂停" });
+        }
+    }
+}
+
 async fn upload_manifest_entry(
     context: FileUploadContext,
     entry: crate::uploader::ManifestEntry,
@@ -1958,9 +2005,9 @@ async fn upload_manifest_entry(
     );
     let hash_path = local_path.clone();
     let expected_hash = entry.sha256.clone();
-    let actual_hash = tokio::task::spawn_blocking(move ||
-        crate::uploader::compute_file_sha256(&hash_path, None)
-    ).await??;
+    let actual_hash = compute_upload_file_sha256_cancellable(
+        hash_path, context.control.clone(),
+    ).await?;
     anyhow::ensure!(actual_hash == expected_hash, "上传前文件 SHA-256 已变化：{}", entry.path);
 
     let current_cloud = context.state.cloud_auth.snapshot(&context.settings.api_url);
