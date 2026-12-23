@@ -1655,11 +1655,16 @@ async fn update_upload_task_action(
             control.store(value, Ordering::Release);
         }
     }
+    let current_task = state.store.load_upload_tasks_by_ids(
+        &user.id, std::slice::from_ref(&source_id),
+    ).ok().and_then(|mut tasks| tasks.pop());
     if matches!(action, "pause" | "cancel") {
-        if let Err(error) = state.store.update_upload_record_status(
-            &user.id, &source_id, &task.upload_id, &next_status, "", "",
-        ) {
-            eprintln!("更新上传历史状态失败: {error}");
+        if let Some(task) = current_task.as_ref() {
+            if let Err(error) = state.store.update_upload_record_status(
+                &user.id, &source_id, &task.upload_id, &next_status, "", "",
+            ) {
+                eprintln!("更新上传历史状态失败: {error}");
+            }
         }
     }
     notify_upload_task(&state, &user.id, &source_id, UploadEventKind::Patch);
