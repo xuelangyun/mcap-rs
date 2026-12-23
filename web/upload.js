@@ -225,7 +225,9 @@
   }
 
   function batchEligible(item) {
-    return Boolean(item && item.file && !item.uploaded && !item.error && item.status === "pending");
+    if (!item || !item.file || item.uploaded || item.error || item.status !== "pending") return false;
+    const task = uploadTasks.get(String(item.id || "").split("\\\\").join("/"));
+    return !task || !["queued", "preparing", "authorizing", "uploading", "verifying", "completing", "completed", "paused"].includes(task.status);
   }
 
   function batchQueueForSnapshot() {
@@ -272,7 +274,7 @@
   function updateBatchStatus() {
     if (!el.batchStatus) return;
     const active = batchSlots.filter(slot => slot.item).length;
-    const remaining = batchQueue.filter(item => !batchSlots.some(slot => slot.item?.id === item.id)).length;
+    const remaining = batchQueue.filter(item => episodeTaskName(item) === batchTask && !batchSlots.some(slot => slot.item?.id === item.id)).length;
     el.batchStatus.textContent = batchTask
       ? "当前任务：" + batchTask + " · 播放槽 " + active + "/" + batchSlotCount + " · 当前任务待检 " + remaining
       : "当前批次已完成";
