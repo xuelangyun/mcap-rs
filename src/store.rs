@@ -851,6 +851,49 @@ impl Store {
         Ok(())
     }
 
+    /// Insert a queued upload task, or replace only a retryable terminal task.
+    /// The conditional UPSERT closes the check-then-write race in the HTTP enqueue path.
+    pub fn enqueue_upload_task(&self, task: &UploadTaskRecord) -> Result<bool> {
+        if task.owner_id.trim().is_empty() || task.source_id.trim().is_empty() {
+            anyhow::bail!("上传任务必须包含账号 ID 和数据 ID");
+        }
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let changed = connection.execute(
+            "INSERT INTO upload_tasks (
+                owner_id, source_id, episode_id, status, upload_id, prefix,
+                progress, transferred_bytes, total_bytes, speed_bytes_per_sec,
+                current_file, part_size, part_count, part_parallel,
+                error_message, recovery_note, retry_at_unix_ms, retry_count,
+                manual_retry_only, completed_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18, ?19, ?20, ?21
+             )
+             ON CONFLICT(owner_id, source_id) DO UPDATE SET
+                episode_id=excluded.episode_id, status=excluded.status,
+                upload_id=excluded.upload_id, prefix=excluded.prefix,
+                progress=excluded.progress, transferred_bytes=excluded.transferred_bytes,
+                total_bytes=excluded.total_bytes, speed_bytes_per_sec=excluded.speed_bytes_per_sec,
+                current_file=excluded.current_file, part_size=excluded.part_size,
+                part_count=excluded.part_count, part_parallel=excluded.part_parallel,
+                error_message=excluded.error_message, recovery_note=excluded.recovery_note,
+                retry_at_unix_ms=excluded.retry_at_unix_ms, retry_count=excluded.retry_count,
+                manual_retry_only=excluded.manual_retry_only, completed_at=excluded.completed_at,
+                updated_at=excluded.updated_at
+             WHERE upload_tasks.status IN ('error', 'cancelled')",
+            params![
+                task.owner_id.trim(), task.source_id.trim(), task.episode_id, task.status,
+                task.upload_id, task.prefix, task.progress, task.transferred_bytes,
+                task.total_bytes, task.speed_bytes_per_sec, task.current_file, task.part_size,
+                task.part_count, task.part_parallel, task.error_message, task.recovery_note,
+                task.retry_at_unix_ms, task.retry_count, if task.manual_retry_only { 1i64 } else { 0i64 },
+                task.completed_at, task.updated_at
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Change only the task status, preserving progress written by the active worker.
     pub fn control_upload_task_status(
         &self,
@@ -2208,6 +2251,63 @@ mod tests {
         assert_eq!(reopened.load_upload_tasks("account-a").unwrap(), vec![task.clone()]);
         assert!(reopened.delete_upload_task("account-a", "task/episode-1").unwrap());
         assert!(reopened.load_upload_tasks("account-a").unwrap().is_empty());
+    }
+
+    #[test]
+    fn enqueue_upload_task_never_overwrites_active_or_completed_states() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("upload-enqueue-guard.sqlite")).unwrap();
+        let mut task = UploadTaskRecord {
+            owner_id: "account-a".into(),
+            source_id: "task/episode-guard".into(),
+            episode_id: "episode-guard".into(),
+            status: "queued".into(),
+            progress: 0.25,
+            transferred_bytes: 25,
+            total_bytes: 100,
+            updated_at: "first".into(),
+            ..UploadTaskRecord::default()
+        };
+        assert!(store.enqueue_upload_task(&task).unwrap());
+
+        for status in [
+            "queued", "preparing", "authorizing", "uploading",
+            "verifying", "completing", "paused", "completed",
+        ] {
+            task.status = status.to_owned();
+            task.progress = 0.75;
+            task.transferred_bytes = 75;
+            task.updated_at = format!("preserve-{status}");
+            store.upsert_upload_task(&task).unwrap();
+
+            let mut replacement = task.clone();
+            replacement.status = "queued".into();
+            replacement.progress = 0.0;
+            replacement.transferred_bytes = 0;
+            replacement.updated_at = "replacement".into();
+            assert!(!store.enqueue_upload_task(&replacement).unwrap(), "{status}");
+
+            let saved = store.load_upload_tasks("account-a").unwrap().remove(0);
+            assert_eq!(saved.status, status);
+            assert_eq!(saved.progress, 0.75);
+            assert_eq!(saved.transferred_bytes, 75);
+            assert_eq!(saved.updated_at, format!("preserve-{status}"));
+        }
+
+        for status in ["error", "cancelled"] {
+            task.status = status.to_owned();
+            store.upsert_upload_task(&task).unwrap();
+            let mut retry = task.clone();
+            retry.status = "queued".into();
+            retry.progress = 0.0;
+            retry.transferred_bytes = 0;
+            retry.updated_at = format!("retry-{status}");
+            assert!(store.enqueue_upload_task(&retry).unwrap(), "{status}");
+            let saved = store.load_upload_tasks("account-a").unwrap().remove(0);
+            assert_eq!(saved.status, "queued");
+            assert_eq!(saved.progress, 0.0);
+            assert_eq!(saved.updated_at, format!("retry-{status}"));
+        }
     }
 
     #[test]
