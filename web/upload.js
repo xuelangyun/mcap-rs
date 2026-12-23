@@ -8,6 +8,7 @@
     batchQc: $("uploadBatchQcBtn"),
     undo: $("uploadQcUndoBtn"),
     taskVariation: $("uploadTaskVariationInput"),
+    taskVariationHistory: $("uploadTaskVariationHistory"),
     notice: $("uploadReviewNotice"),
     error: $("uploadReviewError"),
     count: $("uploadReviewCount"),
@@ -37,6 +38,99 @@
   const reviewStartedAt = new Map();
   const reviewUndoStack = [];
   const REVIEW_UNDO_LIMIT = 50;
+  const VARIATION_MEMORY_KEY = "mcap_rs_qc_variation_memory_v1";
+  const VARIATION_HISTORY_LIMIT = 100;
+  const VARIATION_TASK_LIMIT = 200;
+  let variationMemory = readVariationMemory();
+  let activeVariationTaskKey = "";
+
+  function normalizeVariationKey(value) {
+    const text = String(value || "").trim();
+    return (typeof text.normalize === "function" ? text.normalize("NFKC") : text).toLowerCase();
+  }
+
+  function readVariationMemory() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(VARIATION_MEMORY_KEY) || "{}");
+      const variations = Array.isArray(parsed.variations)
+        ? parsed.variations.map((value) => String(value || "").trim()).filter(Boolean).slice(0, VARIATION_HISTORY_LIMIT)
+        : [];
+      const lastByTask = {};
+      if (parsed.lastByTask && typeof parsed.lastByTask === "object") {
+        for (const [key, value] of Object.entries(parsed.lastByTask).slice(-VARIATION_TASK_LIMIT)) {
+          const text = String(value || "").trim();
+          if (key && text) lastByTask[key] = text;
+        }
+      }
+      return { variations, lastByTask };
+    } catch (_) {
+      return { variations: [], lastByTask: {} };
+    }
+  }
+
+  function writeVariationMemory() {
+    try {
+      localStorage.setItem(VARIATION_MEMORY_KEY, JSON.stringify(variationMemory));
+    } catch (_) {
+      // 浏览器隐私模式或存储配额不足时不影响质检。
+    }
+  }
+
+  function variationTaskKey(item) {
+    const directory = String(item?.directory || "").replace(/[\\/]+$/, "");
+    const index = Math.max(directory.lastIndexOf("/"), directory.lastIndexOf("\\"));
+    const taskDirectory = index >= 0 ? directory.slice(0, index) : directory;
+    return normalizeVariationKey(taskDirectory || item?.id || "");
+  }
+
+  function syncVariationTask(item) {
+    const key = variationTaskKey(item);
+    if (!key || key === activeVariationTaskKey) return;
+    activeVariationTaskKey = key;
+    if (el.taskVariation) el.taskVariation.value = variationMemory.lastByTask[key] || "";
+    if (el.taskVariationHistory) {
+      const seen = new Set();
+      const options = [];
+      const add = (raw) => {
+        const value = String(raw || "").trim();
+        const normalized = normalizeVariationKey(value);
+        if (!value || seen.has(normalized)) return;
+        seen.add(normalized);
+        const option = document.createElement("option");
+        option.value = value;
+        options.push(option);
+      };
+      add(variationMemory.lastByTask[key]);
+      for (const value of variationMemory.variations) add(value);
+      el.taskVariationHistory.replaceChildren(...options);
+    }
+  }
+
+  function rememberVariation(item, rawValue) {
+    const value = String(rawValue || "").trim();
+    if (!value) return;
+    const key = variationTaskKey(item);
+    const normalized = normalizeVariationKey(value);
+    const next = [value];
+    const seen = new Set([normalized]);
+    for (const previous of variationMemory.variations) {
+      const previousKey = normalizeVariationKey(previous);
+      if (!previousKey || seen.has(previousKey)) continue;
+      seen.add(previousKey);
+      next.push(previous);
+      if (next.length >= VARIATION_HISTORY_LIMIT) break;
+    }
+    const lastByTask = { ...variationMemory.lastByTask };
+    if (key) {
+      delete lastByTask[key];
+      lastByTask[key] = value;
+      const keys = Object.keys(lastByTask);
+      while (keys.length > VARIATION_TASK_LIMIT) delete lastByTask[keys.shift()];
+    }
+    variationMemory = { variations: next, lastByTask };
+    writeVariationMemory();
+    syncVariationTask(item);
+  }
 
   function showNotice(message) {
     el.notice.textContent = message || "";
@@ -553,6 +647,7 @@
 
   async function review(item, status) {
     if (busy || item.uploaded) return;
+    if (status === "pass") syncVariationTask(item);
     const variation = status === "pass" && el.taskVariation ? el.taskVariation.value.trim() : "";
     if (Array.from(variation).length > 2048) {
       showError("任务变化说明不能超过 2048 个字符。");
@@ -579,6 +674,7 @@
             }
       );
       snapshot = data.snapshot;
+      if (status === "pass" && variation) rememberVariation(item, variation);
       reviewStartedAt.delete(item.id);
       if (batchQcActive && (status === "pass" || status === "fail")) {
         reviewUndoStack.push({ id: item.id, root: item.root, status });
