@@ -1160,11 +1160,41 @@ async fn execute_upload_task(
         cloud_auth::UploadStatusRequest { sources: vec![cloud_auth::UploadStatusSource {
             source_id: task.source_id.clone(),
             identity: cloud_auth::RecordingIdentity {
-                final_file: identity.final_file, size: identity.size as i64,
-                mtime_ms: identity.mtime_ms, record_sha256: identity.record_sha256,
+                final_file: identity.final_file.clone(), size: identity.size as i64,
+                mtime_ms: identity.mtime_ms, record_sha256: identity.record_sha256.clone(),
             },
         }] },
     ).await?;
+    if let Some(confirmed) = status.uploads.iter().find(|upload|
+        upload.source_id.replace('\\', "/") == task.source_id
+    ) {
+        anyhow::ensure!(
+            confirmed.identity.final_file == identity.final_file
+                && confirmed.identity.size == identity.size as i64
+                && (confirmed.identity.mtime_ms - identity.mtime_ms).abs() < 1.0
+                && confirmed.identity.record_sha256 == identity.record_sha256,
+            "云端已完成记录与当前本地数据指纹不一致，拒绝补写上传回执"
+        );
+        let receipt = crate::uploader::write_upload_receipt(
+            &directory, Path::new(&row.file), &confirmed.upload_id,
+            &confirmed.prefix, &confirmed.completed_at,
+        )?;
+        task.status = "completed".to_owned();
+        task.upload_id = confirmed.upload_id.clone();
+        task.prefix = confirmed.prefix.clone();
+        task.progress = 1.0;
+        task.transferred_bytes = total_bytes;
+        task.completed_at = receipt.completed_at;
+        task.error_message.clear();
+        task.retry_at_unix_ms = 0;
+        task.updated_at = chrono::Utc::now().to_rfc3339();
+        if state.store.update_upload_task_if_status(&task, "preparing")? {
+            notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
+            append_upload_log(&state, &task.owner_id,
+                format!("云端已确认上传完成，已恢复本地回执：{}", task.source_id));
+        }
+        return Ok(());
+    }
     let review = status.reviews.iter().find(|review|
         review.user_id == user.id
             && cloud_review_matches_episode(review, &review.id, &task.source_id, &row.uuid)
