@@ -83,7 +83,7 @@
   function render() {
     const rows = snapshot && Array.isArray(snapshot.episodes) ? snapshot.episodes : [];
     if (el.undo) {
-      el.undo.disabled = busy || reviewUndoStack.length === 0;
+      el.undo.disabled = busy || !batchQcActive || reviewUndoStack.length === 0;
       el.undo.textContent = reviewUndoStack.length ? "撤销上一条 (" + reviewUndoStack.length + ")" : "撤销上一条";
     }
     const warningCount = snapshot && Array.isArray(snapshot.warnings) ? snapshot.warnings.length : 0;
@@ -473,6 +473,7 @@
     el.scan.textContent = "正在扫描…";
     try {
       snapshot = await request("/api/upload/library/scan", { path: root });
+      reviewUndoStack.length = 0;
       showNotice("扫描完成：" + (snapshot.episodes || []).length.toLocaleString() + " 条数据。");
       render();
     } catch (error) {
@@ -492,6 +493,7 @@
     try {
       await request("/api/upload/qc/session", { active: next });
       batchQcActive = next;
+      if (!next) reviewUndoStack.length = 0;
       el.batchQc.textContent = next ? "退出批量质检模式" : "进入批量质检模式";
       el.batchQc.setAttribute("aria-pressed", String(next));
       showNotice(next
@@ -514,7 +516,7 @@
   }
 
   async function undoLastReview() {
-    if (busy || reviewUndoStack.length === 0) return;
+    if (busy || !batchQcActive || reviewUndoStack.length === 0) return;
     const last = reviewUndoStack[reviewUndoStack.length - 1];
     busy = true;
     render();
@@ -544,7 +546,7 @@
     if (!(event.key === "z" || event.key === "Z") || event.altKey || event.ctrlKey || event.metaKey) return;
     const target = event.target;
     if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
-    if (event.repeat || busy || reviewUndoStack.length === 0) return;
+    if (event.repeat || busy || !batchQcActive || reviewUndoStack.length === 0) return;
     event.preventDefault();
     void undoLastReview();
   });
@@ -578,7 +580,7 @@
       );
       snapshot = data.snapshot;
       reviewStartedAt.delete(item.id);
-      if (status === "pass" || status === "fail") {
+      if (batchQcActive && (status === "pass" || status === "fail")) {
         reviewUndoStack.push({ id: item.id, root: item.root, status });
         if (reviewUndoStack.length > REVIEW_UNDO_LIMIT) reviewUndoStack.shift();
       }
