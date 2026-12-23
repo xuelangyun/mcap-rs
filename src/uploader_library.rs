@@ -606,7 +606,12 @@ pub fn save_manual_review_metadata(
             "supplier": supplier
         }));
     }
-    meta.entry("task_variation").or_insert_with(|| Value::String(String::new()));
+    if status == "pass" {
+        // Go uploader clears an offline task variation when a row is explicitly passed.
+        meta.insert("task_variation".into(), Value::String(String::new()));
+    } else {
+        meta.entry("task_variation").or_insert_with(|| Value::String(String::new()));
+    }
     meta.entry("collection_items").or_insert_with(|| Value::Array(Vec::new()));
     if !start_time_unix.is_empty() && !end_time_unix.is_empty() {
         meta.insert("start_time_unix".into(), Value::String(start_time_unix.to_owned()));
@@ -616,17 +621,25 @@ pub fn save_manual_review_metadata(
         }
     }
 
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let now_dt = chrono::Utc::now();
+    let now = now_dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let requested_started = started_at
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.to_utc().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true));
-    let started = requested_started
-        .or_else(|| qc.get("inspection_started_at").and_then(Value::as_str)
-            .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
-            .map(str::to_owned))
-        .unwrap_or_else(|| now.clone());
+        .map(|value| value.to_utc());
+    let previous_started = qc.get("inspection_started_at")
+        .and_then(Value::as_str)
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.to_utc());
+    let candidate_started = requested_started.or(previous_started);
+    // Go parity: a missing, malformed, future, or sub-second inspection start
+    // must not produce a zero-second review when the cloud computes duration.
+    let started_dt = match candidate_started {
+        Some(value) if now_dt.signed_duration_since(value) >= chrono::Duration::seconds(1) => value,
+        _ => now_dt - chrono::Duration::seconds(1),
+    };
+    let started = started_dt.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
     qc.remove("acceptance_method");
     qc.insert("schema_version".into(), Value::String("1.0.0".into()));
     qc.insert("episode_uuid".into(), Value::String(episode_id.to_owned()));
@@ -1049,6 +1062,40 @@ mod tests {
         assert_eq!(qc["inspector"]["id"], "user-1");
         assert_eq!(qc["incomplete_fields"], serde_json::json!(["task"]));
         assert!(!temp.path().join(METADATA_JOURNAL).exists());
+    }
+
+    #[test]
+    fn manual_review_avoids_zero_second_inspection_duration() {
+        let temp = tempfile::tempdir().unwrap();
+        save_manual_review_metadata(
+            None,
+            temp.path(), "episode-zero", "task/episode-zero/record.FIN.mcap",
+            Some("2026-12-21T10:00:00Z"),
+            "pass", None, None, "site_001", "op02", "user-1", "inspector", "supplier",
+            "", "", 0.0,
+        ).unwrap();
+        let qc: serde_json::Value = serde_json::from_slice(
+            &fs::read(temp.path().join("qc_record.json")).unwrap()
+        ).unwrap();
+        let started = chrono::DateTime::parse_from_rfc3339(qc["inspection_started_at"].as_str().unwrap()).unwrap();
+        let ended = chrono::DateTime::parse_from_rfc3339(qc["inspection_ended_at"].as_str().unwrap()).unwrap();
+        assert!(ended.signed_duration_since(started) >= chrono::Duration::seconds(1));
+    }
+
+    #[test]
+    fn passing_review_clears_existing_task_variation() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("meta.json"), br#"{ "task_variation": "offline-variant" }"#).unwrap();
+        save_manual_review_metadata(
+            None,
+            temp.path(), "episode-variation", "task/episode-variation/record.FIN.mcap",
+            None, "pass", None, None, "", "", "user-1", "inspector", "supplier",
+            "", "", 0.0,
+        ).unwrap();
+        let meta: serde_json::Value = serde_json::from_slice(
+            &fs::read(temp.path().join("meta.json")).unwrap()
+        ).unwrap();
+        assert_eq!(meta["task_variation"], "");
     }
 
     #[test]
