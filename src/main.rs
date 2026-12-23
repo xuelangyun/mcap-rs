@@ -1296,8 +1296,7 @@ async fn execute_upload_task(
             &directory, Path::new(&row.file), &auth.upload_id, &auth.prefix, &auth.completed_at,
         )?;
         state.store.mark_episode_uploaded(&row.uuid)?;
-        state.store.mark_episode_uploaded(&row.uuid)?;
-    task.status = "completed".to_owned();
+        task.status = "completed".to_owned();
         task.upload_id = auth.upload_id;
         task.prefix = auth.prefix;
         task.progress = 1.0;
