@@ -175,8 +175,48 @@
     return btn;
   }
 
+  function episodeTaskName(item) {
+    const task = String(item?.task || "").trim();
+    if (task) return task;
+    const id = String(item?.id || "");
+    const slash = id.indexOf("/");
+    return slash > 0 ? id.slice(0, slash) : "";
+  }
+
+  function episodeTimeKey(item) {
+    const source = String(item?.relativeDirectory || item?.id || "");
+    const leaf = source.split(/[\\/]/).filter(Boolean).pop() || "";
+    const match = /^(\\d{4})(\\d{2})(\\d{2})_(\\d{2})(\\d{2})(\\d{2})(?:_(\\d{3}))?/.exec(leaf);
+    return match ? match.slice(1, 7).join("") + (match[7] || "000") : "";
+  }
+
+  function compareEpisodeTime(a, b) {
+    const ta = episodeTimeKey(a);
+    const tb = episodeTimeKey(b);
+    if (ta && tb && ta !== tb) return ta.localeCompare(tb);
+    if (ta && !tb) return -1;
+    if (!ta && tb) return 1;
+    return String(a?.id || "").localeCompare(String(b?.id || ""));
+  }
+
+  function sortEpisodesByTask(episodes) {
+    const groups = new Map();
+    for (const item of episodes) {
+      const task = episodeTaskName(item);
+      if (!groups.has(task)) groups.set(task, []);
+      groups.get(task).push(item);
+    }
+    const ordered = Array.from(groups, ([task, items]) => ({
+      task,
+      items: items.sort(compareEpisodeTime)
+    }));
+    ordered.sort((a, b) => compareEpisodeTime(a.items[0], b.items[0]) || a.task.localeCompare(b.task));
+    return ordered.flatMap((group) => group.items);
+  }
+
   function render() {
     const rows = snapshot && Array.isArray(snapshot.episodes) ? snapshot.episodes : [];
+    const displayRows = batchQcActive ? sortEpisodesByTask(rows) : rows;
     if (el.undo) {
       el.undo.disabled = busy || !batchQcActive || reviewUndoStack.length === 0;
       el.undo.textContent = reviewUndoStack.length ? "撤销上一条 (" + reviewUndoStack.length + ")" : "撤销上一条";
@@ -205,7 +245,7 @@
     thead.append(head);
     table.append(thead);
     const tbody = document.createElement("tbody");
-    for (const item of rows) {
+    for (const item of displayRows) {
       const tr = document.createElement("tr");
       const identity = cell(tr, item.id, "mono");
       identity.title = item.directory || "";
