@@ -1367,6 +1367,13 @@ async fn execute_upload_task(
         }
     };
 
+    if auth.status != "complete" {
+        persist_upload_history(
+            state, &task, &row, &auth, &review.id, &manifest, &meta_json,
+            &qc_record_json, "authorized", None, "", &upload_started_at,
+        )?;
+    }
+
     if auth.status == "complete" {
         if control.load(Ordering::Acquire) != 0 { return Ok(()); }
         let receipt = crate::uploader::write_upload_receipt(
