@@ -262,8 +262,9 @@
       slot.video.load();
     }
     if (slot.image) slot.image.removeAttribute("src");
-    slot.card?.remove();
     slot.item = null;
+    slot.status.textContent = "等待数据";
+    slot.title.textContent = "槽位 " + (slot.index + 1);
   }
 
   function createBatchSlot(index) {
@@ -387,7 +388,6 @@
     const item = slot.item;
     if (!item || busy) return;
     if (status === "skip") {
-      batchQueue.push(item);
       stopBatchSlot(slot);
       refillBatchSlot(slot);
       updateBatchStatus();
@@ -437,6 +437,7 @@
     batchSessionToken++;
     batchQueue = batchQueueForSnapshot();
     batchSlots.forEach(stopBatchSlot);
+    for (const slot of batchSlots) slot.card?.remove();
     batchSlots = [];
     batchTask = "";
     batchSlotCount = Math.max(1, Math.min(4, Number(el.batchSlots?.value) || 4));
@@ -459,7 +460,10 @@
 
   function closeBatchQc() {
     batchSessionToken++;
-    for (const slot of batchSlots) stopBatchSlot(slot);
+    for (const slot of batchSlots) {
+      stopBatchSlot(slot);
+      slot.card?.remove();
+    }
     batchSlots = [];
     batchQueue = [];
     batchTask = "";
