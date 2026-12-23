@@ -93,7 +93,7 @@ async fn acquire_upload_buffer(bytes: u64) -> Result<tokio::sync::OwnedSemaphore
         .context("等待 OSS 上传缓冲区配额失败")
 }
 
-const CHECKPOINT_VERSION: u32 = 1;
+const CHECKPOINT_VERSION: u32 = 2;
 const CHECKPOINT_SUFFIX: &str = ".oss-upload.json";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,9 +114,14 @@ pub struct UploadCheckpoint {
     pub bucket: String,
     pub object_key: String,
     pub upload_id: String,
+    pub source_sha256: String,
     pub part_size: u64,
     #[serde(default)]
     pub completed_parts: BTreeMap<u32, CompletedPart>,
+}
+
+fn is_valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 impl UploadCheckpoint {
@@ -125,11 +130,13 @@ impl UploadCheckpoint {
         bucket: &str,
         object_key: &str,
         upload_id: &str,
+        source_sha256: &str,
         part_size: u64,
     ) -> Result<Self> {
         if bucket.trim().is_empty()
             || object_key.trim().is_empty()
             || upload_id.trim().is_empty()
+            || !is_valid_sha256(source_sha256)
             || part_size == 0
         {
             bail!("OSS checkpoint 参数不完整");
@@ -154,6 +161,7 @@ impl UploadCheckpoint {
             bucket: bucket.to_owned(),
             object_key: object_key.to_owned(),
             upload_id: upload_id.to_owned(),
+            source_sha256: source_sha256.trim().to_ascii_lowercase(),
             part_size,
             completed_parts: BTreeMap::new(),
         })
@@ -165,6 +173,7 @@ impl UploadCheckpoint {
         local_path: &Path,
         bucket: &str,
         object_key: &str,
+        source_sha256: &str,
         part_size: u64,
     ) -> Result<()> {
         if self.version != CHECKPOINT_VERSION {
@@ -184,6 +193,8 @@ impl UploadCheckpoint {
             || self.modified_ns != modified_ns
             || self.bucket != bucket
             || self.object_key != object_key
+            || !is_valid_sha256(source_sha256)
+            || self.source_sha256 != source_sha256.trim().to_ascii_lowercase()
             || self.part_size != part_size
             || self.upload_id.trim().is_empty()
         {
@@ -340,7 +351,7 @@ mod tests {
         let source = temp.path().join("record.mcap");
         fs::write(&source, vec![7_u8; 10]).unwrap();
         let mut checkpoint =
-            UploadCheckpoint::new(&source, "bucket", "prefix/record.mcap", "upload-1", 4)
+            UploadCheckpoint::new(&source, "bucket", "prefix/record.mcap", "upload-1", &"a".repeat(64), 4)
                 .unwrap();
         checkpoint.record_part(1, "\"etag-1\"", 4).unwrap();
         checkpoint.record_part(2, "\"etag-2\"", 4).unwrap();
@@ -353,9 +364,10 @@ mod tests {
         let loaded = load_checkpoint(&path).unwrap();
         assert_eq!(loaded, checkpoint);
         loaded
-            .validate(&source, "bucket", "prefix/record.mcap", 4)
+            .validate(&source, "bucket", "prefix/record.mcap", &"a".repeat(64), 4)
             .unwrap();
-        assert!(loaded.validate(&source, "other-bucket", "prefix/record.mcap", 4).is_err());
+        assert!(loaded.validate(&source, "other-bucket", "prefix/record.mcap", &"a".repeat(64), 4).is_err());
+        assert!(loaded.validate(&source, "bucket", "prefix/record.mcap", &"b".repeat(64), 4).is_err());
     }
 
     #[test]
@@ -364,7 +376,7 @@ mod tests {
         let source = temp.path().join("record.mcap");
         fs::write(&source, vec![1_u8; 10]).unwrap();
         let mut checkpoint =
-            UploadCheckpoint::new(&source, "bucket", "key", "upload-1", 4).unwrap();
+            UploadCheckpoint::new(&source, "bucket", "key", "upload-1", &"a".repeat(64), 4).unwrap();
         checkpoint.record_part(2, "etag-2", 4).unwrap();
         assert_eq!(checkpoint.contiguous_bytes(), 0);
         assert!(checkpoint.validate_parts().is_ok());
@@ -380,7 +392,7 @@ mod tests {
         let source = temp.path().join("record.mcap");
         fs::write(&source, vec![1_u8; 10]).unwrap();
         let mut checkpoint =
-            UploadCheckpoint::new(&source, "bucket", "key", "upload-1", 4).unwrap();
+            UploadCheckpoint::new(&source, "bucket", "key", "upload-1", &"a".repeat(64), 4).unwrap();
         checkpoint.record_part(1, "etag-1", 4).unwrap();
         checkpoint.record_part(2, "etag-2", 4).unwrap();
         checkpoint.record_part(3, "etag-3", 2).unwrap();
@@ -418,7 +430,7 @@ mod tests {
         let source = temp.path().join("record.mcap");
         fs::write(&source, b"data").unwrap();
         let mut checkpoint =
-            UploadCheckpoint::new(&source, "bucket", "key", "upload-1", 4).unwrap();
+            UploadCheckpoint::new(&source, "bucket", "key", "upload-1", &"a".repeat(64), 4).unwrap();
         checkpoint.part_size = 0;
         assert!(checkpoint.validate_parts().is_err());
 
@@ -434,9 +446,9 @@ mod tests {
         let source = temp.path().join("record.mcap");
         fs::write(&source, b"before").unwrap();
         let checkpoint =
-            UploadCheckpoint::new(&source, "bucket", "key", "upload-1", 4).unwrap();
+            UploadCheckpoint::new(&source, "bucket", "key", "upload-1", &"a".repeat(64), 4).unwrap();
         fs::write(&source, b"changed size").unwrap();
-        assert!(checkpoint.validate(&source, "bucket", "key", 4).is_err());
+        assert!(checkpoint.validate(&source, "bucket", "key", &"a".repeat(64), 4).is_err());
     }
 }
 
@@ -825,7 +837,7 @@ impl OssTransferClient {
             .with_context(|| format!("创建 OSS checkpoint 目录失败: {}", checkpoint_dir.display()))?;
         let mut checkpoint = if checkpoint_file.exists() {
             let loaded = load_checkpoint(&checkpoint_file)?;
-            loaded.validate(local_path, &self.bucket, key, plan.part_size)?;
+            loaded.validate(local_path, &self.bucket, key, sha256, plan.part_size)?;
             loaded
         } else {
             let upload_id = self.initiate_multipart(key, sha256).await?;
@@ -834,6 +846,7 @@ impl OssTransferClient {
                 &self.bucket,
                 key,
                 &upload_id,
+                sha256,
                 plan.part_size,
             )?;
             save_checkpoint(&checkpoint_file, &created)?;
@@ -853,6 +866,7 @@ impl OssTransferClient {
                     &self.bucket,
                     key,
                     &upload_id,
+                    sha256,
                     plan.part_size,
                 )?;
                 save_checkpoint(&checkpoint_file, &checkpoint)?;
