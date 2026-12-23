@@ -87,6 +87,8 @@
   }
 
   function variationTaskKey(item) {
+    const task = String(item?.task || "").trim();
+    if (task) return normalizeVariationKey(task);
     const directory = String(item?.directory || "").replace(/[\\/]+$/, "");
     const index = Math.max(directory.lastIndexOf("/"), directory.lastIndexOf("\\"));
     const taskDirectory = index >= 0 ? directory.slice(0, index) : directory;
