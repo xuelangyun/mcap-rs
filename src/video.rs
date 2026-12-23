@@ -15,9 +15,11 @@ use std::{
     process::Stdio,
     path::Path,
     process::Command,
-    sync::{Arc, Condvar, Mutex, OnceLock},
     collections::{HashSet, VecDeque},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+    },
     time::{Duration, UNIX_EPOCH},
 };
 use muxide::api::{MuxerBuilder, VideoCodec};
