@@ -2582,3 +2582,25 @@ th[aria-sort="descending"] .sort-indicator::after {
   overflow-wrap: anywhere;
 }
 .upload-log-line { padding: 0.08rem 0; }
+
+.upload-variation-control {
+  display: grid;
+  grid-template-columns: auto minmax(240px, 1fr);
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+.upload-variation-control label {
+  color: var(--muted, #64748b);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+.upload-variation-control input {
+  min-width: 0;
+  width: 100%;
+}
+@media (max-width: 640px) {
+  .upload-variation-control {
+    grid-template-columns: 1fr;
+  }
+}
