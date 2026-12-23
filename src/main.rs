@@ -1234,6 +1234,25 @@ async fn execute_upload_task(
             &confirmed.prefix, &confirmed.completed_at,
         )?;
         state.store.save_upload_receipt(&row.uuid, &receipt)?;
+        let meta_path = crate::uploader::validate_upload_path(&directory, "meta.json")?;
+        let meta_json = tokio::fs::read_to_string(&meta_path).await.unwrap_or_default();
+        let qc_record_path = crate::uploader::validate_upload_path(&directory, "qc_record.json")?;
+        let qc_record_json = tokio::fs::read_to_string(&qc_record_path).await.unwrap_or_default();
+        let confirmed_auth = cloud_auth::UploadAuthorizeResponse {
+            status: "complete".to_owned(),
+            upload_id: confirmed.upload_id.clone(),
+            bucket: String::new(),
+            region: String::new(),
+            endpoint: String::new(),
+            prefix: confirmed.prefix.clone(),
+            resumed: true,
+            completed_at: confirmed.completed_at.clone(),
+            credentials: None,
+        };
+        persist_upload_history(
+            state, &task, &row, &confirmed_auth, "", &manifest, &meta_json,
+            &qc_record_json, "completed", Some(&receipt), "", "",
+        )?;
         task.status = "completed".to_owned();
         task.upload_id = confirmed.upload_id.clone();
         task.prefix = confirmed.prefix.clone();
