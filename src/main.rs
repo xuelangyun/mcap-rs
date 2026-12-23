@@ -1196,10 +1196,9 @@ async fn execute_upload_task(
                 &directory, &recovery_meta, &expected_meta, &review.id, &recovery_fields,
             )?;
 
-            let repaired_manifest = tokio::task::spawn_blocking({
-                let directory = directory.clone();
-                move || crate::uploader::create_manifest(&directory, None)
-            }).await??;
+            let repaired_manifest = create_upload_manifest_cancellable(
+                directory.clone(), control.clone(),
+            ).await?;
             crate::uploader::validate_upload_manifest(&repaired_manifest)?;
             anyhow::ensure!(
                 crate::uploader::manifest_equal_ignoring_meta(&manifest, &repaired_manifest),
@@ -1387,10 +1386,9 @@ async fn execute_upload_task(
     ).await;
 
     if control.load(Ordering::Acquire) != 0 { return Ok(()); }
-    let after_directory = directory.clone();
-    let after_manifest = tokio::task::spawn_blocking(move ||
-        crate::uploader::create_manifest(&after_directory, None)
-    ).await??;
+    let after_manifest = create_upload_manifest_cancellable(
+        directory.clone(), control.clone(),
+    ).await?;
     anyhow::ensure!(crate::uploader::manifest_equal(&manifest, &after_manifest),
         "上传期间目录发生变化，云端不会确认完成，请重新质检");
     task.status = "verifying".to_owned();
