@@ -1580,6 +1580,17 @@ mod tests {
     }
 
     #[test]
+    fn video_cache_key_normalizes_relative_segments() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("episode.mcap");
+        std::fs::write(&file, b"mcap").unwrap();
+        let alias = directory.path().join(".").join("episode.mcap");
+        let first = video_cache_key(file.to_str().unwrap(), "/cam_arm_l/color/video", "").unwrap();
+        let second = video_cache_key(alias.to_str().unwrap(), "/cam_arm_l/color/video", "").unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
     fn video_cache_budget_matches_go_memory_policy() {
         let mib = 1024 * 1024;
         let gib = 1024 * mib;
