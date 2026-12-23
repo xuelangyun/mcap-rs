@@ -245,6 +245,30 @@
     return ordered.flatMap(group => group.items);
   }
 
+  let batchPrefetchController = null;
+
+  function scheduleBatchPrefetch() {
+    if (!el.batchDialog?.open || batchQueue.length === 0) return;
+    const sameTask = batchQueue.filter(item => episodeTaskName(item) === batchTask);
+    const target = sameTask.length ? sameTask : batchQueue.filter(item => episodeTaskName(item) === episodeTaskName(batchQueue[0]));
+    const files = target.slice(0, 2).map(item => item.file).filter(Boolean);
+    if (!files.length) return;
+    batchPrefetchController?.abort();
+    const controller = new AbortController();
+    batchPrefetchController = controller;
+    const probe = document.createElement("video");
+    const canPlayH265 = Boolean(
+      probe.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') ||
+      probe.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"')
+    );
+    fetch("/api/video/prefetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "application/json" },
+      body: JSON.stringify({ files, transcode: canPlayH265 ? "" : "h264" }),
+      signal: controller.signal
+    }).catch(() => {});
+  }
+
   function updateBatchStatus() {
     if (!el.batchStatus) return;
     const active = batchSlots.filter(slot => slot.item).length;
@@ -309,6 +333,7 @@
   async function playBatchSlot(slot, item) {
     stopBatchSlot(slot);
     slot.item = item;
+    if (!reviewStartedAt.has(item.id)) reviewStartedAt.set(item.id, new Date().toISOString());
     const token = ++slot.token;
     slot.title.textContent = item.id;
     slot.status.textContent = "正在探测左眼视频…";
@@ -426,8 +451,9 @@
     } finally {
       busy = false;
       for (const current of batchSlots) for (const button of [current.pass, current.fail, current.skip]) button.disabled = !current.item;
-      refillBatchSlot(slot);
+      if (!slot.item) refillBatchSlot(slot);
       updateBatchStatus();
+      scheduleBatchPrefetch();
       render();
     }
   }
@@ -456,10 +482,13 @@
     }
     el.batchDialog.showModal();
     updateBatchStatus();
+    scheduleBatchPrefetch();
   }
 
   function closeBatchQc() {
     batchSessionToken++;
+    batchPrefetchController?.abort();
+    batchPrefetchController = null;
     for (const slot of batchSlots) {
       stopBatchSlot(slot);
       slot.card?.remove();
