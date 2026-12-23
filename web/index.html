@@ -122,6 +122,11 @@
           <button type="button" id="uploadScanBtn" class="btn btn-primary btn-sm">扫描目录</button>
           <button type="button" id="uploadBatchQcBtn" class="btn btn-secondary btn-sm" aria-pressed="false">进入批量质检模式</button>
           <button type="button" id="uploadQcUndoBtn" class="btn btn-secondary btn-sm" disabled>撤销上一条 (0)</button>
+          <label class="upload-batch-slots-label" for="uploadBatchSlots">并行路数</label>
+          <select id="uploadBatchSlots" class="upload-batch-slots">
+            <option value="1">1 路</option><option value="2">2 路</option><option value="3">3 路</option><option value="4" selected>4 路</option>
+          </select>
+          <button type="button" id="uploadBatchOpenBtn" class="btn btn-primary btn-sm" disabled>打开批量播放器</button>
         </div>
         <div class="upload-variation-control">
           <label for="uploadTaskVariationInput">任务变化说明（可选）</label>
@@ -452,6 +457,16 @@
         <span id="scheduleRuleCount" class="muted-text">0 条规则</span>
         <button type="button" id="scheduleSaveBtn" class="btn btn-primary btn-sm">保存规则</button>
       </footer>
+    </div>
+  </dialog>
+
+  <dialog id="uploadBatchQcDialog" class="upload-batch-dialog" aria-labelledby="uploadBatchQcTitle">
+    <div class="upload-batch-shell">
+      <header class="dialog-header">
+        <div><h2 id="uploadBatchQcTitle">批量视频质检</h2><p id="uploadBatchQcStatus" class="muted-text">等待加载</p></div>
+        <form method="dialog"><button type="submit" class="btn btn-ghost btn-sm">关闭</button></form>
+      </header>
+      <div id="uploadBatchQcGrid" class="upload-batch-grid"></div>
     </div>
   </dialog>
 
