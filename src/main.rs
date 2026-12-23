@@ -987,29 +987,42 @@ async fn upload_worker_loop(state: StateData) {
             if matches!(task.status.as_str(), "preparing" | "authorizing" | "uploading" | "verifying" | "completing") {
                 // No worker survives a process restart. Resume these durable tasks
                 // through cloud authorization and OSS checkpoint reconciliation.
+                // The expected-status predicate prevents a concurrent user pause
+                // or cancel from being overwritten by this stale scheduler snapshot.
+                let expected_status = task.status.clone();
                 task.status = "queued".to_owned();
                 task.error_message.clear();
                 task.updated_at = chrono::Utc::now().to_rfc3339();
-                if let Err(error) = state.store.upsert_upload_task(&task) {
-                    eprintln!("恢复上传任务状态失败: {error}");
-                    continue;
+                match state.store.update_upload_task_if_status(&task, &expected_status) {
+                    Ok(true) => {
+                        notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
+                    }
+                    Ok(false) => continue,
+                    Err(error) => {
+                        eprintln!("恢复上传任务状态失败: {error}");
+                        continue;
+                    }
                 }
-                notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
             } else if task.status == "error"
                 && !task.manual_retry_only
                 && (task.retry_at_unix_ms == 0 || task.retry_at_unix_ms <= now_ms)
             {
-                // A due retry is promoted atomically through the persisted task
-                // record. The retry counter is retained for exponential backoff.
+                // A due retry is promoted only if the persisted state is still
+                // the same error snapshot; a concurrent user action wins.
                 task.status = "queued".to_owned();
                 task.retry_at_unix_ms = 0;
                 task.error_message.clear();
                 task.updated_at = chrono::Utc::now().to_rfc3339();
-                if let Err(error) = state.store.upsert_upload_task(&task) {
-                    eprintln!("恢复自动重试任务失败: {error}");
-                    continue;
+                match state.store.update_upload_task_if_status(&task, "error") {
+                    Ok(true) => {
+                        notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
+                    }
+                    Ok(false) => continue,
+                    Err(error) => {
+                        eprintln!("恢复自动重试任务失败: {error}");
+                        continue;
+                    }
                 }
-                notify_upload_task(&state, &task.owner_id, &task.source_id, UploadEventKind::Patch);
             }
             if task.status == "queued" && queued.len() < available_slots {
                 queued.push(task);
