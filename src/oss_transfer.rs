@@ -962,7 +962,7 @@ impl OssTransferClient {
         }
 
         let final_checkpoint = checkpoint.lock().await.clone();
-        final_checkpoint.validate(local_path, &self.bucket, key, plan.part_size)?;
+        final_checkpoint.validate(local_path, &self.bucket, key, sha256, plan.part_size)?;
         final_checkpoint.validate_parts()?;
         if final_checkpoint.contiguous_bytes() != file_size
             || final_checkpoint.completed_parts.len() != plan.part_count as usize
