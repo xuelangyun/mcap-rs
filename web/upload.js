@@ -6,6 +6,7 @@
     root: $("uploadRootInput"),
     scan: $("uploadScanBtn"),
     batchQc: $("uploadBatchQcBtn"),
+    taskVariation: $("uploadTaskVariationInput"),
     notice: $("uploadReviewNotice"),
     error: $("uploadReviewError"),
     count: $("uploadReviewCount"),
@@ -521,7 +522,10 @@
               id: item.id,
               status,
               startedAt: reviewStartedAt.get(item.id) || new Date().toISOString(),
-              autoUpload: batchQcActive
+              autoUpload: batchQcActive,
+              ...(status === "pass" && el.taskVariation && el.taskVariation.value.trim()
+                ? { taskVariation: el.taskVariation.value.trim() }
+                : {})
             }
       );
       snapshot = data.snapshot;
