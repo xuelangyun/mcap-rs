@@ -179,7 +179,12 @@ pub async fn prefetch(Json(request): Json<PrefetchRequest>) -> Response {
     if files.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(ApiError { error: "缺少预加载文件".into() })).into_response();
     }
-    let transcode = request.transcode.unwrap_or_default();
+    let requested_transcode = request.transcode.unwrap_or_default();
+    let transcode = if requested_transcode.eq_ignore_ascii_case("h264") && !detect_ffmpeg() {
+        String::new()
+    } else {
+        requested_transcode
+    };
     let result = tokio::task::spawn_blocking(move || {
         let mut completed = 0usize;
         for path in files {
