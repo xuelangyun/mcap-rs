@@ -17,6 +17,7 @@ use std::{
     process::Command,
     sync::{Arc, Condvar, Mutex, OnceLock},
     collections::{HashSet, VecDeque},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, UNIX_EPOCH},
 };
 use muxide::api::{MuxerBuilder, VideoCodec};
@@ -25,6 +26,7 @@ const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PROTO_DEPTH: usize = 4;
 const MAX_VIDEO_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_VIDEO_CACHE_ENTRY: u64 = 256 * 1024 * 1024;
+static PREFETCH_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Deserialize)]
 pub struct VideoQuery {
@@ -179,31 +181,40 @@ pub async fn prefetch(Json(request): Json<PrefetchRequest>) -> Response {
     if files.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(ApiError { error: "缺少预加载文件".into() })).into_response();
     }
+    let accepted = files.len();
     let requested_transcode = request.transcode.unwrap_or_default();
     let transcode = if requested_transcode.eq_ignore_ascii_case("h264") && !detect_ffmpeg() {
         String::new()
     } else {
         requested_transcode
     };
-    let result = tokio::task::spawn_blocking(move || {
-        let mut completed = 0usize;
-        for path in files {
-            get_cached_video_mp4(&path, "/cam_arm_l/color/video", &transcode)?;
-            completed += 1;
-        }
-        Ok::<usize, anyhow::Error>(completed)
-    }).await;
-    match result {
-        Ok(Ok(count)) => Json(serde_json::json!({ "accepted": true, "completed": count })).into_response(),
-        Ok(Err(error)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(ApiError { error: error.to_string() }),
-        ).into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError { error: error.to_string() }),
-        ).into_response(),
-    }
+    let generation = PREFETCH_GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let _worker = tokio::task::spawn_blocking(move || {
+        let queue = Arc::new(Mutex::new(VecDeque::from(files)));
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let queue = Arc::clone(&queue);
+                let transcode = transcode.clone();
+                scope.spawn(move || loop {
+                    if PREFETCH_GENERATION.load(Ordering::Acquire) != generation {
+                        break;
+                    }
+                    let next = queue.lock().ok().and_then(|mut items| items.pop_front());
+                    let Some(path) = next else { break; };
+                    let _ = get_cached_video_mp4(&path, "/cam_arm_l/color/video", &transcode);
+                });
+            }
+        });
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "accepted": accepted })),
+    ).into_response()
+}
+
+pub async fn cancel_prefetch() -> Response {
+    PREFETCH_GENERATION.fetch_add(1, Ordering::AcqRel);
+    Json(serde_json::json!({ "cancelled": true })).into_response()
 }
 
 pub async fn play(Query(query): Query<VideoQuery>, headers: HeaderMap) -> Response {
