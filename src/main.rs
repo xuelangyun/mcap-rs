@@ -1572,8 +1572,15 @@ async fn execute_upload_task(
     let completed = state.cloud_auth.complete_upload(&settings.api_url, &settings.client_version,
         &auth.upload_id, auth.resumed).await?;
     anyhow::ensure!(completed.ok, "云端未确认上传完成");
+    let completed_at = completed.upload.as_ref().map(|upload| {
+        anyhow::ensure!(
+            upload.upload_id.trim().is_empty() || upload.upload_id == auth.upload_id,
+            "云端完成响应中的上传 ID 与当前会话不一致"
+        );
+        Ok::<&str, anyhow::Error>(upload.completed_at.trim())
+    }).transpose()?.filter(|value| !value.is_empty()).unwrap_or("");
     let receipt = crate::uploader::write_upload_receipt(
-        &directory, Path::new(&row.file), &auth.upload_id, &auth.prefix, "",
+        &directory, Path::new(&row.file), &auth.upload_id, &auth.prefix, completed_at,
     )?;
     state.store.save_upload_receipt(&row.uuid, &receipt)?;
     persist_upload_history(
