@@ -2607,19 +2607,19 @@ th[aria-sort="descending"] .sort-indicator::after {
 
 
 /* Multi-slot batch QC player */
-.upload-batch-slots-label { align-self: center; color: var(--muted); font-size: 0.85rem; }
+.upload-batch-slots-label { align-self: center; color: var(--text-muted); font-size: 0.85rem; }
 .upload-batch-slots { min-width: 74px; }
-.upload-batch-dialog { width: min(1500px, calc(100vw - 28px)); max-width: none; max-height: calc(100dvh - 28px); padding: 0; border: 1px solid var(--border); border-radius: 14px; background: var(--panel); color: var(--text); }
+.upload-batch-dialog { width: min(1500px, calc(100vw - 28px)); max-width: none; max-height: calc(100dvh - 28px); padding: 0; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); color: var(--text); }
 .upload-batch-dialog::backdrop { background: rgb(0 0 0 / 65%); }
 .upload-batch-shell { padding: 18px; overflow: auto; }
 .upload-batch-shell > .dialog-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .upload-batch-shell h2 { margin: 0; }
 .upload-batch-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
-.upload-batch-slot { min-width: 0; border: 1px solid var(--border); border-radius: 10px; padding: 10px; background: var(--surface, transparent); }
+.upload-batch-slot { min-width: 0; border: 1px solid var(--border); border-radius: 10px; padding: 10px; background: var(--surface-subtle); }
 .upload-batch-slot-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.85rem; font-weight: 600; }
 .upload-batch-media { position: relative; aspect-ratio: 16 / 9; margin-top: 8px; background: #080b10; border-radius: 7px; overflow: hidden; }
 .upload-batch-media video, .upload-batch-media img { width: 100%; height: 100%; object-fit: contain; }
 .upload-batch-media [hidden] { display: none !important; }
-.upload-batch-slot-status { min-height: 1.4em; margin: 7px 0; color: var(--muted); font-size: 0.82rem; }
+.upload-batch-slot-status { min-height: 1.4em; margin: 7px 0; color: var(--text-muted); font-size: 0.82rem; }
 .upload-batch-slot-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 @media (max-width: 760px) { .upload-batch-grid { grid-template-columns: 1fr; } .upload-batch-dialog { width: calc(100vw - 12px); max-height: calc(100dvh - 12px); } .upload-batch-shell { padding: 10px; } }
