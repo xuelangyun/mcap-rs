@@ -2048,6 +2048,55 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn upload_history_upsert_is_idempotent_and_preserves_frozen_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("stats.sqlite")).unwrap();
+        let mut record = UploadRecord {
+            source_id: "task/episode".into(),
+            episode_id: "episode".into(),
+            task_dir: "task".into(),
+            owner_id: "user-1".into(),
+            upload_id: "upload-1".into(),
+            review_id: "review-1".into(),
+            bucket: "bucket".into(),
+            region: "region".into(),
+            endpoint: "endpoint".into(),
+            prefix: "prefix".into(),
+            status: "uploading".into(),
+            resumed: true,
+            file_count: 2,
+            total_bytes: 4096,
+            duration_seconds: 12.5,
+            elapsed_ms: 0,
+            meta_json: "{\"device\":\"robot\"}".into(),
+            qc_record_json: "{\"status\":\"pass\"}".into(),
+            manifest_json: "[{\"path\":\"record.FIN.mcap\"}]".into(),
+            receipt_json: String::new(),
+            error_message: String::new(),
+            started_at: "2026-12-23T08:00:00Z".into(),
+            completed_at: String::new(),
+        };
+        store.upsert_upload_record(&record).unwrap();
+        record.status = "completed".into();
+        record.receipt_json = "{\"status\":\"complete\"}".into();
+        record.completed_at = "2026-12-23T08:01:00Z".into();
+        store.upsert_upload_record(&record).unwrap();
+
+        let connection = store.connection.lock().unwrap();
+        let (count, status, meta, manifest, receipt): (i64,String,String,String,String) =
+            connection.query_row(
+                "SELECT COUNT(*),MAX(status),MAX(meta_json),MAX(manifest_json),MAX(receipt_json)
+                 FROM upload_records WHERE source_id='task/episode' AND upload_id='upload-1'",
+                [],
+                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+            ).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(status, "completed");
+        assert_eq!(meta, "{\"device\":\"robot\"}");
+        assert_eq!(manifest, "[{\"path\":\"record.FIN.mcap\"}]");
+        assert_eq!(receipt, "{\"status\":\"complete\"}");
+    }
 
     #[test]
     fn qc_status_all_filter_trims_whitespace_like_go() {
