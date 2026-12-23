@@ -1321,6 +1321,7 @@ fn transcode_h265_to_h264(
         if prefetch_cancelled(generation) {
             let _ = child.kill();
             let _ = child.wait();
+            drop(receiver);
             let _ = stdout_reader.join();
             let _ = stderr_reader.join();
             anyhow::bail!("视频预加载已取消");
@@ -1331,11 +1332,19 @@ fn transcode_h265_to_h264(
                 if copied > MAX_VIDEO_OUTPUT_BYTES {
                     let _ = child.kill();
                     let _ = child.wait();
+                    drop(receiver);
                     let _ = stdout_reader.join();
                     let _ = stderr_reader.join();
                     anyhow::bail!("FFmpeg 转码输出超过 16 GiB 安全上限");
                 }
-                output.as_file_mut().write_all(&chunk)?;
+                if let Err(error) = output.as_file_mut().write_all(&chunk) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(receiver);
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(error.into());
+                }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
