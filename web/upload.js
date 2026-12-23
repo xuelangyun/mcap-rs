@@ -6,6 +6,7 @@
     root: $("uploadRootInput"),
     scan: $("uploadScanBtn"),
     batchQc: $("uploadBatchQcBtn"),
+    undo: $("uploadQcUndoBtn"),
     taskVariation: $("uploadTaskVariationInput"),
     notice: $("uploadReviewNotice"),
     error: $("uploadReviewError"),
@@ -34,6 +35,8 @@
   let uploadLogPendingAppend = [];
   const UPLOAD_LOG_VISIBLE_LIMIT = 300;
   const reviewStartedAt = new Map();
+  const reviewUndoStack = [];
+  const REVIEW_UNDO_LIMIT = 50;
 
   function showNotice(message) {
     el.notice.textContent = message || "";
@@ -79,6 +82,10 @@
 
   function render() {
     const rows = snapshot && Array.isArray(snapshot.episodes) ? snapshot.episodes : [];
+    if (el.undo) {
+      el.undo.disabled = busy || reviewUndoStack.length === 0;
+      el.undo.textContent = reviewUndoStack.length ? "撤销上一条 (" + reviewUndoStack.length + ")" : "撤销上一条";
+    }
     const warningCount = snapshot && Array.isArray(snapshot.warnings) ? snapshot.warnings.length : 0;
     el.count.textContent = rows.length.toLocaleString() + " 条" + (warningCount ? " · " + warningCount + " 条扫描警告" : "");
     el.table.replaceChildren();
@@ -506,6 +513,42 @@
     });
   }
 
+  async function undoLastReview() {
+    if (busy || reviewUndoStack.length === 0) return;
+    const last = reviewUndoStack[reviewUndoStack.length - 1];
+    busy = true;
+    render();
+    try {
+      const data = await request("/api/upload/review/undo", {
+        root: last.root,
+        id: last.id,
+        cancelUpload: true
+      });
+      snapshot = data.snapshot;
+      reviewUndoStack.pop();
+      reviewStartedAt.delete(last.id);
+      showNotice(data.warning || ("已撤销最近一次质检：" + last.id));
+      render();
+      await loadReviewSync();
+      await loadUploadTasks();
+    } catch (error) {
+      showError("撤销失败：" + error.message);
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  el.undo?.addEventListener("click", undoLastReview);
+  document.addEventListener("keydown", (event) => {
+    if (!(event.key === "z" || event.key === "Z") || event.altKey || event.ctrlKey || event.metaKey) return;
+    const target = event.target;
+    if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
+    if (event.repeat || busy || reviewUndoStack.length === 0) return;
+    event.preventDefault();
+    void undoLastReview();
+  });
+
   async function review(item, status) {
     if (busy || item.uploaded) return;
     const variation = status === "pass" && el.taskVariation ? el.taskVariation.value.trim() : "";
@@ -535,6 +578,10 @@
       );
       snapshot = data.snapshot;
       reviewStartedAt.delete(item.id);
+      if (status === "pass" || status === "fail") {
+        reviewUndoStack.push({ id: item.id, root: item.root, status });
+        if (reviewUndoStack.length > REVIEW_UNDO_LIMIT) reviewUndoStack.shift();
+      }
       showNotice(data.warning || "质检状态已更新。");
       render();
       await loadReviewSync();
