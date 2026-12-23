@@ -1436,6 +1436,17 @@ fn upload_control_key(owner_id: &str, source_id: &str) -> String {
     format!("{owner_id}:{source_id}")
 }
 
+fn upload_control_signal(action: &str) -> Option<u64> {
+    match action {
+        "pause" => Some(1),
+        "cancel" => Some(2),
+        // Resume is queued for a fresh worker. Never clear the old worker's
+        // cancellation signal while it is still unwinding.
+        _ => None,
+    }
+}
+
+
 async fn update_upload_task_action(
     state: StateData,
     request: UploadTaskActionRequest,
@@ -1482,9 +1493,9 @@ async fn update_upload_task_action(
     };
 
     let key = upload_control_key(&user.id, &source_id);
-    if action != "resume" {
+    if let Some(value) = upload_control_signal(action) {
         if let Some(control) = state.upload_controls.lock().await.get(&key) {
-            control.store(if action == "pause" { 1 } else { 2 }, Ordering::Release);
+            control.store(value, Ordering::Release);
         }
     }
     notify_upload_task(&state, &user.id, &source_id, UploadEventKind::Patch);
@@ -3414,6 +3425,13 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
 
+
+    #[test]
+    fn resume_does_not_clear_old_worker_control_signal() {
+        assert_eq!(upload_control_signal("pause"), Some(1));
+        assert_eq!(upload_control_signal("cancel"), Some(2));
+        assert_eq!(upload_control_signal("resume"), None);
+    }
 
     #[tokio::test]
     async fn upload_control_drops_in_flight_transfer_future() {
