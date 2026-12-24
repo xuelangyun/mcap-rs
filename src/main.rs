@@ -3376,7 +3376,6 @@ async fn cancel_upload_for_review_undo(
         let library = state.upload_library.clone();
         let snapshot = tokio::task::spawn_blocking(move || library.refresh())
             .await
-            .map_err(|error| format!("读取上传数据失败：{error}"))?
             .map_err(|error| format!("读取上传数据失败：{error}"))?;
         let row = snapshot.episodes.into_iter()
             .find(|row| row.id.replace('\\', "/") == source_id)
