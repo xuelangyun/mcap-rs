@@ -3279,7 +3279,10 @@ async fn cancel_upload_for_review_undo(
     // upload. In that window the task may be "error" even though the cloud
     // completion record is authoritative. Do not let QC undo erase the local
     // task/recovery context until that possibility has been reconciled.
-    if !task.upload_id.trim().is_empty() {
+    {
+        // Check by source identity even when upload_id is still empty: an
+        // authorize request can finish remotely while a cancel is racing it,
+        // before the worker has persisted the returned upload_id locally.
         let library = state.upload_library.clone();
         let snapshot = tokio::task::spawn_blocking(move || library.refresh())
             .await
