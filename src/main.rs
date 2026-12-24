@@ -3284,8 +3284,14 @@ async fn cancel_upload_for_review_undo(
     // upload. In that window the task may be "error" even though the cloud
     // completion record is authoritative. Do not let QC undo erase the local
     // task/recovery context until that possibility has been reconciled.
-    if matches!(task.status.as_str(), "queued" | "preparing" | "authorizing" | "uploading" | "verifying" | "completing" | "paused") {
-        if !allow_cancel {
+    let active_status = matches!(
+        task.status.as_str(),
+        "queued" | "preparing" | "authorizing" | "uploading" | "verifying" | "completing" | "paused"
+    );
+    // An error task may still be eligible for automatic retry. Move it to
+    // cancelled before waiting so the scheduler cannot restart it during QC undo.
+    if active_status || task.status == "error" {
+        if active_status && !allow_cancel {
             return Err("该条数据已在上传队列中，请先撤销上传后再重置质检".to_owned());
         }
         let response = update_upload_task_action(
