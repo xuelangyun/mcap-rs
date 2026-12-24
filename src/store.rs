@@ -993,7 +993,7 @@ impl Store {
         )? > 0)
     }
 
-    /// Atomically transition a task only while it still has the expected state.
+    /// Insert or refresh one upload-history row for its owner and OSS session.
     pub fn upsert_upload_record(&self, record: &UploadRecord) -> Result<()> {
         if record.episode_id.trim().is_empty() {
             return Ok(());
