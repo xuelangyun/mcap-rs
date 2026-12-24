@@ -2698,6 +2698,22 @@ struct UploadReconcileError {
     error: String,
 }
 
+async fn reconcile_local_upload_task(
+    state: &StateData,
+    owner_id: &str,
+    source_id: &str,
+    upload_id: &str,
+    completed_at: &str,
+) -> anyhow::Result<bool> {
+    let key = upload_control_key(owner_id, source_id);
+    // Active workers own their task state. They will observe the cloud completion
+    // during normal execution; reconciliation must not race their progress writes.
+    if state.upload_controls.lock().await.contains_key(&key) {
+        return Ok(false);
+    }
+    state.store.reconcile_upload_task(owner_id, source_id, upload_id, completed_at)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UploadReconcileResult {
@@ -2707,6 +2723,7 @@ struct UploadReconcileResult {
     missing_on_cloud: usize,
     history_updated: usize,
     history_missing: usize,
+    tasks_completed: usize,
     queued: usize,
     errors: Vec<UploadReconcileError>,
 }
@@ -2754,6 +2771,7 @@ async fn upload_reconcile(
         missing_on_cloud: 0,
         history_updated: 0,
         history_missing: 0,
+        tasks_completed: 0,
         queued: 0,
         errors: Vec::new(),
     };
@@ -2855,6 +2873,21 @@ async fn upload_reconcile(
                                 error: format!("回执已更新，但同步对应账号/会话的上传历史失败：{error}"),
                             }),
                         }
+                        match reconcile_local_upload_task(
+                            &state, &user.id, &key, &upload.upload_id, &receipt.completed_at,
+                        ).await {
+                            Ok(true) => {
+                                result.tasks_completed += 1;
+                                notify_upload_task(&state, &user.id, &key, UploadEventKind::Patch);
+                                append_upload_log(&state, &user.id,
+                                    format!("云端已确认完成，已修复本地任务状态：{key}"));
+                            }
+                            Ok(false) => {}
+                            Err(error) => result.errors.push(UploadReconcileError {
+                                id: row.id.clone(),
+                                error: format!("回执已更新，但修复本地上传任务状态失败：{error}"),
+                            }),
+                        }
                     }
                     Err(error) => result.errors.push(UploadReconcileError {
                         id: row.id.clone(),
@@ -2886,6 +2919,21 @@ async fn upload_reconcile(
                             Err(error) => result.errors.push(UploadReconcileError {
                                 id: row.id.clone(),
                                 error: format!("云端已确认并写入回执，但同步对应账号/会话的上传历史失败：{error}"),
+                            }),
+                        }
+                        match reconcile_local_upload_task(
+                            &state, &user.id, &key, &upload.upload_id, &receipt.completed_at,
+                        ).await {
+                            Ok(true) => {
+                                result.tasks_completed += 1;
+                                notify_upload_task(&state, &user.id, &key, UploadEventKind::Patch);
+                                append_upload_log(&state, &user.id,
+                                    format!("云端已确认完成，已修复本地任务状态：{key}"));
+                            }
+                            Ok(false) => {}
+                            Err(error) => result.errors.push(UploadReconcileError {
+                                id: row.id.clone(),
+                                error: format!("回执已写入，但修复本地上传任务状态失败：{error}"),
                             }),
                         }
                     }
