@@ -2462,6 +2462,7 @@ mod tests {
             owner_id: "account-a".into(),
             source_id: "task/episode-1".into(),
             status: "queued".into(),
+            upload_id: "upload-session".into(),
             total_bytes: 100,
             ..UploadTaskRecord::default()
         };
