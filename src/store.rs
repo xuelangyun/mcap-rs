@@ -1030,6 +1030,7 @@ impl Store {
                 manifest_json=COALESCE(NULLIF(excluded.manifest_json,''),upload_records.manifest_json),
                 receipt_json=COALESCE(NULLIF(excluded.receipt_json,''),upload_records.receipt_json),
                 error_message=excluded.error_message,
+                started_at=COALESCE(NULLIF(excluded.started_at,''),upload_records.started_at),
                 completed_at=COALESCE(NULLIF(excluded.completed_at,''),upload_records.completed_at),
                 updated_at=excluded.updated_at",
             params![
@@ -3111,6 +3112,18 @@ mod upload_record_reconcile_tests {
             ..Default::default()
         }).unwrap();
 
+        // A retry within the same OSS session starts a new measured attempt.
+        // Keep the history start timestamp aligned with elapsed_ms for that attempt.
+        store.upsert_upload_record(&UploadRecord {
+            source_id: "task/episode".to_owned(),
+            episode_id: "episode-uuid".to_owned(),
+            owner_id: "user-a".to_owned(),
+            upload_id: "upload-session-1".to_owned(),
+            status: "uploading".to_owned(),
+            started_at: "2026-12-24T09:30:00Z".to_owned(),
+            ..Default::default()
+        }).unwrap();
+
         let receipt = crate::uploader::UploadReceipt {
             status: "complete".to_owned(),
             upload_id: "upload-session-1".to_owned(),
@@ -3135,18 +3148,19 @@ mod upload_record_reconcile_tests {
         ).unwrap());
 
         let connection = store.connection.lock().unwrap();
-        let row: (String, String, String, String, String, i64) = connection.query_row(
-            "SELECT status,prefix,completed_at,error_message,receipt_json,elapsed_ms
+        let row: (String, String, String, String, String, i64, String) = connection.query_row(
+            "SELECT status,prefix,completed_at,error_message,receipt_json,elapsed_ms,started_at
              FROM upload_records WHERE user_id='user-a' AND source_id='task/episode'
                AND upload_id='upload-session-1'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
         ).unwrap();
         assert_eq!(row.0, "completed");
         assert_eq!(row.1, "new/prefix/");
         assert_eq!(row.2, "2026-12-24T10:00:00Z");
         assert!(row.3.is_empty());
-        assert_eq!(row.5, 3_600_000);
+        assert_eq!(row.5, 1_800_000);
+        assert_eq!(row.6, "2026-12-24T09:30:00Z");
         let saved_receipt: crate::uploader::UploadReceipt = serde_json::from_str(&row.4).unwrap();
         assert_eq!(saved_receipt.upload_id, "upload-session-1");
         assert_eq!(saved_receipt.prefix, "new/prefix/");
