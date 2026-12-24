@@ -3274,6 +3274,52 @@ async fn cancel_upload_for_review_undo(
     if task.status == "completed" {
         return Err("该条数据已完成上传，不能撤销质检".to_owned());
     }
+
+    // A worker can fail locally after the cloud has already committed the
+    // upload. In that window the task may be "error" even though the cloud
+    // completion record is authoritative. Do not let QC undo erase the local
+    // task/recovery context until that possibility has been reconciled.
+    if !task.upload_id.trim().is_empty() {
+        let library = state.upload_library.clone();
+        let snapshot = tokio::task::spawn_blocking(move || library.refresh())
+            .await
+            .map_err(|error| format!("读取上传数据失败：{error}"))?
+            .map_err(|error| format!("读取上传数据失败：{error}"))?;
+        let row = snapshot.episodes.into_iter()
+            .find(|row| row.id.replace('\\\\', "/") == source_id)
+            .ok_or_else(|| "上传任务对应的本地数据不可用，无法确认云端完成状态；已阻止撤销质检".to_owned())?;
+        let identity = crate::uploader::compute_recording_identity(
+            Path::new(&row.directory),
+            Path::new(&row.file),
+        ).map_err(|error| format!("计算上传数据指纹失败：{error}"))?;
+        let status = state.cloud_auth.check_uploads_status(
+            &settings.api_url,
+            &settings.client_version,
+            cloud_auth::UploadStatusRequest {
+                sources: vec![cloud_auth::UploadStatusSource {
+                    source_id: source_id.to_owned(),
+                    identity: cloud_auth::RecordingIdentity {
+                        final_file: identity.final_file.clone(),
+                        size: identity.size as i64,
+                        mtime_ms: identity.mtime_ms,
+                        record_sha256: identity.record_sha256.clone(),
+                    },
+                }],
+            },
+        ).await.map_err(|error| format!("核对云端上传完成状态失败，已阻止撤销质检：{error}"))?;
+        if let Some(confirmed) = status.uploads.iter()
+            .find(|upload| upload.source_id.replace('\\\\', "/") == source_id)
+        {
+            if confirmed.identity.final_file != identity.final_file
+                || confirmed.identity.size != identity.size as i64
+                || (confirmed.identity.mtime_ms - identity.mtime_ms).abs() >= 1.0
+                || confirmed.identity.record_sha256 != identity.record_sha256
+            {
+                return Err("云端存在该数据 ID 的完成记录，但数据指纹不一致；已阻止撤销质检".to_owned());
+            }
+            return Err("云端已确认该条数据上传完成，不能撤销质检".to_owned());
+        }
+    }
     if matches!(task.status.as_str(), "queued" | "preparing" | "authorizing" | "uploading" | "verifying" | "completing" | "paused") {
         if !allow_cancel {
             return Err("该条数据已在上传队列中，请先撤销上传后再重置质检".to_owned());
