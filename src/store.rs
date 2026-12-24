@@ -1163,18 +1163,24 @@ impl Store {
 
     /// Update live transfer counters without overwriting a concurrent pause/cancel action.
     pub fn update_upload_task_progress(&self, task: &UploadTaskRecord) -> Result<bool> {
+        if task.owner_id.trim().is_empty()
+            || task.source_id.trim().is_empty()
+            || task.upload_id.trim().is_empty()
+        {
+            return Ok(false);
+        }
         let connection = self.connection.lock()
             .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
         Ok(connection.execute(
             "UPDATE upload_tasks SET progress=?3, transferred_bytes=?4, total_bytes=?5,
                     speed_bytes_per_sec=?6, current_file=?7, part_size=?8, part_count=?9,
                     part_parallel=?10, updated_at=?11
-             WHERE owner_id=?1 AND source_id=?2 AND status='uploading'",
+             WHERE owner_id=?1 AND source_id=?2 AND status='uploading' AND upload_id=?12",
             params![
                 task.owner_id.trim(), task.source_id.trim(), task.progress,
                 task.transferred_bytes, task.total_bytes, task.speed_bytes_per_sec,
                 task.current_file, task.part_size, task.part_count, task.part_parallel,
-                task.updated_at
+                task.updated_at, task.upload_id.trim()
             ],
         )? > 0)
     }
@@ -3255,5 +3261,49 @@ mod upload_task_reconcile_tests {
         assert_eq!(active.status, "uploading");
         let other_account = store.load_upload_tasks("user-b").unwrap();
         assert_eq!(other_account[0].status, "paused");
+    }
+}
+
+
+#[cfg(test)]
+mod upload_task_progress_session_tests {
+    use super::*;
+
+    #[test]
+    fn stale_worker_progress_cannot_overwrite_a_new_upload_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("upload-progress.sqlite")).unwrap();
+        let current = UploadTaskRecord {
+            owner_id: "user-a".to_owned(),
+            source_id: "task/episode".to_owned(),
+            episode_id: "episode-uuid".to_owned(),
+            status: "uploading".to_owned(),
+            upload_id: "session-new".to_owned(),
+            prefix: "new/prefix/".to_owned(),
+            total_bytes: 1000,
+            transferred_bytes: 100,
+            progress: 0.1,
+            ..Default::default()
+        };
+        store.upsert_upload_task(&current).unwrap();
+
+        let mut stale = current.clone();
+        stale.upload_id = "session-old".to_owned();
+        stale.transferred_bytes = 900;
+        stale.progress = 0.9;
+        stale.current_file = "old-file.bin".to_owned();
+        assert!(!store.update_upload_task_progress(&stale).unwrap());
+
+        let mut fresh = current.clone();
+        fresh.transferred_bytes = 400;
+        fresh.progress = 0.4;
+        fresh.current_file = "new-file.bin".to_owned();
+        assert!(store.update_upload_task_progress(&fresh).unwrap());
+
+        let stored = store.load_upload_tasks("user-a").unwrap().remove(0);
+        assert_eq!(stored.upload_id, "session-new");
+        assert_eq!(stored.transferred_bytes, 400);
+        assert_eq!(stored.progress, 0.4);
+        assert_eq!(stored.current_file, "new-file.bin");
     }
 }
