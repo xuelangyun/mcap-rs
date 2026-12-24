@@ -571,8 +571,7 @@ impl Store {
                 completed_at TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL DEFAULT ''
              );
-             CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_records_source_upload
-               ON upload_records(source_id, upload_id);
+
              CREATE INDEX IF NOT EXISTS idx_upload_records_episode ON upload_records(episode_id);
              CREATE INDEX IF NOT EXISTS idx_upload_records_upload_id ON upload_records(upload_id);
              CREATE INDEX IF NOT EXISTS idx_upload_records_user_started
@@ -593,6 +592,13 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_upload_metadata_backups_pending
                ON upload_metadata_backups(directory_hash, backup_kind, status, id);"
         ).context("初始化云端质检同步队列表失败")?;
+        // Upload history belongs to a cloud account. The legacy two-column
+        // index incorrectly made sessions globally unique across all accounts.
+        connection.execute_batch(
+            "DROP INDEX IF EXISTS idx_upload_records_source_upload;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_records_owner_source_upload
+               ON upload_records(user_id, source_id, upload_id);"
+        ).context("迁移上传历史账号隔离索引失败")?;
         let has_metadata_column: i64 = connection.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name='metadata_json'",
             [],
@@ -1007,7 +1013,7 @@ impl Store {
              ) VALUES (
                 ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24
              )
-             ON CONFLICT(source_id,upload_id) DO UPDATE SET
+             ON CONFLICT(user_id,source_id,upload_id) DO UPDATE SET
                 episode_id=excluded.episode_id, task_dir=excluded.task_dir, user_id=excluded.user_id,
                 review_id=COALESCE(NULLIF(excluded.review_id,''),upload_records.review_id),
                 bucket=COALESCE(NULLIF(excluded.bucket,''),upload_records.bucket),
@@ -3042,6 +3048,17 @@ mod upload_record_reconcile_tests {
             error_message: "interrupted".to_owned(),
             ..Default::default()
         }).unwrap();
+        // The same source/session key may exist independently under another
+        // cloud account and must not steal or overwrite the first account's row.
+        store.upsert_upload_record(&UploadRecord {
+            source_id: "task/episode".to_owned(),
+            episode_id: "episode-uuid".to_owned(),
+            owner_id: "user-b".to_owned(),
+            upload_id: "upload-session-1".to_owned(),
+            prefix: "other-account/prefix/".to_owned(),
+            status: "uploading".to_owned(),
+            ..Default::default()
+        }).unwrap();
 
         let receipt = crate::uploader::UploadReceipt {
             status: "complete".to_owned(),
@@ -3081,5 +3098,17 @@ mod upload_record_reconcile_tests {
         let saved_receipt: crate::uploader::UploadReceipt = serde_json::from_str(&row.4).unwrap();
         assert_eq!(saved_receipt.upload_id, "upload-session-1");
         assert_eq!(saved_receipt.prefix, "new/prefix/");
+        drop(connection);
+
+        let connection = store.connection.lock().unwrap();
+        let other_account: (String, String) = connection.query_row(
+            "SELECT status,prefix FROM upload_records
+             WHERE user_id='user-b' AND source_id='task/episode'
+               AND upload_id='upload-session-1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(other_account.0, "uploading");
+        assert_eq!(other_account.1, "other-account/prefix/");
     }
 }
