@@ -3296,16 +3296,20 @@ async fn cancel_upload_for_review_undo(
         if !response.status().is_success() {
             return Err(format!("取消上传任务失败（HTTP {}）", response.status()));
         }
-        let key = upload_control_key(&user.id, source_id);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        loop {
-            let active = state.upload_controls.lock().await.contains_key(&key);
-            if !active { break; }
-            if tokio::time::Instant::now() >= deadline {
-                return Err("等待上传任务安全退出超时，质检状态未重置".to_owned());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A task may already be marked cancelled/error while its worker is still
+    // unwinding a dropped network future. Always wait for the worker key to
+    // disappear before reconciling cloud completion or deleting its task row.
+    let key = upload_control_key(&user.id, source_id);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let active = state.upload_controls.lock().await.contains_key(&key);
+        if !active { break; }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("等待上传任务安全退出超时，质检状态未重置".to_owned());
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     {
         // Check by source identity even when upload_id is still empty: an
