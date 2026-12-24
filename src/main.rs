@@ -2705,6 +2705,8 @@ struct UploadReconcileResult {
     confirmed: usize,
     verified: usize,
     missing_on_cloud: usize,
+    history_updated: usize,
+    history_missing: usize,
     queued: usize,
     errors: Vec<UploadReconcileError>,
 }
@@ -2729,6 +2731,12 @@ async fn upload_reconcile(
     if cloud.locked {
         return (StatusCode::BAD_REQUEST, Json(ApiError { error: cloud.lock_reason })).into_response();
     }
+    let Some(user) = cloud.session.as_ref().filter(|user| !user.id.trim().is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError { error: "当前登录状态缺少有效账号 ID，拒绝修改本地上传历史".to_owned() }),
+        ).into_response();
+    };
     let library = state.upload_library.clone();
     let snapshot = match tokio::task::spawn_blocking(move || library.refresh()).await {
         Ok(snapshot) => snapshot,
@@ -2744,6 +2752,8 @@ async fn upload_reconcile(
         confirmed: 0,
         verified: 0,
         missing_on_cloud: 0,
+        history_updated: 0,
+        history_missing: 0,
         queued: 0,
         errors: Vec::new(),
     };
@@ -2833,7 +2843,19 @@ async fn upload_reconcile(
                     }
                 };
                 match state.store.save_upload_receipt(&row.uuid, &receipt) {
-                    Ok(_) => result.verified += 1,
+                    Ok(_) => {
+                        result.verified += 1;
+                        match state.store.reconcile_upload_record(
+                            &user.id, &key, &upload.upload_id, &receipt,
+                        ) {
+                            Ok(true) => result.history_updated += 1,
+                            Ok(false) => result.history_missing += 1,
+                            Err(error) => result.errors.push(UploadReconcileError {
+                                id: row.id.clone(),
+                                error: format!("回执已更新，但同步对应账号/会话的上传历史失败：{error}"),
+                            }),
+                        }
+                    }
                     Err(error) => result.errors.push(UploadReconcileError {
                         id: row.id.clone(),
                         error: format!("回执已按云端记录更新，但更新统计数据库失败：{error}"),
@@ -2856,6 +2878,16 @@ async fn upload_reconcile(
                         });
                     } else {
                         result.confirmed += 1;
+                        match state.store.reconcile_upload_record(
+                            &user.id, &key, &upload.upload_id, &receipt,
+                        ) {
+                            Ok(true) => result.history_updated += 1,
+                            Ok(false) => result.history_missing += 1,
+                            Err(error) => result.errors.push(UploadReconcileError {
+                                id: row.id.clone(),
+                                error: format!("云端已确认并写入回执，但同步对应账号/会话的上传历史失败：{error}"),
+                            }),
+                        }
                     }
                 }
                 Err(error) => result.errors.push(UploadReconcileError {
