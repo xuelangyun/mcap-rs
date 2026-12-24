@@ -3229,13 +3229,13 @@ mod upload_task_reconcile_tests {
         }).unwrap();
 
         assert!(!store.reconcile_upload_task(
-            "user-a", "task/episode", "different-session", "2026-12-24T10:00:00Z",
+            "user-a", "task/episode", "different-session", "", "2026-12-24T10:00:00Z",
         ).unwrap());
         assert!(!store.reconcile_upload_task(
-            "user-b", "task/episode", "session-a", "2026-12-24T10:00:00Z",
+            "user-b", "task/episode", "session-a", "", "2026-12-24T10:00:00Z",
         ).unwrap());
         assert!(!store.reconcile_upload_task(
-            "user-a", "task/active", "session-a", "2026-12-24T10:00:00Z",
+            "user-a", "task/active", "session-a", "", "2026-12-24T10:00:00Z",
         ).unwrap());
         assert!(store.reconcile_upload_task(
             "user-a", "task/episode", "session-a", "fresh/prefix/", "2026-12-24T10:00:00Z",
