@@ -749,6 +749,23 @@ impl Store {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
+    /// Returns whether any account has a persisted upload task for this source.
+    /// Used when logged out: QC undo must not bypass upload reconciliation merely
+    /// because the task's owning cloud account is not currently available.
+    pub fn has_upload_task_for_source(&self, source_id: &str) -> Result<bool> {
+        if source_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let exists: i64 = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM upload_tasks WHERE source_id=?1)",
+            [source_id.trim()],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     /// Loads only the requested tasks for one owner. The composite primary key
     /// (owner_id, source_id) makes each lookup index-backed.
     pub fn load_upload_tasks_by_ids(
@@ -2232,6 +2249,8 @@ mod tests {
         };
         store.upsert_upload_task(&task).unwrap();
         assert_eq!(store.load_upload_tasks("account-a").unwrap(), vec![task.clone()]);
+        assert!(store.has_upload_task_for_source("task/episode-1").unwrap());
+        assert!(!store.has_upload_task_for_source("missing").unwrap());
         assert!(store.load_upload_tasks("account-b").unwrap().is_empty());
         assert_eq!(
             store.load_upload_tasks_by_ids(
