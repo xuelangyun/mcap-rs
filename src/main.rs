@@ -3279,6 +3279,29 @@ async fn cancel_upload_for_review_undo(
     // upload. In that window the task may be "error" even though the cloud
     // completion record is authoritative. Do not let QC undo erase the local
     // task/recovery context until that possibility has been reconciled.
+    if matches!(task.status.as_str(), "queued" | "preparing" | "authorizing" | "uploading" | "verifying" | "completing" | "paused") {
+        if !allow_cancel {
+            return Err("该条数据已在上传队列中，请先撤销上传后再重置质检".to_owned());
+        }
+        let response = update_upload_task_action(
+            state.clone(),
+            UploadTaskActionRequest { source_id: source_id.to_owned() },
+            "cancel",
+        ).await;
+        if !response.status().is_success() {
+            return Err(format!("取消上传任务失败（HTTP {}）", response.status()));
+        }
+        let key = upload_control_key(&user.id, source_id);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let active = state.upload_controls.lock().await.contains_key(&key);
+            if !active { break; }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("等待上传任务安全退出超时，质检状态未重置".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
     {
         // Check by source identity even when upload_id is still empty: an
         // authorize request can finish remotely while a cancel is racing it,
@@ -3321,29 +3344,6 @@ async fn cancel_upload_for_review_undo(
                 return Err("云端存在该数据 ID 的完成记录，但数据指纹不一致；已阻止撤销质检".to_owned());
             }
             return Err("云端已确认该条数据上传完成，不能撤销质检".to_owned());
-        }
-    }
-    if matches!(task.status.as_str(), "queued" | "preparing" | "authorizing" | "uploading" | "verifying" | "completing" | "paused") {
-        if !allow_cancel {
-            return Err("该条数据已在上传队列中，请先撤销上传后再重置质检".to_owned());
-        }
-        let response = update_upload_task_action(
-            state.clone(),
-            UploadTaskActionRequest { source_id: source_id.to_owned() },
-            "cancel",
-        ).await;
-        if !response.status().is_success() {
-            return Err(format!("取消上传任务失败（HTTP {}）", response.status()));
-        }
-        let key = upload_control_key(&user.id, source_id);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        loop {
-            let active = state.upload_controls.lock().await.contains_key(&key);
-            if !active { break; }
-            if tokio::time::Instant::now() >= deadline {
-                return Err("等待上传任务安全退出超时，质检状态未重置".to_owned());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
     state.store.delete_upload_task(&user.id, source_id)
