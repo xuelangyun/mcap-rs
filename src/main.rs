@@ -3264,6 +3264,11 @@ async fn cancel_upload_for_review_undo(
     let settings = state.upload_settings.get();
     let cloud = state.cloud_auth.snapshot(&settings.api_url);
     let Some(user) = cloud.session.filter(|_| cloud.logged_in) else {
+        let has_task = state.store.has_upload_task_for_source(source_id)
+            .map_err(|error| format!("检查本地上传任务失败：{error}"))?;
+        if has_task {
+            return Err("该数据存在上传任务，但当前未登录对应云端账号；请登录后核对云端完成状态，再撤销质检".to_owned());
+        }
         return Ok(());
     };
     let tasks = state.store.load_upload_tasks_by_ids(&user.id, &[source_id.to_owned()])
