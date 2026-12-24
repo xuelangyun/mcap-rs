@@ -1091,7 +1091,7 @@ impl Store {
                     WHEN started_at<>'' AND ?6<>'' 
                          AND julianday(started_at) IS NOT NULL
                          AND julianday(?6) IS NOT NULL
-                    THEN MAX(0, CAST((julianday(?6)-julianday(started_at))*86400000 AS INTEGER))
+                    THEN MAX(0, CAST(ROUND((julianday(?6)-julianday(started_at))*86400000) AS INTEGER))
                     ELSE elapsed_ms
                 END,
                 updated_at=?7
