@@ -1019,6 +1019,16 @@ impl OssTransferClient {
             .collect::<Vec<_>>();
         if let Err(error) = self.complete_multipart(key, &final_checkpoint.upload_id, &parts).await {
             if is_no_such_upload_error(&error) {
+                // CompleteMultipartUpload may have succeeded remotely while its
+                // response was lost. Before discarding the only recovery record,
+                // verify whether the final object already matches this source.
+                if self.object_matches(key, file_size, sha256).await? == Some(true) {
+                    remove_checkpoint(&checkpoint_file)?;
+                    if let Some(callback) = &on_progress {
+                        callback(file_size);
+                    }
+                    return Ok(());
+                }
                 remove_checkpoint(&checkpoint_file)?;
             }
             return Err(error);
