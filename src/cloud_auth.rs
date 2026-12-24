@@ -71,14 +71,35 @@ pub struct CloudPolicy {
     pub statistics: Option<CloudStatistics>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudTask {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub task_name: String,
+    #[serde(default)]
+    pub instruction: String,
+    #[serde(default)]
+    pub scene_name: String,
+    #[serde(default, rename = "scene_name")]
+    pub scene_name_alt: String,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BootstrapResponse {
     user: Option<CloudUser>,
     #[serde(default)]
-    tasks: Vec<serde_json::Value>,
+    tasks: Vec<CloudTask>,
     #[serde(default)]
     items: Vec<serde_json::Value>,
+    #[serde(default)]
+    meta_defaults: Option<serde_json::Value>,
     statistics: Option<CloudStatistics>,
 }
 
@@ -245,7 +266,25 @@ struct AuthResponse {
 struct ApiErrorBody {
     error: Option<String>,
     code: Option<String>,
+    details: Option<serde_json::Value>,
 }
+
+#[derive(Debug)]
+pub struct CloudApiError {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+    pub details: Option<serde_json::Value>,
+}
+
+impl std::fmt::Display for CloudApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "HTTP {} [{}]: {}", self.status, self.code, self.message)
+    }
+}
+
+impl std::error::Error for CloudApiError {}
+
 
 #[derive(Serialize)]
 struct AuthRequest<'a> {
@@ -273,8 +312,9 @@ struct AuthState {
     locked: bool,
     lock_reason: String,
     policy: Option<CloudPolicy>,
-    tasks: Vec<serde_json::Value>,
+    tasks: Vec<CloudTask>,
     items: Vec<serde_json::Value>,
+    meta_defaults: Option<serde_json::Value>,
     bootstrapped_at: Option<Instant>,
     app_version: String,
 }
@@ -302,6 +342,7 @@ impl CloudAuthClient {
             policy: None,
             tasks: Vec::new(),
             items: Vec::new(),
+            meta_defaults: None,
             bootstrapped_at: None,
             app_version: String::new(),
         };
@@ -335,6 +376,12 @@ impl CloudAuthClient {
             state: Mutex::new(state),
             refresh_gate: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Return the cached task catalogue and cloud metadata defaults from /api/bootstrap.
+    pub fn tasks_and_defaults(&self) -> (Vec<CloudTask>, Option<serde_json::Value>) {
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.tasks.clone(), state.meta_defaults.clone())
     }
 
     pub fn snapshot(&self, api_url: &str) -> CloudAuthSnapshot {
@@ -394,6 +441,29 @@ impl CloudAuthClient {
         ).await?;
         self.accept_auth_response(response)?;
         self.refresh(api_url, app_version).await
+    }
+
+    pub async fn record_review(
+        &self,
+        api_url: &str,
+        app_version: &str,
+        review: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        if !review.is_object() {
+            bail!("云端质检记录必须是 JSON 对象。");
+        }
+        let token = {
+            let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.device.as_ref().map(|device| device.token.clone())
+        }.context("请先登录云端账号。")?;
+        self.request(
+            api_url,
+            app_version,
+            Method::POST,
+            "/api/reviews",
+            Some(&token),
+            Some(review),
+        ).await
     }
 
     pub async fn check_uploads_status(
@@ -497,6 +567,7 @@ impl CloudAuthClient {
             state.policy = None;
             state.tasks.clear();
             state.items.clear();
+            state.meta_defaults = None;
             state.bootstrapped_at = None;
         }
         match fs::remove_file(&self.device_path) {
@@ -542,6 +613,7 @@ impl CloudAuthClient {
             state.bootstrapped_at = None;
             state.tasks.clear();
             state.items.clear();
+            state.meta_defaults = None;
         }
         Ok(())
     }
@@ -622,6 +694,7 @@ impl CloudAuthClient {
             }
             state.tasks = data.tasks;
             state.items = data.items;
+            state.meta_defaults = data.meta_defaults;
             if data.statistics.is_some() {
                 state.statistics = data.statistics;
             }
@@ -681,18 +754,24 @@ impl CloudAuthClient {
         let bytes = response.bytes().await.context("读取云端响应失败")?;
         if !status.is_success() {
             let payload: ApiErrorBody = serde_json::from_slice(&bytes).unwrap_or(ApiErrorBody {
-                error: None, code: None,
+                error: None, code: None, details: None,
             });
+            let code = payload.code.unwrap_or_else(|| "UNKNOWN".to_owned());
             let message = payload.error.filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("云端请求失败（{}）。", status.as_u16()));
+                .unwrap_or_else(|| "云端请求失败。".to_owned());
             if status == StatusCode::UNAUTHORIZED && token.is_some() {
                 let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 state.warning = "设备账号验证失败，请重新登录或联系管理员恢复设备凭据。".to_owned();
             }
-            if status == StatusCode::UPGRADE_REQUIRED || payload.code.as_deref() == Some("CLIENT_OUTDATED") {
+            if status == StatusCode::UPGRADE_REQUIRED || code == "CLIENT_OUTDATED" {
                 bail!("当前版本已停用，请升级或配置兼容客户端版本。");
             }
-            bail!("{message}");
+            return Err(CloudApiError {
+                status: status.as_u16(),
+                code,
+                message,
+                details: payload.details,
+            }.into());
         }
         let decoded = if bytes.iter().all(u8::is_ascii_whitespace) {
             serde_json::from_value(serde_json::Value::Null).context("解析云端空响应失败")?
@@ -794,5 +873,24 @@ mod tests {
         assert_eq!(client_platform(), "win32");
         #[cfg(target_arch = "x86_64")]
         assert_eq!(client_arch(), "x64");
+    } 
+    #[test]
+    fn bootstrap_decodes_cloud_tasks_scene_alias_and_metadata_defaults() {
+        let response: BootstrapResponse = serde_json::from_value(serde_json::json!({
+            "user": {"id":"u1","username":"reviewer","supplier":"supplier"},
+            "tasks": [{
+                "id":"PRT-544",
+                "name":"Pick and place",
+                "instruction":"Move the object",
+                "scene_name":"Kitchen"
+            }],
+            "items": [],
+            "metaDefaults": {"device_sn":"robot-1","country":"CN"}
+        })).unwrap();
+        assert_eq!(response.tasks.len(), 1);
+        assert_eq!(response.tasks[0].id, "PRT-544");
+        assert_eq!(response.tasks[0].scene_name_alt, "Kitchen");
+        assert_eq!(response.meta_defaults.unwrap()["device_sn"], "robot-1");
     }
+
 }

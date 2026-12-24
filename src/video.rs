@@ -11,20 +11,28 @@ use memmap2::MmapOptions;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    io::{Read, SeekFrom},
+    io::{Read, SeekFrom, Write},
     process::Stdio,
     path::Path,
     process::Command,
-    sync::{Arc, Condvar, Mutex, OnceLock},
     collections::{HashSet, VecDeque},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+    },
     time::{Duration, UNIX_EPOCH},
 };
 use muxide::api::{MuxerBuilder, VideoCodec};
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PROTO_DEPTH: usize = 4;
-const MAX_VIDEO_CACHE_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_VIDEO_CACHE_ENTRY: u64 = 256 * 1024 * 1024;
+const DEFAULT_VIDEO_CACHE_BYTES: u64 = 384 * 1024 * 1024;
+const MAX_AUTO_VIDEO_CACHE_BYTES: u64 = 1536 * 1024 * 1024;
+const MIN_MANUAL_VIDEO_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MANUAL_VIDEO_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_VIDEO_CACHE_ENTRIES: usize = 16;
+static PREFETCH_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PREFETCH_FOREGROUND: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Deserialize)]
 pub struct VideoQuery {
@@ -163,6 +171,62 @@ pub async fn probe(Query(query): Query<VideoQuery>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+pub struct PrefetchRequest {
+    files: Vec<String>,
+    transcode: Option<String>,
+}
+
+pub async fn prefetch(Json(request): Json<PrefetchRequest>) -> Response {
+    let mut files = request.files.into_iter()
+        .map(|path| path.trim().to_owned())
+        .filter(|path| !path.is_empty())
+        .take(4)
+        .collect::<Vec<_>>();
+    files.dedup();
+    if files.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(ApiError { error: "缺少预加载文件".into() })).into_response();
+    }
+    let accepted = files.len();
+    let requested_transcode = request.transcode.unwrap_or_default();
+    let transcode = if requested_transcode.eq_ignore_ascii_case("h264") && !detect_ffmpeg() {
+        String::new()
+    } else {
+        requested_transcode
+    };
+    let generation = PREFETCH_GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let _worker = tokio::task::spawn_blocking(move || {
+        let queue = Arc::new(Mutex::new(VecDeque::from(files)));
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let queue = Arc::clone(&queue);
+                let transcode = transcode.clone();
+                scope.spawn(move || loop {
+                    if PREFETCH_GENERATION.load(Ordering::Acquire) != generation {
+                        break;
+                    }
+                    if PREFETCH_FOREGROUND.load(Ordering::Acquire) > 0 {
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    let next = queue.lock().ok().and_then(|mut items| items.pop_front());
+                    let Some(path) = next else { break; };
+                    let _ = get_cached_video_mp4_prefetch(&path, "/cam_arm_l/color/video", &transcode, generation);
+                });
+            }
+        });
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "accepted": accepted })),
+    ).into_response()
+}
+
+pub async fn cancel_prefetch() -> Response {
+    PREFETCH_GENERATION.fetch_add(1, Ordering::AcqRel);
+    Json(serde_json::json!({ "cancelled": true })).into_response()
+}
+
 pub async fn play(Query(query): Query<VideoQuery>, headers: HeaderMap) -> Response {
     let file_path = query.file.clone();
     let topic = query.topic.clone();
@@ -198,7 +262,10 @@ pub async fn play(Query(query): Query<VideoQuery>, headers: HeaderMap) -> Respon
 
     let transcode = query.transcode.unwrap_or_default();
     let range = headers.get(header::RANGE).and_then(|value| value.to_str().ok()).map(str::to_owned);
-    let result = tokio::task::spawn_blocking(move || get_cached_video_mp4(&query.file, &query.topic, &transcode)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _foreground = ForegroundVideoGuard::new();
+        get_cached_video_mp4(&query.file, &query.topic, &transcode)
+    }).await;
     match result {
         Ok(Ok(temp)) => serve_mp4_range(temp, range).await,
         Ok(Err(error)) => (StatusCode::UNPROCESSABLE_ENTITY, Json(ApiError { error: error.to_string() })).into_response(),
@@ -754,21 +821,158 @@ struct VideoCacheItem {
 struct VideoCacheState {
     entries: VecDeque<VideoCacheItem>,
     building: HashSet<String>,
+    total_bytes: u64,
+}
+
+struct VideoCacheBudget {
+    max_bytes: u64,
+    max_entries: usize,
 }
 
 static VIDEO_CACHE: OnceLock<(Mutex<VideoCacheState>, Condvar)> = OnceLock::new();
+static VIDEO_CACHE_BUDGET: OnceLock<VideoCacheBudget> = OnceLock::new();
+static PREFETCH_PROMOTED_KEYS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+struct PrefetchControl { generation: u64, key: String }
+
+struct ForegroundVideoGuard;
+
+impl ForegroundVideoGuard {
+    fn new() -> Self {
+        PREFETCH_FOREGROUND.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ForegroundVideoGuard {
+    fn drop(&mut self) {
+        PREFETCH_FOREGROUND.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn compute_video_cache_budget(total_memory: u64, manual_mib: Option<u64>) -> VideoCacheBudget {
+    let mut max_bytes = if total_memory == 0 {
+        DEFAULT_VIDEO_CACHE_BYTES
+    } else {
+        (total_memory / 16)
+            .clamp(DEFAULT_VIDEO_CACHE_BYTES, MAX_AUTO_VIDEO_CACHE_BYTES)
+    };
+    if let Some(mib) = manual_mib.filter(|value| *value > 0) {
+        max_bytes = mib.saturating_mul(1024 * 1024)
+            .clamp(MIN_MANUAL_VIDEO_CACHE_BYTES, MAX_MANUAL_VIDEO_CACHE_BYTES);
+    }
+    max_bytes = (max_bytes / (1024 * 1024)) * (1024 * 1024);
+    VideoCacheBudget { max_bytes, max_entries: MAX_VIDEO_CACHE_ENTRIES }
+}
+
+fn video_cache_budget() -> &'static VideoCacheBudget {
+    VIDEO_CACHE_BUDGET.get_or_init(|| {
+        let manual_mib = std::env::var("MCAP_QC_CACHE_MB")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok());
+        compute_video_cache_budget(detect_system_memory_bytes(), manual_mib)
+    })
+}
+
+fn detect_system_memory_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            if let Some(value) = meminfo.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                (fields.next()? == "MemTotal:").then(|| fields.next()?.parse::<u64>().ok()).flatten()
+            }) {
+                return value.saturating_mul(1024);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            length: u32,
+            memory_load: u32,
+            total_phys: u64,
+            avail_phys: u64,
+            total_page_file: u64,
+            avail_page_file: u64,
+            total_virtual: u64,
+            avail_virtual: u64,
+            avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            memory_load: 0,
+            total_phys: 0,
+            avail_phys: 0,
+            total_page_file: 0,
+            avail_page_file: 0,
+            total_virtual: 0,
+            avail_virtual: 0,
+            avail_extended_virtual: 0,
+        };
+        // SAFETY: the Windows API fills the repr(C) structure whose size is supplied in length.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            return status.total_phys;
+        }
+    }
+    0
+}
 
 fn get_cached_video_mp4(
     path: &str,
     topic: &str,
     transcode: &str,
 ) -> anyhow::Result<Arc<tempfile::NamedTempFile>> {
+    get_cached_video_mp4_inner(path, topic, transcode, None)
+}
+
+fn get_cached_video_mp4_prefetch(
+    path: &str,
+    topic: &str,
+    transcode: &str,
+    generation: u64,
+) -> anyhow::Result<Arc<tempfile::NamedTempFile>> {
+    get_cached_video_mp4_inner(path, topic, transcode, Some(generation))
+}
+
+fn prefetch_cancelled_for(control: Option<&PrefetchControl>, current_generation: u64, promoted: bool) -> bool {
+    control.is_some_and(|control| current_generation != control.generation && !promoted)
+}
+
+fn prefetch_cancelled(control: Option<&PrefetchControl>) -> bool {
+    let promoted = control.is_some_and(|control| {
+        PREFETCH_PROMOTED_KEYS.get_or_init(|| Mutex::new(HashSet::new()))
+            .lock().map(|keys| keys.contains(&control.key)).unwrap_or(false)
+    });
+    prefetch_cancelled_for(control, PREFETCH_GENERATION.load(Ordering::Acquire), promoted)
+}
+
+fn check_prefetch_cancel(control: Option<&PrefetchControl>) -> anyhow::Result<()> {
+    if prefetch_cancelled(control) { anyhow::bail!("视频预加载已取消"); }
+    Ok(())
+}
+
+fn get_cached_video_mp4_inner(
+    path: &str,
+    topic: &str,
+    transcode: &str,
+    generation: Option<u64>,
+) -> anyhow::Result<Arc<tempfile::NamedTempFile>> {
+    if generation.is_some_and(|expected| PREFETCH_GENERATION.load(Ordering::Acquire) != expected) { anyhow::bail!("视频预加载已取消"); }
     let key = video_cache_key(path, topic, transcode)?;
+    let control = generation.map(|generation| PrefetchControl { generation, key: key.clone() });
+    let budget = video_cache_budget();
     let (lock, ready) = VIDEO_CACHE.get_or_init(|| {
         (Mutex::new(VideoCacheState::default()), Condvar::new())
     });
 
     loop {
+        check_prefetch_cancel(control.as_ref())?;
         let mut state = lock.lock().map_err(|_| anyhow::anyhow!("视频缓存锁已损坏"))?;
         if let Some(index) = state.entries.iter().position(|entry| entry.key == key) {
             let item = state.entries.remove(index).expect("cache index was checked");
@@ -776,40 +980,51 @@ fn get_cached_video_mp4(
             state.entries.push_back(item);
             return Ok(file);
         }
-        if state.building.insert(key.clone()) {
+        if state.building.contains(&key) {
+            if generation.is_none() {
+                if let Ok(mut promoted) = PREFETCH_PROMOTED_KEYS.get_or_init(|| Mutex::new(HashSet::new())).lock() { promoted.insert(key.clone()); }
+            }
+        } else {
+            state.building.insert(key.clone());
             break;
         }
-        drop(ready.wait(state).map_err(|_| anyhow::anyhow!("视频缓存锁已损坏"))?);
+        let (guard, _) = ready.wait_timeout(state, Duration::from_millis(50))
+            .map_err(|_| anyhow::anyhow!("视频缓存锁已损坏"))?;
+        drop(guard);
     }
 
     // Build outside the global cache lock: different MCAP files can be muxed concurrently.
     // Requests for the same key wait above and reuse the single completed result.
     let built = (|| -> anyhow::Result<(Arc<tempfile::NamedTempFile>, u64)> {
-        let (temp, codec) = build_video_mp4(path, topic)?;
+        let (temp, codec) = build_video_mp4(path, topic, control.as_ref())?;
+        check_prefetch_cancel(control.as_ref())?;
         let temp = if codec == "h265" && transcode.eq_ignore_ascii_case("h264") {
-            transcode_h265_to_h264(temp)?
+            transcode_h265_to_h264(temp, control.as_ref())?
         } else {
             temp
         };
+        check_prefetch_cancel(control.as_ref())?;
         let size = temp.as_file().metadata()?.len();
         Ok((Arc::new(temp), size))
     })();
 
     let mut state = lock.lock().map_err(|_| anyhow::anyhow!("视频缓存锁已损坏"))?;
     state.building.remove(&key);
+    if let Ok(mut promoted) = PREFETCH_PROMOTED_KEYS.get_or_init(|| Mutex::new(HashSet::new())).lock() { promoted.remove(&key); }
     if let Ok((file, size)) = &built {
-        if *size <= MAX_VIDEO_CACHE_ENTRY {
-            while state.entries.len() >= 4
-                || state.entries.iter().map(|entry| entry.size).sum::<u64>()
-                    .saturating_add(*size) > MAX_VIDEO_CACHE_BYTES
+        if *size <= budget.max_bytes {
+            while state.entries.len() >= budget.max_entries
+                || state.total_bytes.saturating_add(*size) > budget.max_bytes
             {
-                if state.entries.pop_front().is_none() { break; }
+                let Some(oldest) = state.entries.pop_front() else { break; };
+                state.total_bytes = state.total_bytes.saturating_sub(oldest.size);
             }
             state.entries.push_back(VideoCacheItem {
                 key,
                 file: file.clone(),
                 size: *size,
             });
+            state.total_bytes = state.total_bytes.saturating_add(*size);
         }
     }
     ready.notify_all();
@@ -817,12 +1032,15 @@ fn get_cached_video_mp4(
 }
 
 fn video_cache_key(path: &str, topic: &str, transcode: &str) -> anyhow::Result<String> {
-    let metadata = std::fs::metadata(path)?;
+    // Normalize relative paths, "." segments, and symlink aliases so the same
+    // MCAP file cannot occupy multiple cache entries under different spellings.
+    let canonical_path = Path::new(path).canonicalize()?;
+    let metadata = std::fs::metadata(&canonical_path)?;
     let modified = metadata.modified().unwrap_or(UNIX_EPOCH)
         .duration_since(UNIX_EPOCH).unwrap_or_default();
     Ok(format!(
         "{}|{}|{}|{}|{}|{}|{}",
-        path,
+        canonical_path.display(),
         metadata.len(),
         modified.as_secs(),
         modified.subsec_nanos(),
@@ -883,7 +1101,7 @@ fn is_keyframe_payload(codec: &str, data: &[u8]) -> bool {
     })
 }
 
-fn scan_video_metadata(path: &str, topic: &str) -> anyhow::Result<VideoMetadata> {
+fn scan_video_metadata(path: &str, topic: &str, control: Option<&PrefetchControl>) -> anyhow::Result<VideoMetadata> {
     let (_file, mmap) = open_messages(path)?;
     let mut codec: Option<&'static str> = None;
     let mut vps: Option<Vec<u8>> = None;
@@ -896,6 +1114,7 @@ fn scan_video_metadata(path: &str, topic: &str) -> anyhow::Result<VideoMetadata>
     let mut deltas = Vec::with_capacity(FRAME_DELTA_SAMPLE_LIMIT);
 
     for item in mcap::MessageStream::new(&mmap[..])? {
+        check_prefetch_cancel(control)?;
         let message = item?;
         if message.channel.topic != topic {
             continue;
@@ -982,9 +1201,10 @@ fn scan_video_metadata(path: &str, topic: &str) -> anyhow::Result<VideoMetadata>
     })
 }
 
-fn build_video_mp4(path: &str, topic: &str) -> anyhow::Result<(tempfile::NamedTempFile, &'static str)> {
+fn build_video_mp4(path: &str, topic: &str, control: Option<&PrefetchControl>) -> anyhow::Result<(tempfile::NamedTempFile, &'static str)> {
     // Pass 1: retain only codec configuration and a bounded frame-interval sample.
-    let metadata = scan_video_metadata(path, topic)?;
+    let metadata = scan_video_metadata(path, topic, control)?;
+    check_prefetch_cancel(control)?;
     let fps = (1_000_000_000f64 / metadata.fallback_delta as f64).clamp(1.0, 240.0);
     let video_codec = if metadata.codec == "h264" { VideoCodec::H264 } else { VideoCodec::H265 };
     let temp = tempfile::Builder::new().suffix(".mp4").tempfile()?;
@@ -1010,6 +1230,7 @@ fn build_video_mp4(path: &str, topic: &str) -> anyhow::Result<(tempfile::NamedTe
     let mut adjusted_timestamp = 0u64;
     let mut written = 0usize;
     for item in mcap::MessageStream::new(&mmap[..])? {
+        check_prefetch_cancel(control)?;
         let message = item?;
         if message.channel.topic != topic {
             continue;
@@ -1071,7 +1292,10 @@ fn build_video_mp4(path: &str, topic: &str) -> anyhow::Result<(tempfile::NamedTe
     Ok((output, metadata.codec))
 }
 
-fn transcode_h265_to_h264(input: tempfile::NamedTempFile) -> anyhow::Result<tempfile::NamedTempFile> {
+fn transcode_h265_to_h264(
+    input: tempfile::NamedTempFile,
+    control: Option<&PrefetchControl>,
+) -> anyhow::Result<tempfile::NamedTempFile> {
     if !detect_ffmpeg() {
         anyhow::bail!("当前系统未安装 FFmpeg，无法将 H.265 转码为 H.264");
     }
@@ -1092,10 +1316,58 @@ fn transcode_h265_to_h264(input: tempfile::NamedTempFile) -> anyhow::Result<temp
         let _ = stderr.read_to_end(&mut bytes);
         bytes
     });
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+    let stdout_reader = std::thread::spawn(move || {
+        loop {
+            let mut chunk = vec![0u8; 1024 * 1024];
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    chunk.truncate(count);
+                    if sender.send(chunk).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
     let mut output = tempfile::Builder::new().suffix(".mp4").tempfile()?;
-    let copied = std::io::copy(&mut stdout, output.as_file_mut())?;
-    drop(stdout);
+    let mut copied = 0u64;
+    loop {
+        if prefetch_cancelled(control) {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(receiver);
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            anyhow::bail!("视频预加载已取消");
+        }
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(chunk) => {
+                copied = copied.saturating_add(chunk.len() as u64);
+                if copied > MAX_VIDEO_OUTPUT_BYTES {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(receiver);
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    anyhow::bail!("FFmpeg 转码输出超过 16 GiB 安全上限");
+                }
+                if let Err(error) = output.as_file_mut().write_all(&chunk) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(receiver);
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(error.into());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
     let status = child.wait()?;
+    let _ = stdout_reader.join();
     let stderr = stderr_reader.join().unwrap_or_default();
     if !status.success() {
         let detail = String::from_utf8_lossy(&stderr);
@@ -1299,6 +1571,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn foreground_only_promotes_matching_prefetch_build() {
+        let control = PrefetchControl { generation: 7, key: "episode-a".into() };
+        assert!(prefetch_cancelled_for(Some(&control), 8, false));
+        assert!(!prefetch_cancelled_for(Some(&control), 8, true));
+        assert!(!prefetch_cancelled_for(Some(&control), 7, false));
+        assert!(!prefetch_cancelled_for(None, 8, false));
+    }
+
+    #[test]
+    fn video_cache_key_normalizes_relative_segments() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("episode.mcap");
+        std::fs::write(&file, b"mcap").unwrap();
+        let alias = directory.path().join(".").join("episode.mcap");
+        let first = video_cache_key(file.to_str().unwrap(), "/cam_arm_l/color/video", "").unwrap();
+        let second = video_cache_key(alias.to_str().unwrap(), "/cam_arm_l/color/video", "").unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn video_cache_budget_matches_go_memory_policy() {
+        let mib = 1024 * 1024;
+        let gib = 1024 * mib;
+        for (memory, expected) in [
+            (0, 384 * mib),
+            (4 * gib, 384 * mib),
+            (8 * gib, 512 * mib),
+            (12 * gib, 768 * mib),
+            (16 * gib, 1024 * mib),
+            (24 * gib, 1536 * mib),
+            (32 * gib, 1536 * mib),
+        ] {
+            assert_eq!(compute_video_cache_budget(memory, None).max_bytes, expected);
+        }
+        assert_eq!(compute_video_cache_budget(16 * gib, Some(2048)).max_bytes, 2048 * mib);
+        assert_eq!(compute_video_cache_budget(16 * gib, Some(16)).max_bytes, 64 * mib);
+        assert_eq!(compute_video_cache_budget(16 * gib, Some(8192)).max_bytes, 4096 * mib);
+        assert_eq!(compute_video_cache_budget(16 * gib, Some(0)).max_bytes, 1024 * mib);
+        assert_eq!(compute_video_cache_budget(16 * gib, None).max_entries, 16);
+    }
+
+    #[test]
     fn protobuf_compressed_video_keeps_h264_access_unit() {
         let sample = [
             0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x41, 0xfa, 0x10,
@@ -1453,7 +1767,7 @@ mod tests {
         let mp4 = muxer.into_writer();
         let bytes = std::fs::read(mp4.path()).unwrap();
         assert!(bytes.windows(4).any(|part| part == b"ftyp"));
-        let transcoded = transcode_h265_to_h264(mp4).unwrap();
+        let transcoded = transcode_h265_to_h264(mp4, None).unwrap();
         let transcoded_bytes = std::fs::read(transcoded.path()).unwrap();
         assert!(transcoded_bytes.windows(4).any(|part| part == b"ftyp"));
         let verify = Command::new("ffmpeg")

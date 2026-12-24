@@ -7,7 +7,7 @@
     sortBy: "operate_time", sortOrder: "desc", scheduleRows: []
   };
   const el = {
-    scanPanel: $("scanPanel"), statsPanel: $("statsPanel"), scanTab: $("tabScanBtn"), statsTab: $("tabStatsBtn"),
+    scanPanel: $("scanPanel"), statsPanel: $("statsPanel"), uploadPanel: $("uploadPanel"), scanTab: $("tabScanBtn"), statsTab: $("tabStatsBtn"), uploadTab: $("tabUploadBtn"),
     form: $("statsFilterForm"), dateFrom: $("statsDateFrom"), dateTo: $("statsDateTo"),
     operator: $("statsOperatorSelect"), task: $("statsTaskSelect"), qc: $("statsQcSelect"),
     scan: $("statsScanSelect"), uploaded: $("statsUploadSelect"), keyword: $("statsKeywordInput"),
@@ -43,6 +43,17 @@
     const units = ["B", "KB", "MB", "GB", "TB"];
     while (n >= 1024 && unit < 4) { n /= 1024; unit += 1; }
     return n.toFixed(unit ? 2 : 0) + " " + units[unit];
+  }
+  function uploadTime(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return "-";
+    const date = new Date(raw);
+    if (Number.isNaN(date.getTime())) {
+      return raw.replace("T", " ").replace(/\\.\\d+(?=Z|[+-]\\d{2}:?\\d{2}$)/, "").replace(/Z$/, "");
+    }
+    const pad = (part) => String(part).padStart(2, "0");
+    return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) +
+      " " + pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds());
   }
   function banner(message) {
     el.error.textContent = message || "";
@@ -320,7 +331,7 @@
       const p = document.createElement("p"); p.className = "results-empty-note"; p.textContent = "当前筛选条件下没有数据。";
       el.episodes.append(p); return;
     }
-    const t = table(["操作时间", "采集人员", "任务", "质检状态", "扫描状态", "主视频时长", "帧数", "上传", "文件大小", "排班提醒", "详情"]);
+    const t = table(["操作时间", "采集人员", "任务", "质检状态", "扫描状态", "主视频时长", "上传时间", "上传", "文件大小", "排班提醒", "详情"]);
     items.forEach((item) => {
       const tr = document.createElement("tr");
       cell(tr, item.operateTime || item.operateDate || "-");
@@ -330,7 +341,8 @@
       cell(tr, statusLabel(item.qcStatus));
       cell(tr, statusLabel(item.scanStatus));
       cell(tr, hms(item.primaryDurationNs), true);
-      cell(tr, Number(item.primaryFrameCount || 0).toLocaleString(), true);
+      const uploadTimeCell = cell(tr, uploadTime(item.uploadCompletedAt), true);
+      if (item.uploadCompletedAt) uploadTimeCell.title = item.uploadCompletedAt;
       cell(tr, item.uploaded ? "已上传" : "未上传");
       cell(tr, bytes(item.finFileSize), true);
       const warn = cell(tr, item.scheduleWarning || "-", false, item.scheduleWarning || "");
@@ -560,13 +572,17 @@
     }
   }
 
-  function switchTab(showStats) {
-    el.scanPanel.hidden = showStats;
+  function switchTab(view) {
+    const showScan = view === "scan";
+    const showStats = view === "stats";
+    const showUpload = view === "upload";
+    el.scanPanel.hidden = !showScan;
     el.statsPanel.hidden = !showStats;
-    el.scanTab.classList.toggle("is-active", !showStats);
-    el.statsTab.classList.toggle("is-active", showStats);
-    el.scanTab.setAttribute("aria-selected", String(!showStats));
-    el.statsTab.setAttribute("aria-selected", String(showStats));
+    el.uploadPanel.hidden = !showUpload;
+    for (const [tab, active] of [[el.scanTab, showScan], [el.statsTab, showStats], [el.uploadTab, showUpload]]) {
+      tab.classList.toggle("is-active", active);
+      tab.setAttribute("aria-selected", String(active));
+    }
     if (showStats && !state.loaded) load();
   }
   async function openScheduleDialog() {
@@ -713,8 +729,9 @@
       el.scheduleImportFileName.textContent = file ? file.name : "未选择文件";
     });
     el.scheduleSave.addEventListener("click", saveScheduleRows);
-    el.scanTab.addEventListener("click", () => switchTab(false));
-    el.statsTab.addEventListener("click", () => switchTab(true));
+    el.scanTab.addEventListener("click", () => switchTab("scan"));
+    el.statsTab.addEventListener("click", () => switchTab("stats"));
+    el.uploadTab.addEventListener("click", () => switchTab("upload"));
     el.form.addEventListener("submit", (event) => { event.preventDefault(); state.page = 1; load(); });
     el.refresh.addEventListener("click", load);
     el.export.addEventListener("click", () => {
