@@ -3112,3 +3112,47 @@ mod upload_record_reconcile_tests {
         assert_eq!(other_account.1, "other-account/prefix/");
     }
 }
+
+
+#[cfg(test)]
+mod upload_history_index_migration_tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_global_upload_history_index_to_account_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-upload-history.sqlite");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch(
+                "CREATE TABLE upload_records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id TEXT NOT NULL DEFAULT '',
+                    episode_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL DEFAULT '',
+                    upload_id TEXT NOT NULL DEFAULT '',
+                    started_at TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE UNIQUE INDEX idx_upload_records_source_upload
+                   ON upload_records(source_id, upload_id);"
+            ).unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        let connection = store.connection.lock().unwrap();
+        let legacy_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type='index' AND name='idx_upload_records_source_upload'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        let scoped_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type='index' AND name='idx_upload_records_owner_source_upload'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(legacy_count, 0);
+        assert_eq!(scoped_count, 1);
+    }
+}
