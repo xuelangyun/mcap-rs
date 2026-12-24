@@ -1108,6 +1108,7 @@ impl Store {
         owner_id: &str,
         source_id: &str,
         upload_id: &str,
+        prefix: &str,
         completed_at: &str,
     ) -> Result<bool> {
         if owner_id.trim().is_empty() || source_id.trim().is_empty() || upload_id.trim().is_empty() {
@@ -1117,17 +1118,18 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
         Ok(connection.execute(
             "UPDATE upload_tasks SET
-                status='completed', progress=1.0,
+                status='completed', prefix=COALESCE(NULLIF(?4,''),prefix), progress=1.0,
                 transferred_bytes=CASE WHEN total_bytes>0 THEN total_bytes ELSE transferred_bytes END,
                 speed_bytes_per_sec=0, current_file='', error_message='',
                 retry_at_unix_ms=0, retry_count=0, manual_retry_only=0,
-                completed_at=COALESCE(NULLIF(?4,''),completed_at), updated_at=?5
+                completed_at=COALESCE(NULLIF(?5,''),completed_at), updated_at=?6
              WHERE owner_id=?1 AND source_id=?2 AND upload_id=?3
                AND status IN ('queued','paused','error','cancelled')",
             params![
                 owner_id.trim(),
                 source_id.trim().replace('\\', "/"),
                 upload_id.trim(),
+                prefix,
                 completed_at,
                 chrono::Utc::now().to_rfc3339()
             ],
@@ -3205,6 +3207,7 @@ mod upload_task_reconcile_tests {
             episode_id: "episode-uuid".to_owned(),
             status: "error".to_owned(),
             upload_id: "session-a".to_owned(),
+            prefix: "stale/prefix/".to_owned(),
             total_bytes: 4096,
             transferred_bytes: 1024,
             retry_count: 3,
@@ -3235,12 +3238,13 @@ mod upload_task_reconcile_tests {
             "user-a", "task/active", "session-a", "2026-12-24T10:00:00Z",
         ).unwrap());
         assert!(store.reconcile_upload_task(
-            "user-a", "task/episode", "session-a", "2026-12-24T10:00:00Z",
+            "user-a", "task/episode", "session-a", "fresh/prefix/", "2026-12-24T10:00:00Z",
         ).unwrap());
 
         let tasks = store.load_upload_tasks("user-a").unwrap();
         let completed = tasks.iter().find(|task| task.source_id == "task/episode").unwrap();
         assert_eq!(completed.status, "completed");
+        assert_eq!(completed.prefix, "fresh/prefix/");
         assert_eq!(completed.progress, 1.0);
         assert_eq!(completed.transferred_bytes, 4096);
         assert_eq!(completed.retry_count, 0);
