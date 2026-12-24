@@ -3286,7 +3286,7 @@ async fn cancel_upload_for_review_undo(
             .map_err(|error| format!("读取上传数据失败：{error}"))?
             .map_err(|error| format!("读取上传数据失败：{error}"))?;
         let row = snapshot.episodes.into_iter()
-            .find(|row| row.id.replace('\\\\', "/") == source_id)
+            .find(|row| row.id.replace('\\', "/") == source_id)
             .ok_or_else(|| "上传任务对应的本地数据不可用，无法确认云端完成状态；已阻止撤销质检".to_owned())?;
         let identity = crate::uploader::compute_recording_identity(
             Path::new(&row.directory),
@@ -3308,7 +3308,7 @@ async fn cancel_upload_for_review_undo(
             },
         ).await.map_err(|error| format!("核对云端上传完成状态失败，已阻止撤销质检：{error}"))?;
         if let Some(confirmed) = status.uploads.iter()
-            .find(|upload| upload.source_id.replace('\\\\', "/") == source_id)
+            .find(|upload| upload.source_id.replace('\\', "/") == source_id)
         {
             if confirmed.identity.final_file != identity.final_file
                 || confirmed.identity.size != identity.size as i64
