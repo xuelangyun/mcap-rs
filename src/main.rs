@@ -2723,6 +2723,7 @@ async fn reconcile_local_upload_task(
     owner_id: &str,
     source_id: &str,
     upload_id: &str,
+    prefix: &str,
     completed_at: &str,
 ) -> anyhow::Result<bool> {
     let key = upload_control_key(owner_id, source_id);
@@ -2731,7 +2732,7 @@ async fn reconcile_local_upload_task(
     if state.upload_controls.lock().await.contains_key(&key) {
         return Ok(false);
     }
-    state.store.reconcile_upload_task(owner_id, source_id, upload_id, completed_at)
+    state.store.reconcile_upload_task(owner_id, source_id, upload_id, prefix, completed_at)
 }
 
 #[derive(Serialize)]
@@ -2894,7 +2895,7 @@ async fn upload_reconcile(
                             }),
                         }
                         match reconcile_local_upload_task(
-                            &state, &user.id, &key, &upload.upload_id, &receipt.completed_at,
+                            &state, &user.id, &key, &upload.upload_id, &receipt.prefix, &receipt.completed_at,
                         ).await {
                             Ok(true) => {
                                 result.tasks_completed += 1;
@@ -2942,7 +2943,7 @@ async fn upload_reconcile(
                             }),
                         }
                         match reconcile_local_upload_task(
-                            &state, &user.id, &key, &upload.upload_id, &receipt.completed_at,
+                            &state, &user.id, &key, &upload.upload_id, &receipt.prefix, &receipt.completed_at,
                         ).await {
                             Ok(true) => {
                                 result.tasks_completed += 1;
