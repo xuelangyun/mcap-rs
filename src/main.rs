@@ -2811,22 +2811,23 @@ async fn upload_reconcile(
                 continue;
             }
             if row.uploaded {
-                let receipt = match crate::uploader::read_upload_receipt(
+                // The existing local receipt can belong to an older OSS upload
+                // session for the same recording. Once cloud identity is verified,
+                // rewrite it from the authoritative cloud completion record before
+                // refreshing SQLite; merely re-saving the old receipt can preserve
+                // a stale upload_id/prefix/completed_at indefinitely.
+                let receipt = match crate::uploader::write_upload_receipt(
                     std::path::Path::new(&row.directory),
                     std::path::Path::new(&row.file),
+                    &upload.upload_id,
+                    &upload.prefix,
+                    &upload.completed_at,
                 ) {
-                    Ok(Some(receipt)) => receipt,
-                    Ok(None) => {
-                        result.errors.push(UploadReconcileError {
-                            id: row.id.clone(),
-                            error: "扫描时回执有效，但读取时已不存在".to_owned(),
-                        });
-                        continue;
-                    }
+                    Ok(receipt) => receipt,
                     Err(error) => {
                         result.errors.push(UploadReconcileError {
                             id: row.id.clone(),
-                            error: error.to_string(),
+                            error: format!("云端已确认完成，但更新本地上传回执失败：{error}"),
                         });
                         continue;
                     }
@@ -2835,7 +2836,7 @@ async fn upload_reconcile(
                     Ok(_) => result.verified += 1,
                     Err(error) => result.errors.push(UploadReconcileError {
                         id: row.id.clone(),
-                        error: format!("本地回执有效，但更新统计数据库失败：{error}"),
+                        error: format!("回执已按云端记录更新，但更新统计数据库失败：{error}"),
                     }),
                 }
                 continue;
