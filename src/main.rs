@@ -1191,8 +1191,11 @@ async fn execute_upload_task(
         .find(|row| row.id.replace('\\', "/") == task.source_id)
         .context("上传数据已不在当前采集目录中")?;
     anyhow::ensure!(row.uuid == task.episode_id, "采集数据 UUID 已变化，拒绝继续上传");
-    anyhow::ensure!(row.status == "pass" && !row.uploaded && row.error.is_empty(),
-        "只有目录状态正常、尚未上传的合格数据可以上传");
+    anyhow::ensure!(row.status == "pass" && row.error.is_empty(),
+        "只有目录状态正常、无错误的合格数据可以上传");
+    // A receipt may have been persisted just before a crash while history/task
+    // state was not. Allow that task to reach the cloud-status reconciliation
+    // below; if the cloud has no matching completion, do not start a new upload.
 
     if control.load(Ordering::Acquire) != 0 { return Ok(()); }
     task.status = "preparing".to_owned();
@@ -1279,6 +1282,10 @@ async fn execute_upload_task(
         }
         return Ok(());
     }
+    anyhow::ensure!(
+        !row.uploaded,
+        "本地已有上传回执，但云端未确认对应完成记录；为避免重复上传，已停止自动恢复"
+    );
     let review = status.reviews.iter().find(|review|
         review.user_id == user.id
             && cloud_review_matches_episode(review, &review.id, &task.source_id, &row.uuid)
