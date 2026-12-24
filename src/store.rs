@@ -1101,6 +1101,39 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Complete a persisted task only when it still refers to the exact cloud
+    /// upload session and is not in an active worker phase.
+    pub fn reconcile_upload_task(
+        &self,
+        owner_id: &str,
+        source_id: &str,
+        upload_id: &str,
+        completed_at: &str,
+    ) -> Result<bool> {
+        if owner_id.trim().is_empty() || source_id.trim().is_empty() || upload_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        Ok(connection.execute(
+            "UPDATE upload_tasks SET
+                status='completed', progress=1.0,
+                transferred_bytes=CASE WHEN total_bytes>0 THEN total_bytes ELSE transferred_bytes END,
+                speed_bytes_per_sec=0, current_file='', error_message='',
+                retry_at_unix_ms=0, retry_count=0, manual_retry_only=0,
+                completed_at=COALESCE(NULLIF(?4,''),completed_at), updated_at=?5
+             WHERE owner_id=?1 AND source_id=?2 AND upload_id=?3
+               AND status IN ('queued','paused','error','cancelled')",
+            params![
+                owner_id.trim(),
+                source_id.trim().replace('\\', "/"),
+                upload_id.trim(),
+                completed_at,
+                chrono::Utc::now().to_rfc3339()
+            ],
+        )? > 0)
+    }
+
     pub fn update_upload_task_if_status(
         &self,
         task: &UploadTaskRecord,
@@ -3154,5 +3187,69 @@ mod upload_history_index_migration_tests {
         ).unwrap();
         assert_eq!(legacy_count, 0);
         assert_eq!(scoped_count, 1);
+    }
+}
+
+
+#[cfg(test)]
+mod upload_task_reconcile_tests {
+    use super::*;
+
+    #[test]
+    fn reconciliation_completes_only_matching_non_active_upload_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("upload-tasks.sqlite")).unwrap();
+        let base = UploadTaskRecord {
+            owner_id: "user-a".to_owned(),
+            source_id: "task/episode".to_owned(),
+            episode_id: "episode-uuid".to_owned(),
+            status: "error".to_owned(),
+            upload_id: "session-a".to_owned(),
+            total_bytes: 4096,
+            transferred_bytes: 1024,
+            retry_count: 3,
+            retry_at_unix_ms: 1234,
+            error_message: "interrupted".to_owned(),
+            ..Default::default()
+        };
+        store.upsert_upload_task(&base).unwrap();
+        store.upsert_upload_task(&UploadTaskRecord {
+            owner_id: "user-b".to_owned(),
+            status: "paused".to_owned(),
+            ..base.clone()
+        }).unwrap();
+        store.upsert_upload_task(&UploadTaskRecord {
+            owner_id: "user-a".to_owned(),
+            source_id: "task/active".to_owned(),
+            status: "uploading".to_owned(),
+            ..base.clone()
+        }).unwrap();
+
+        assert!(!store.reconcile_upload_task(
+            "user-a", "task/episode", "different-session", "2026-12-24T10:00:00Z",
+        ).unwrap());
+        assert!(!store.reconcile_upload_task(
+            "user-b", "task/episode", "session-a", "2026-12-24T10:00:00Z",
+        ).unwrap());
+        assert!(!store.reconcile_upload_task(
+            "user-a", "task/active", "session-a", "2026-12-24T10:00:00Z",
+        ).unwrap());
+        assert!(store.reconcile_upload_task(
+            "user-a", "task/episode", "session-a", "2026-12-24T10:00:00Z",
+        ).unwrap());
+
+        let tasks = store.load_upload_tasks("user-a").unwrap();
+        let completed = tasks.iter().find(|task| task.source_id == "task/episode").unwrap();
+        assert_eq!(completed.status, "completed");
+        assert_eq!(completed.progress, 1.0);
+        assert_eq!(completed.transferred_bytes, 4096);
+        assert_eq!(completed.retry_count, 0);
+        assert_eq!(completed.retry_at_unix_ms, 0);
+        assert!(completed.error_message.is_empty());
+        assert_eq!(completed.completed_at, "2026-12-24T10:00:00Z");
+        let active = tasks.iter().find(|task| task.source_id == "task/active").unwrap();
+        assert_eq!(active.status, "uploading");
+        let other_account = store.load_upload_tasks("user-b").unwrap();
+        assert_eq!(other_account[0].status, "paused");
     }
 }
