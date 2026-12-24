@@ -3256,6 +3256,19 @@ async fn upload_review(
     }
 }
 
+async fn has_local_upload_receipt_for_undo(
+    state: &StateData,
+    source_id: &str,
+) -> Result<bool, String> {
+    let library = state.upload_library.clone();
+    let snapshot = tokio::task::spawn_blocking(move || library.refresh())
+        .await
+        .map_err(|error| format!("读取上传数据失败：{error}"))?;
+    Ok(snapshot.episodes.iter().any(|row| {
+        row.id.replace('\\', "/") == source_id && row.uploaded
+    }))
+}
+
 async fn cancel_upload_for_review_undo(
     state: &StateData,
     source_id: &str,
@@ -3269,11 +3282,17 @@ async fn cancel_upload_for_review_undo(
         if has_task {
             return Err("该数据存在上传任务，但当前未登录对应云端账号；请登录后核对云端完成状态，再撤销质检".to_owned());
         }
+        if has_local_upload_receipt_for_undo(state, source_id).await? {
+            return Err("本地已有上传完成回执，不能撤销质检".to_owned());
+        }
         return Ok(());
     };
     let tasks = state.store.load_upload_tasks_by_ids(&user.id, &[source_id.to_owned()])
         .map_err(|error| format!("读取上传任务状态失败：{error}"))?;
     let Some(task) = tasks.into_iter().find(|task| task.source_id == source_id) else {
+        if has_local_upload_receipt_for_undo(state, source_id).await? {
+            return Err("本地已有上传完成回执，不能撤销质检".to_owned());
+        }
         return Ok(());
     };
     if task.status == "completed" {
