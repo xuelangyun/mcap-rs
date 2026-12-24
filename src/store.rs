@@ -1057,6 +1057,44 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Refresh an existing history row only for the exact cloud account and upload
+    /// session confirmed by reconciliation. Never synthesize incomplete OSS metadata.
+    pub fn reconcile_upload_record(
+        &self,
+        owner_id: &str,
+        source_id: &str,
+        upload_id: &str,
+        receipt: &crate::uploader::UploadReceipt,
+    ) -> Result<bool> {
+        if owner_id.trim().is_empty()
+            || source_id.trim().is_empty()
+            || upload_id.trim().is_empty()
+            || receipt.status != "complete"
+            || receipt.upload_id != upload_id
+        {
+            return Ok(false);
+        }
+        let receipt_json = serde_json::to_string(receipt)?;
+        let connection = self.connection.lock()
+            .map_err(|_| anyhow::anyhow!("SQLite 数据库锁异常"))?;
+        let changed = connection.execute(
+            "UPDATE upload_records SET
+                status='completed', prefix=?4, receipt_json=?5, error_message='',
+                completed_at=COALESCE(NULLIF(?6,''),completed_at), updated_at=?7
+             WHERE user_id=?1 AND source_id=?2 AND upload_id=?3",
+            params![
+                owner_id.trim(),
+                source_id.trim().replace('\\', "/"),
+                upload_id.trim(),
+                receipt.prefix,
+                receipt_json,
+                receipt.completed_at,
+                chrono::Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn update_upload_task_if_status(
         &self,
         task: &UploadTaskRecord,
@@ -2982,5 +3020,66 @@ mod upload_review_sync_tests {
         assert!(reopened.pending_review_sync("user-a").unwrap().iter().any(|row| row.0 == "task/episode-1"));
         assert_eq!(reopened.pending_review_sync("user-b").unwrap().len(), 1);
         reopened.finish_review_sync("user-b", "task/episode-1").unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod upload_record_reconcile_tests {
+    use super::*;
+
+    #[test]
+    fn reconciliation_updates_only_the_exact_account_and_upload_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("upload-history.sqlite")).unwrap();
+        store.upsert_upload_record(&UploadRecord {
+            source_id: "task/episode".to_owned(),
+            episode_id: "episode-uuid".to_owned(),
+            owner_id: "user-a".to_owned(),
+            upload_id: "upload-session-1".to_owned(),
+            prefix: "old/prefix/".to_owned(),
+            status: "error".to_owned(),
+            error_message: "interrupted".to_owned(),
+            ..Default::default()
+        }).unwrap();
+
+        let receipt = crate::uploader::UploadReceipt {
+            status: "complete".to_owned(),
+            upload_id: "upload-session-1".to_owned(),
+            prefix: "new/prefix/".to_owned(),
+            completed_at: "2026-12-24T10:00:00Z".to_owned(),
+            identity: crate::uploader::RecordingIdentity {
+                final_file: "capture.FIN.mcap".to_owned(),
+                size: 1024,
+                mtime_ms: 1_700_000_000_000.0,
+                record_sha256: Some("a".repeat(64)),
+            },
+        };
+
+        assert!(!store.reconcile_upload_record(
+            "user-b", "task/episode", "upload-session-1", &receipt,
+        ).unwrap());
+        assert!(!store.reconcile_upload_record(
+            "user-a", "task/episode", "different-session", &receipt,
+        ).unwrap());
+        assert!(store.reconcile_upload_record(
+            "user-a", "task/episode", "upload-session-1", &receipt,
+        ).unwrap());
+
+        let connection = store.connection.lock().unwrap();
+        let row: (String, String, String, String, String) = connection.query_row(
+            "SELECT status,prefix,completed_at,error_message,receipt_json
+             FROM upload_records WHERE user_id='user-a' AND source_id='task/episode'
+               AND upload_id='upload-session-1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).unwrap();
+        assert_eq!(row.0, "completed");
+        assert_eq!(row.1, "new/prefix/");
+        assert_eq!(row.2, "2026-12-24T10:00:00Z");
+        assert!(row.3.is_empty());
+        let saved_receipt: crate::uploader::UploadReceipt = serde_json::from_str(&row.4).unwrap();
+        assert_eq!(saved_receipt.upload_id, "upload-session-1");
+        assert_eq!(saved_receipt.prefix, "new/prefix/");
     }
 }
