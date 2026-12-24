@@ -1086,7 +1086,15 @@ impl Store {
         let changed = connection.execute(
             "UPDATE upload_records SET
                 status='completed', prefix=?4, receipt_json=?5, error_message='',
-                completed_at=COALESCE(NULLIF(?6,''),completed_at), updated_at=?7
+                completed_at=COALESCE(NULLIF(?6,''),completed_at),
+                elapsed_ms=CASE
+                    WHEN started_at<>'' AND ?6<>'' 
+                         AND julianday(started_at) IS NOT NULL
+                         AND julianday(?6) IS NOT NULL
+                    THEN MAX(0, CAST((julianday(?6)-julianday(started_at))*86400000 AS INTEGER))
+                    ELSE elapsed_ms
+                END,
+                updated_at=?7
              WHERE user_id=?1 AND source_id=?2 AND upload_id=?3",
             params![
                 owner_id.trim(),
@@ -3088,6 +3096,7 @@ mod upload_record_reconcile_tests {
             prefix: "old/prefix/".to_owned(),
             status: "error".to_owned(),
             error_message: "interrupted".to_owned(),
+            started_at: "2026-12-24T09:00:00Z".to_owned(),
             ..Default::default()
         }).unwrap();
         // The same source/session key may exist independently under another
@@ -3126,17 +3135,18 @@ mod upload_record_reconcile_tests {
         ).unwrap());
 
         let connection = store.connection.lock().unwrap();
-        let row: (String, String, String, String, String) = connection.query_row(
-            "SELECT status,prefix,completed_at,error_message,receipt_json
+        let row: (String, String, String, String, String, i64) = connection.query_row(
+            "SELECT status,prefix,completed_at,error_message,receipt_json,elapsed_ms
              FROM upload_records WHERE user_id='user-a' AND source_id='task/episode'
                AND upload_id='upload-session-1'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         ).unwrap();
         assert_eq!(row.0, "completed");
         assert_eq!(row.1, "new/prefix/");
         assert_eq!(row.2, "2026-12-24T10:00:00Z");
         assert!(row.3.is_empty());
+        assert_eq!(row.5, 3_600_000);
         let saved_receipt: crate::uploader::UploadReceipt = serde_json::from_str(&row.4).unwrap();
         assert_eq!(saved_receipt.upload_id, "upload-session-1");
         assert_eq!(saved_receipt.prefix, "new/prefix/");
