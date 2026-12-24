@@ -932,16 +932,33 @@ fn requires_manual_upload_retry(message: &str) -> bool {
 async fn wait_for_upload_worker_tick(
     workers: &mut tokio::task::JoinSet<String>,
     active_keys: &mut HashMap<String, ()>,
+    worker_keys: &mut HashMap<tokio::task::Id, String>,
+    state: &StateData,
 ) {
     if workers.is_empty() {
         tokio::time::sleep(Duration::from_secs(2)).await;
         return;
     }
     tokio::select! {
-        joined = workers.join_next() => {
+        joined = workers.join_next_with_id() => {
             match joined {
-                Some(Ok(key)) => { active_keys.remove(&key); }
-                Some(Err(error)) => eprintln!("上传工作任务异常退出: {error}"),
+                Some(Ok((id, key))) => {
+                    worker_keys.remove(&id);
+                    active_keys.remove(&key);
+                }
+                Some(Err(error)) => {
+                    let id = error.id();
+                    if let Some(key) = worker_keys.remove(&id) {
+                        active_keys.remove(&key);
+                        // A panicked/aborted worker cannot run its normal cleanup.
+                        // Remove its control entry so startup-style task recovery can
+                        // safely requeue the persisted in-flight state on the next tick.
+                        state.upload_controls.lock().await.remove(&key);
+                        eprintln!("上传工作任务异常退出（{key}），已释放 Worker 状态: {error}");
+                    } else {
+                        eprintln!("上传工作任务异常退出，未找到对应任务键: {error}");
+                    }
+                }
                 None => {}
             }
         }
@@ -952,25 +969,26 @@ async fn wait_for_upload_worker_tick(
 async fn upload_worker_loop(state: StateData) {
     let mut workers = tokio::task::JoinSet::<String>::new();
     let mut active_keys = HashMap::<String, ()>::new();
+    let mut worker_keys = HashMap::<tokio::task::Id, String>::new();
 
     loop {
         let settings = state.upload_settings.get();
         state.file_limiter.set_limit(file_concurrency_for_packages(settings.concurrency));
 
         if settings.api_url.is_empty() {
-            wait_for_upload_worker_tick(&mut workers, &mut active_keys).await;
+            wait_for_upload_worker_tick(&mut workers, &mut active_keys, &mut worker_keys, &state).await;
             continue;
         }
         let cloud = state.cloud_auth.snapshot(&settings.api_url);
         let Some(user) = cloud.session.filter(|_| cloud.logged_in && !cloud.locked) else {
-            wait_for_upload_worker_tick(&mut workers, &mut active_keys).await;
+            wait_for_upload_worker_tick(&mut workers, &mut active_keys, &mut worker_keys, &state).await;
             continue;
         };
         let tasks = match state.store.load_upload_tasks(&user.id) {
             Ok(tasks) => tasks,
             Err(error) => {
                 eprintln!("读取上传任务失败: {error}");
-                wait_for_upload_worker_tick(&mut workers, &mut active_keys).await;
+                wait_for_upload_worker_tick(&mut workers, &mut active_keys, &mut worker_keys, &state).await;
                 continue;
             }
         };
@@ -1042,7 +1060,8 @@ async fn upload_worker_loop(state: StateData) {
             let worker_file_limiter = state.file_limiter.clone();
             let key = upload_control_key(&task.owner_id, &task.source_id);
             active_keys.insert(key.clone(), ());
-            workers.spawn(async move {
+            let worker_key = key.clone();
+            let abort_handle = workers.spawn(async move {
                 let control = {
                     let mut controls = worker_state.upload_controls.lock().await;
                     controls.entry(key.clone())
@@ -1117,11 +1136,12 @@ async fn upload_worker_loop(state: StateData) {
                 worker_state.upload_controls.lock().await.remove(&key);
                 key
             });
+            worker_keys.insert(abort_handle.id(), worker_key);
         }
 
         // Refill a freed package slot immediately; the periodic wake also picks
         // up newly enqueued tasks and applies live concurrency changes.
-        wait_for_upload_worker_tick(&mut workers, &mut active_keys).await;
+        wait_for_upload_worker_tick(&mut workers, &mut active_keys, &mut worker_keys, &state).await;
     }
 }
 
