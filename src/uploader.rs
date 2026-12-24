@@ -533,6 +533,10 @@ pub fn write_upload_receipt(
     temp.persist(&path)
         .map_err(|error| error.error)
         .context("保存上传回执失败")?;
+    #[cfg(unix)]
+    File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .context("同步上传回执目录失败")?;
     Ok(receipt)
 }
 
