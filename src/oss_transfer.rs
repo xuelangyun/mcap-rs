@@ -321,7 +321,7 @@ pub fn save_checkpoint(path: &Path, checkpoint: &UploadCheckpoint) -> Result<()>
         .map_err(|error| error.error)
         .with_context(|| format!("保存 OSS checkpoint 失败: {}", path.display()))?;
     #[cfg(unix)]
-    File::open(parent)
+    fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
         .with_context(|| format!("同步 OSS checkpoint 目录失败: {}", parent.display()))?;
     Ok(())
